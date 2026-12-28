@@ -294,7 +294,7 @@ impl AdbBridge {
 
             let mut stdout_buf = Vec::new();
             let mut stderr_buf = Vec::new();
-            let mut exit_code = 0u8;
+            let exit_code: u8;
             let mut hdr = [0u8; 5];
             loop {
                 stream.read_exact(&mut hdr).await?;

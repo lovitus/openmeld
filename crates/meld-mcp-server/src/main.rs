@@ -256,7 +256,7 @@ async fn main() -> Result<()> {
             }
         };
 
-        let req: Value = match serde_json::from_slice(&payload) {
+        let req: Value = match serde_json::from_slice::<Value>(&payload) {
             Ok(v) if v.is_object() => v,
             _ => {
                 let err_resp = json!({
@@ -497,8 +497,8 @@ async fn try_call_windows_mcp_pipe(
         }
         let mut resp_bytes = vec![0u8; resp_len];
         pipe.read_exact(&mut resp_bytes).await?;
-        let resp_val: Value = serde_json::from_slice(&resp_bytes)?;
-        Ok(resp_val)
+        let resp_val: Value = serde_json::from_slice::<Value>(&resp_bytes)?;
+        Ok::<Value, anyhow::Error>(resp_val)
     };
 
     match tokio::time::timeout(std::time::Duration::from_secs(75), write_and_read).await {
@@ -565,7 +565,7 @@ async fn call_daemon_ipc(port: u16, req: &DaemonIpcRequest) -> Result<Value> {
     }
     let mut resp = vec![0u8; len];
     stream.read_exact(&mut resp).await?;
-    Ok(serde_json::from_slice(&resp)?)
+    Ok(serde_json::from_slice::<Value>(&resp)?)
 }
 
 async fn ensure_headless_session(
