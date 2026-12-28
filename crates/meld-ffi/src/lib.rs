@@ -222,7 +222,12 @@ fn attach_session_pump(engine: &MeldEngine, sess: Arc<MeldSession>) {
     let serial_c = CString::new(sess.serial.clone()).unwrap_or_default();
 
     engine.rt.spawn(async move {
-        while let Ok(ev) = rx.recv().await {
+        loop {
+            let ev = match rx.recv().await {
+                Ok(e) => e,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             match ev {
                 SessionEvent::Control(msg) => {
                     if let Ok(json) = serde_json::to_string(&msg) {

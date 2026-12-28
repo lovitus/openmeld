@@ -92,7 +92,8 @@ public final class MeldCallController {
 
     public void handleCommand(JSONObject msg) {
         String action = msg.optString("action", "");
-        String arg = msg.optString("argument", "");
+        String arg = (msg.isNull("argument") ? "" : msg.optString("argument", ""));
+        if ("null".equals(arg)) arg = "";
         try {
             switch (action) {
                 case "answer":

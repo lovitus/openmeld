@@ -307,6 +307,14 @@ public final class OpenMeldServer {
         }
     }
 
+    private static String optNullable(JSONObject msg, String key) {
+        if (msg == null || !msg.has(key) || msg.isNull(key)) {
+            return null;
+        }
+        String v = msg.optString(key, null);
+        return ("null".equals(v) || (v != null && v.isEmpty())) ? null : v;
+    }
+
     private void dispatchControlMessage(JSONObject msg, WireProtocol.Writer writer) throws Exception {
         String type = msg.optString("type", "");
         switch (type) {
@@ -323,7 +331,7 @@ public final class OpenMeldServer {
                 displayManager.openMeldAppDisplay(
                         writer,
                         msg.getString("package_name"),
-                        msg.optString("activity", null),
+                        optNullable(msg, "activity"),
                         msg.optInt("width", 960),
                         msg.optInt("height", 1280),
                         msg.optInt("dpi", 220),
@@ -386,7 +394,7 @@ public final class OpenMeldServer {
             case "call_command":
                 inputAndCall.executeCallCommand(
                         msg.optString("action", ""),
-                        msg.optString("argument", null),
+                        optNullable(msg, "argument"),
                         helperClient);
                 break;
             case "list_apps_request":
@@ -430,7 +438,7 @@ public final class OpenMeldServer {
                         msg.getLong("req_id"),
                         msg.getString("op"),
                         msg.getString("path"),
-                        msg.optString("target_path", null),
+                        optNullable(msg, "target_path"),
                         writer);
                 break;
             case "fs_thumbnail_request":

@@ -326,6 +326,7 @@ pub enum ControlMessage {
     },
     OpenMeldAppDisplay {
         package_name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
         activity: Option<String>,
         width: i32,
         height: i32,
@@ -422,6 +423,7 @@ pub enum ControlMessage {
     },
     CallCommand {
         action: CallAction,
+        #[serde(skip_serializing_if = "Option::is_none")]
         argument: Option<String>,
     },
     // Apps & Shortcuts
@@ -469,6 +471,7 @@ pub enum ControlMessage {
         req_id: u64,
         op: String, // "mkdir" | "delete" | "rename"
         path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
         target_path: Option<String>,
     },
     FsMutateResponse {
