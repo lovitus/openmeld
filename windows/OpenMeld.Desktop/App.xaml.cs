@@ -15,6 +15,9 @@ public partial class App : System.Windows.Application
     [DllImport("psapi.dll")]
     private static extern int EmptyWorkingSet(IntPtr hProcess);
 
+    [DllImport("kernel32.dll")]
+    private static extern bool AttachConsole(int dwProcessId);
+
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
@@ -27,6 +30,7 @@ public partial class App : System.Windows.Application
         {
             if (e.Args[i] == "--verify-device" && i + 1 < e.Args.Length)
             {
+                AttachConsole(-1);
                 int exitCode = await controller.RunAutomatedDeviceVerificationAsync(e.Args[i + 1]);
                 controller.Dispose();
                 Environment.Exit(exitCode);

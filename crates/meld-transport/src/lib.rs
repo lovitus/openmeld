@@ -177,10 +177,16 @@ impl AdbBridge {
             }
         }
 
-        // Kill stale server instance cleanly and spawn background UID 2000 server
+        // Kill stale server instance in an isolated shell using [o]rg regex so pkill never matches its own subshell
+        let _ = self
+            .run_adb(
+                Some(serial),
+                &["shell", "pkill -f '[o]rg.openmeld.server.OpenMeldServer' >/dev/null 2>&1 || true"],
+            )
+            .await;
+
         let launch_cmd = format!(
-            "pkill -f {SERVER_MAIN_CLASS} >/dev/null 2>&1 || true; \
-             CLASSPATH={REMOTE_DEX_PATH} nohup app_process / {SERVER_MAIN_CLASS} --port {lan_listen_port} >/data/local/tmp/openmeld-server.log 2>&1 </dev/null &"
+            "CLASSPATH={REMOTE_DEX_PATH} nohup app_process / {SERVER_MAIN_CLASS} --port {lan_listen_port} >/data/local/tmp/openmeld-server.log 2>&1 </dev/null &"
         );
         self.run_adb(Some(serial), &["shell", &launch_cmd]).await?;
 

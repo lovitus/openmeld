@@ -361,7 +361,19 @@ public final class DisplaySessionManager {
                 Surface surface,
                 int flags,
                 boolean mirrorDefaultDisplay) {
-            // Strategy A: Android 14+ VirtualDisplayConfig.Builder via DisplayManager.createVirtualDisplay(VirtualDisplayConfig)
+            // Strategy A (Mirroring Main Screen on Android 14+): AOSP hidden static DisplayManager.createVirtualDisplay(name, w, h, displayIdToMirror=0, surface)
+            if (mirrorDefaultDisplay) {
+                try {
+                    Method hiddenStatic = DisplayManager.class.getDeclaredMethod(
+                            "createVirtualDisplay", String.class, int.class, int.class, int.class, Surface.class);
+                    hiddenStatic.setAccessible(true);
+                    VirtualDisplay vd = (VirtualDisplay) hiddenStatic.invoke(null, name, w, h, 0, surface);
+                    if (vd != null) return vd;
+                } catch (Throwable ignored) {
+                }
+            }
+
+            // Strategy B: Android 14+ VirtualDisplayConfig.Builder via DisplayManager (using com.android.shell context)
             try {
                 Class<?> builderCls = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
                 Constructor<?> ctor = builderCls.getConstructor(String.class, int.class, int.class, int.class);
@@ -376,29 +388,27 @@ public final class DisplaySessionManager {
                 }
                 Object config = builderCls.getMethod("build").invoke(builder);
 
-                // Try DisplayManagerGlobal.createVirtualDisplayWrapper or DisplayManager
                 Class<?> vcCls = Class.forName("android.hardware.display.VirtualDisplayConfig");
                 if (ctx != null) {
                     DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
                     if (dm != null) {
                         for (Method m : DisplayManager.class.getMethods()) {
-                            if (m.getName().equals("createVirtualDisplay") && m.getParameterCount() >= 1 && m.getParameterTypes()[0].equals(vcCls)) {
+                            if (m.getName().equals("createVirtualDisplay")
+                                    && m.getParameterCount() >= 1
+                                    && m.getParameterTypes()[0].equals(vcCls)) {
                                 Object[] args = new Object[m.getParameterCount()];
                                 args[0] = config;
-                                return (VirtualDisplay) m.invoke(dm, args);
+                                VirtualDisplay vd = (VirtualDisplay) m.invoke(dm, args);
+                                if (vd != null) return vd;
                             }
                         }
                     }
                 }
-                // Static DisplayManager.createVirtualDisplay(String, int, int, int, Surface) hidden overload in scrcpy
-                Method hiddenStatic = DisplayManager.class.getDeclaredMethod(
-                        "createVirtualDisplay", String.class, int.class, int.class, int.class, Surface.class);
-                hiddenStatic.setAccessible(true);
-                return (VirtualDisplay) hiddenStatic.invoke(null, name, w, h, mirrorDefaultDisplay ? 0 : dpi, surface);
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                System.err.println("VirtualDisplayConfig strategy notice (" + flags + "): " + t);
             }
 
-            // Strategy B: Standard DisplayManager.createVirtualDisplay
+            // Strategy C: Standard DisplayManager.createVirtualDisplay (works cleanly once Context package is com.android.shell)
             try {
                 if (ctx != null) {
                     DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
@@ -406,7 +416,8 @@ public final class DisplaySessionManager {
                         return dm.createVirtualDisplay(name, w, h, dpi, surface, flags);
                     }
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                System.err.println("DisplayManager.createVirtualDisplay notice (" + flags + "): " + t);
             }
             return null;
         }

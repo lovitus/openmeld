@@ -62,8 +62,20 @@ public final class OpenMeldServer {
             Method sysMain = atCls.getMethod("systemMain");
             Object at = sysMain.invoke(null);
             Method getSysCtx = atCls.getMethod("getSystemContext");
-            return (Context) getSysCtx.invoke(at);
+            Context sysCtx = (Context) getSysCtx.invoke(at);
+            if (sysCtx != null) {
+                try {
+                    // Crucial under UID 2000: bind opPackageName to "com.android.shell" so DisplayManager/AudioRecord pass AppOps checks!
+                    return sysCtx.createPackageContext(
+                            "com.android.shell",
+                            Context.CONTEXT_INCLUDE_CODE | Context.CONTEXT_IGNORE_SECURITY);
+                } catch (Throwable ignored) {
+                    return sysCtx;
+                }
+            }
+            return null;
         } catch (Throwable t) {
+            t.printStackTrace(System.err);
             return null;
         }
     }
@@ -275,7 +287,12 @@ public final class OpenMeldServer {
                         break;
                     case WireProtocol.FRAME_CONTROL_JSON:
                         JSONObject msg = new JSONObject(new String(frame.payload, StandardCharsets.UTF_8));
-                        dispatchControlMessage(msg, writer);
+                        try {
+                            dispatchControlMessage(msg, writer);
+                        } catch (Throwable cmdErr) {
+                            System.err.println("Error handling control msg " + msg.optString("type") + ": " + cmdErr);
+                            cmdErr.printStackTrace(System.err);
+                        }
                         break;
                     default:
                         break;
