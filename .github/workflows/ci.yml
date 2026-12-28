@@ -20,18 +20,24 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK Platform 34 & Build-Tools
+      - name: Ensure Android SDK Platform 34 & Build-Tools
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDKMGR="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)"
+          if [[ ! -f "$ANDROID_HOME/platforms/android-34/android.jar" ]]; then
+            yes | "$SDKMGR" --licenses > /dev/null || true
+            "$SDKMGR" "platforms;android-34"
+          fi
+          if [[ -z "$(find "$ANDROID_HOME/build-tools" -name aapt2 2>/dev/null)" ]]; then
+            yes | "$SDKMGR" --licenses > /dev/null || true
+            "$SDKMGR" "build-tools;34.0.0"
+          fi
 
       - name: Build Privileged Server DEX (openmeld-server.dex)
         working-directory: android/server
@@ -53,8 +59,8 @@ jobs:
           if-no-files-found: error
 
   build-macos-core:
-    name: macOS 15 Rust Core & MCP Server Verification
-    runs-on: macos-15
+    name: macOS Rust Core & MCP Server Verification
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
