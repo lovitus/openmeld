@@ -134,7 +134,9 @@ jobs:
         shell: pwsh
         run: |
           dotnet test windows/OpenMeld.Tests/OpenMeld.Tests.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet publish windows/OpenMeld.Desktop/OpenMeld.Desktop.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o dist/openmeld-win-x64/
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Bundle Web Desktop Assets & Docs
         shell: pwsh
