@@ -53,7 +53,7 @@ public final class InputAndCallBridge {
     }
 
     public void handleFastInputPayload(byte[] payload) {
-        if (payload.length < 43) {
+        if (payload.length < 39) {
             return;
         }
         ByteBuffer bb = ByteBuffer.wrap(payload);

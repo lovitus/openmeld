@@ -177,7 +177,7 @@ impl AudioFrameHeader {
     }
 }
 
-/// Binary Fast Input Packet (43 bytes) for zero-allocation touch, pinch, scroll, key, and predictive back.
+/// Binary Fast Input Packet (39 bytes) for zero-allocation touch, pinch, scroll, key, and predictive back.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct FastInputEvent {
     pub kind: u8, // 0 = Touch, 1 = Scroll, 2 = Key, 3 = Pinch, 4 = PredictiveBack
@@ -195,8 +195,10 @@ pub struct FastInputEvent {
 }
 
 impl FastInputEvent {
+    pub const PAYLOAD_LEN: usize = 39;
+
     pub fn to_wire_frame(&self) -> WireFrame {
-        let mut buf = BytesMut::with_capacity(43);
+        let mut buf = BytesMut::with_capacity(Self::PAYLOAD_LEN);
         buf.put_u8(self.kind);
         buf.put_i32(self.display_id);
         buf.put_u8(self.action);
@@ -588,6 +590,6 @@ mod tests {
             meta_state: 0,
         };
         let f2 = input.to_wire_frame();
-        assert_eq!(f2.payload.len(), 43);
+        assert_eq!(f2.payload.len(), FastInputEvent::PAYLOAD_LEN);
     }
 }

@@ -60,7 +60,7 @@ jobs:
 
   build-macos-core:
     name: macOS Rust Core & MCP Server Verification
-    runs-on: macos-latest
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
