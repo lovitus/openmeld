@@ -38,6 +38,8 @@ public sealed class MeldClientController : IDisposable
     private readonly ConcurrentDictionary<string, string> _mountedPaths = new();
 
     private readonly ConcurrentDictionary<(string Serial, int DisplayId), Action<VideoPacket>> _videoSinks = new();
+    private readonly ConcurrentDictionary<(string Serial, int DisplayId), VideoPacket> _cachedSpsPps = new();
+    private readonly ConcurrentDictionary<(string Serial, int DisplayId), VideoPacket> _cachedKeyframes = new();
     private readonly ConcurrentDictionary<int, Action<int, int, byte[]>> _widgetSinks = new();
     public Action<bool, int, int, byte[]>? CameraFrameSink { get; set; }
 
@@ -169,11 +171,22 @@ public sealed class MeldClientController : IDisposable
     public void RegisterVideoSink(string serial, int displayId, Action<VideoPacket> sink)
     {
         _videoSinks[(serial, displayId)] = sink;
+        // Immediately replay cached SPS/PPS codec config + latest IDR keyframe so late-binding windows decode frame #1 instantly
+        if (_cachedSpsPps.TryGetValue((serial, displayId), out var cfg))
+        {
+            sink(cfg);
+        }
+        if (_cachedKeyframes.TryGetValue((serial, displayId), out var idr))
+        {
+            sink(idr);
+        }
     }
 
     public void UnregisterVideoSink(string serial, int displayId)
     {
         _videoSinks.TryRemove((serial, displayId), out _);
+        _cachedSpsPps.TryRemove((serial, displayId), out _);
+        _cachedKeyframes.TryRemove((serial, displayId), out _);
     }
 
     public void RegisterWidgetSink(int widgetId, Action<int, int, byte[]> sink)
@@ -520,20 +533,29 @@ public sealed class MeldClientController : IDisposable
             int height = (header[15] << 8) | header[16];
 
             int nalLen = totalLen - 17;
+            byte[] nal = new byte[nalLen];
+            Marshal.Copy(IntPtr.Add(dataPtr, 17), nal, 0, nalLen);
+            var pkt = new VideoPacket
+            {
+                DisplayId = displayId,
+                PtsUs = ptsUs,
+                IsKeyframe = (flags & 0x01) != 0,
+                IsConfig = (flags & 0x02) != 0,
+                Width = width,
+                Height = height,
+                NalBytes = nal
+            };
+            if (pkt.IsConfig)
+            {
+                _cachedSpsPps[(serial, displayId)] = pkt;
+            }
+            else if (pkt.IsKeyframe)
+            {
+                _cachedKeyframes[(serial, displayId)] = pkt;
+            }
             if (_videoSinks.TryGetValue((serial, displayId), out var sink))
             {
-                byte[] nal = new byte[nalLen];
-                Marshal.Copy(IntPtr.Add(dataPtr, 17), nal, 0, nalLen);
-                sink(new VideoPacket
-                {
-                    DisplayId = displayId,
-                    PtsUs = ptsUs,
-                    IsKeyframe = (flags & 0x01) != 0,
-                    IsConfig = (flags & 0x02) != 0,
-                    Width = width,
-                    Height = height,
-                    NalBytes = nal
-                });
+                sink(pkt);
             }
         }
         else if (frameType == 0x03 && totalLen > 14) // AudioPcm
@@ -629,7 +651,7 @@ public sealed class MeldClientController : IDisposable
         }
         Console.WriteLine($"[VERIFY] DeviceHello OK: {hello.ToJsonString()}");
 
-        // 3. Test File Explorer VFS directory listing
+        // 3. Test File Explorer VFS directory listing & Cloud Files SyncRoot Mount
         string dirJson = NativeMethods.FsListDirJson(_engine, serial, "/storage/emulated/0");
         var dirNode = JsonNode.Parse(dirJson);
         int entryCount = dirNode?["data"]?.AsArray().Count ?? -1;
@@ -638,6 +660,18 @@ public sealed class MeldClientController : IDisposable
         {
             Console.Error.WriteLine($"[VERIFY] FAIL: VFS list failed: {dirJson}");
             return 4;
+        }
+        string? mountPath = await MountDeviceInExplorerAsync(serial, "SM-X210");
+        int placeholderCount = (!string.IsNullOrEmpty(mountPath) && Directory.Exists(mountPath))
+            ? Directory.GetFileSystemEntries(mountPath).Length
+            : 0;
+        Console.WriteLine($"[VERIFY] Explorer Cloud Files Mount: {mountPath} (placeholders={placeholderCount})");
+
+        // 3b. Test APK Binary AXML Inspector
+        if (File.Exists(ApkPath))
+        {
+            var pkgInfo = InspectPackage(ApkPath);
+            Console.WriteLine($"[VERIFY] APK Inspector: pkg={pkgInfo?["data"]?["package_name"]} perms={pkgInfo?["data"]?["permissions"]?.AsArray().Count}");
         }
 
         // 4. Test Meld Mode independent VirtualDisplay window creation (Android Settings)
@@ -666,7 +700,10 @@ public sealed class MeldClientController : IDisposable
             Interlocked.Increment(ref receivedVideoFrames);
         });
 
-        await Task.Delay(1800);
+        for (int attempt = 0; attempt < 15 && Volatile.Read(ref receivedVideoFrames) < 3; attempt++)
+        {
+            await Task.Delay(250);
+        }
         int frames = Volatile.Read(ref receivedVideoFrames);
         Console.WriteLine($"[VERIFY] Received {frames} H.264 frames from Meld VirtualDisplay {vdId}");
         SendControl(serial, new { type = "close_display", display_id = vdId });

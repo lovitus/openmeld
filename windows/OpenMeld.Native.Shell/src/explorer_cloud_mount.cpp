@@ -197,10 +197,16 @@ OM_API void* om_cf_mount_device(
     RegisterExplorerSidebarPin(ctx->clsidStr, ctx->displayName, ctx->rootPath);
 
     // 2. Register & connect Windows Cloud Files SyncRoot (cldapi.dll) for on-demand streaming hydration
+    static const GUID kOpenMeldProviderId = {
+        0x4f4d454c, 0x4400, 0x4a2b, { 0x9c, 0x11, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 }
+    };
     CF_SYNC_REGISTRATION reg{};
     reg.StructSize = sizeof(reg);
     reg.ProviderName = L"OpenMeld";
     reg.ProviderVersion = L"0.1.0";
+    reg.SyncRootIdentity = device_id;
+    reg.SyncRootIdentityLength = static_cast<DWORD>((wcslen(device_id) + 1) * sizeof(wchar_t));
+    reg.ProviderId = kOpenMeldProviderId;
 
     CF_SYNC_POLICIES policies{};
     policies.StructSize = sizeof(policies);
