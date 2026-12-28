@@ -144,10 +144,13 @@ async fn handle_browser_ws(socket: WebSocket, st: WebDesktopState, serial_pref: 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut sub = sess.subscribe();
 
-    if let Some(ref hello) = *sess.device_hello.read() {
-        if let Ok(txt) = serde_json::to_string(hello) {
-            let _ = ws_tx.send(Message::Text(txt)).await;
-        }
+    let initial_hello_txt = sess
+        .device_hello
+        .read()
+        .as_ref()
+        .and_then(|hello| serde_json::to_string(hello).ok());
+    if let Some(txt) = initial_hello_txt {
+        let _ = ws_tx.send(Message::Text(txt)).await;
     }
 
     let forward_task = tokio::spawn(async move {
