@@ -1,0 +1,17 @@
+[package]
+name = "meld-mcp-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "openmeld-mcp-server"
+path = "src/main.rs"
+
+[dependencies]
+meld-protocol = { path = "../meld-protocol" }
+meld-transport = { path = "../meld-transport" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

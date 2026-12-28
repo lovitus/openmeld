@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenMeld Web Desktop</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="auth-overlay" class="overlay">
+    <div class="auth-card">
+      <h1>OpenMeld Web 桌面</h1>
+      <p>输入桌面端或手机端显示的 6 位局域网授权连接码即可在浏览器中多窗口运行手机应用。</p>
+      <div class="auth-row">
+        <input id="code-input" type="text" maxlength="6" placeholder="6 位连接码" autocomplete="off" />
+        <button id="connect-btn">立即连接</button>
+      </div>
+      <div id="auth-error" class="error-msg"></div>
+    </div>
+  </div>
+
+  <div id="desktop-stage" class="desktop hidden">
+    <div id="windows-layer" class="windows-layer"></div>
+
+    <div id="notif-drawer" class="drawer hidden">
+      <h3>手机实时通知</h3>
+      <div id="notif-list"></div>
+    </div>
+
+    <div id="start-drawer" class="drawer start-menu hidden">
+      <div class="drawer-header">
+        <input id="app-filter" type="text" placeholder="搜索并打开独立应用窗口..." />
+      </div>
+      <div id="app-grid" class="app-grid"></div>
+    </div>
+
+    <footer class="taskbar">
+      <div class="taskbar-left">
+        <button id="start-btn" class="pill-btn">⊞ 应用启动器</button>
+        <button id="main-screen-btn" class="pill-btn">📱 主屏镜像</button>
+      </div>
+      <div id="taskbar-windows" class="taskbar-center"></div>
+      <div class="taskbar-right">
+        <span id="device-badge">未连接</span>
+        <button id="notif-btn" class="pill-btn">🔔 通知</button>
+      </div>
+    </footer>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

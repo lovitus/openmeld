@@ -1,0 +1,36 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# .NET / Windows C++
+bin/
+obj/
+out/
+build/
+*.user
+*.suo
+.vs/
+x64/
+Debug/
+Release/
+publish/
+
+# Android / Gradle
+.gradle/
+local.properties
+*.apk
+*.aab
+*.dex
+*.ap_
+**/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Temp / Artifacts / Logs
+dist/
+artifacts/
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini

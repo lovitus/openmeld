@@ -1,0 +1,12 @@
+[package]
+name = "meld-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+meld-protocol = { path = "../meld-protocol" }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes.workspace = true

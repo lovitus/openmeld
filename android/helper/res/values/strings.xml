@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OpenMeld Helper</string>
+    <string name="send_to_desktop">Send to OpenMeld Desktop</string>
+    <string name="notif_service_name">OpenMeld Notification Sync</string>
+    <string name="ime_service_name">OpenMeld Desktop Collaborative IME</string>
+</resources>

@@ -1,0 +1,139 @@
+name: OpenMeld CI
+
+on:
+  push:
+    branches: [ main, "**" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  DOTNET_NOLOGO: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+
+jobs:
+  build-android:
+    name: Android Privileged DEX & Helper APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platform 34 & Build-Tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Build Privileged Server DEX (openmeld-server.dex)
+        working-directory: android/server
+        run: bash build_dex.sh
+
+      - name: Build Companion Helper APK (openmeld-helper.apk)
+        working-directory: android/helper
+        run: |
+          chmod +x build_apk.sh
+          bash build_apk.sh
+
+      - name: Upload Android Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openmeld-android
+          path: |
+            android/dist/openmeld-server.dex
+            android/dist/openmeld-helper.apk
+          if-no-files-found: error
+
+  build-macos-core:
+    name: macOS 15 Rust Core & MCP Server Verification
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Swatinem Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Core Unit Tests & Build macOS Universal Core
+        run: |
+          cargo test --workspace
+          cargo build --release -p meld-ffi -p meld-mcp-server
+
+      - name: Upload macOS Core & MCP Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openmeld-macos-core
+          path: |
+            target/release/libmeld_ffi.dylib
+            target/release/openmeld-mcp-server
+            docs/macos-porting/**
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows 10/11 Native Bundle (Core + Shell + WinUI/D3D11 + MCP)
+    runs-on: windows-latest
+    needs: [ build-android ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Android Payload
+        uses: actions/download-artifact@v4
+        with:
+          name: openmeld-android
+          path: dist/openmeld-win-x64/Payload
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Swatinem Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test & Build Rust Core FFI + MCP Server
+        shell: pwsh
+        run: |
+          cargo test --workspace
+          cargo build --release -p meld-ffi -p meld-mcp-server
+          New-Item -ItemType Directory -Force -Path dist/openmeld-win-x64 | Out-Null
+          Copy-Item target/release/meld_ffi.dll dist/openmeld-win-x64/
+          Copy-Item target/release/openmeld-mcp-server.exe dist/openmeld-win-x64/
+
+      - name: Build Native C++ Shell & Virtual Camera DLL (openmeld_shell.dll)
+        shell: pwsh
+        run: |
+          cmake -S windows/OpenMeld.Native.Shell -B windows/OpenMeld.Native.Shell/build -G "Visual Studio 17 2022" -A x64
+          cmake --build windows/OpenMeld.Native.Shell/build --config Release
+          Copy-Item windows/OpenMeld.Native.Shell/build/Release/openmeld_shell.dll dist/openmeld-win-x64/
+
+      - name: Setup .NET 9 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Build & Publish Native Windows Desktop Client
+        shell: pwsh
+        run: |
+          dotnet test windows/OpenMeld.Tests/OpenMeld.Tests.csproj -c Release
+          dotnet publish windows/OpenMeld.Desktop/OpenMeld.Desktop.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o dist/openmeld-win-x64/
+
+      - name: Bundle Web Desktop Assets & Docs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/openmeld-win-x64/web | Out-Null
+          Copy-Item -Recurse -Force web/* dist/openmeld-win-x64/web/
+
+      - name: Upload Windows Full Native Release Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: openmeld-windows-x64
+          path: dist/openmeld-win-x64/**
+          if-no-files-found: error
