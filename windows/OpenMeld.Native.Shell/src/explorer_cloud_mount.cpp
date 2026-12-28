@@ -1,4 +1,5 @@
 #include "openmeld_shell.h"
+typedef LONG NTSTATUS;
 #include <cfapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
