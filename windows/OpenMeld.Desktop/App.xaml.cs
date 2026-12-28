@@ -7,10 +7,11 @@ using Forms = System.Windows.Forms;
 
 namespace OpenMeld.Desktop;
 
-public partial class App : System.Windows.Application
+public partial class App : Application
 {
     private Forms.NotifyIcon? _trayIcon;
     private MainWindow? _mainWindow;
+    private string _latestToastOtp = "";
 
     [DllImport("psapi.dll")]
     private static extern int EmptyWorkingSet(IntPtr hProcess);
@@ -25,7 +26,6 @@ public partial class App : System.Windows.Application
         var controller = MeldClientController.Instance;
         controller.Initialize();
 
-        // CLI mode 1: Automated E2E verification against a connected device (--verify-device <serial>)
         for (int i = 0; i < e.Args.Length; i++)
         {
             if (e.Args[i] == "--verify-device" && i + 1 < e.Args.Length)
@@ -40,10 +40,19 @@ public partial class App : System.Windows.Application
 
         SetupSystemTray();
 
+        controller.DesktopToastRequested += (title, body, otp) =>
+        {
+            _latestToastOtp = otp;
+            _trayIcon?.ShowBalloonTip(
+                4500,
+                title,
+                string.IsNullOrEmpty(otp) ? body : $"{body}\n(点击此通知直接复制验证码 {otp})",
+                Forms.ToolTipIcon.Info);
+        };
+
         _mainWindow = new MainWindow();
         _mainWindow.Show();
 
-        // CLI mode 2: Windows Start Menu Android App Shortcut (--launch-meld <package_name>)
         for (int i = 0; i < e.Args.Length; i++)
         {
             if (e.Args[i] == "--launch-meld" && i + 1 < e.Args.Length)
@@ -58,8 +67,8 @@ public partial class App : System.Windows.Application
     private void SetupSystemTray()
     {
         var menu = new Forms.ContextMenuStrip();
-        menu.Items.Add("打开 OpenMeld 主控台", null, (_, _) => RestoreMainWindow());
-        menu.Items.Add("打开主屏镜像 (Phone Screen)", null, (_, _) =>
+        menu.Items.Add("打开 OpenMeld 协同中心", null, (_, _) => RestoreMainWindow());
+        menu.Items.Add("打开手机主屏镜像 (Phone Screen)", null, (_, _) =>
         {
             Dispatcher.Invoke(() => _mainWindow?.OpenMainScreenForSelectedDevice());
         });
@@ -74,12 +83,25 @@ public partial class App : System.Windows.Application
             Visible = true
         };
         _trayIcon.DoubleClick += (_, _) => RestoreMainWindow();
+        _trayIcon.BalloonTipClicked += (_, _) =>
+        {
+            if (!string.IsNullOrEmpty(_latestToastOtp))
+            {
+                Dispatcher.Invoke(() =>
+                {
+                    try { Clipboard.SetText(_latestToastOtp); } catch { }
+                });
+            }
+            else
+            {
+                RestoreMainWindow();
+            }
+        };
     }
 
     public void MinimizeToTray()
     {
         _mainWindow?.Hide();
-        // Trim working set when resident in background tray for ultra-low 24/7 memory footprint
         try
         {
             GC.Collect(2, GCCollectionMode.Optimized, false);
@@ -92,10 +114,7 @@ public partial class App : System.Windows.Application
     {
         Dispatcher.Invoke(() =>
         {
-            if (_mainWindow == null)
-            {
-                _mainWindow = new MainWindow();
-            }
+            _mainWindow ??= new MainWindow();
             _mainWindow.Show();
             if (_mainWindow.WindowState == WindowState.Minimized)
             {

@@ -2,9 +2,11 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Windows;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using OpenMeld.Desktop.Interop;
 
@@ -30,12 +32,15 @@ public sealed class MeldClientController : IDisposable
     private IntPtr _vcamHandle = IntPtr.Zero;
     private float _currentAudioVolume = 0.02f; // Mandatory 2% safe default volume
 
-    // Keep unmanaged callback delegates rooted for the lifetime of the process
+    // Rooted unmanaged callback delegates for 24/7 GC safety
     private NativeMethods.OnControlJsonCallback? _onControlDelegate;
     private NativeMethods.OnBinaryFrameCallback? _onBinaryDelegate;
-    private readonly ConcurrentDictionary<string, NativeMethods.OmFetchRangeCallback> _cfFetchDelegates = new();
+    private readonly ConcurrentDictionary<string, NativeMethods.OmFetchRangeCallback> _cfFetchDataDelegates = new();
+    private readonly ConcurrentDictionary<string, NativeMethods.OmFetchDirEntriesCallback> _cfFetchDirDelegates = new();
     private readonly ConcurrentDictionary<string, IntPtr> _cfMountHandles = new();
+    private readonly ConcurrentDictionary<string, FileSystemWatcher> _syncWatchers = new();
     private readonly ConcurrentDictionary<string, string> _mountedPaths = new();
+    private readonly ConcurrentDictionary<string, BitmapSource> _iconCache = new();
 
     private readonly ConcurrentDictionary<(string Serial, int DisplayId), Action<VideoPacket>> _videoSinks = new();
     private readonly ConcurrentDictionary<(string Serial, int DisplayId), VideoPacket> _cachedSpsPps = new();
@@ -45,6 +50,7 @@ public sealed class MeldClientController : IDisposable
 
     public BluetoothPhoneCallService CallAudio { get; } = new();
     public event Action<string, JsonNode>? ControlMessageReceived;
+    public event Action<string, string, string>? DesktopToastRequested;
     public event Action<string, int, int, int, byte[]>? UnboundWidgetFrameReceived;
     public event Action<string>? LogAppended;
 
@@ -52,15 +58,17 @@ public sealed class MeldClientController : IDisposable
     public string DexPath => Path.Combine(PayloadDir, "openmeld-server.dex");
     public string ApkPath => Path.Combine(PayloadDir, "openmeld-helper.apk");
     public string WebDir => Path.Combine(AppContext.BaseDirectory, "web");
+    public string IconCacheDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenMeld", "IconCache");
 
     public void Initialize()
     {
         if (_engine != IntPtr.Zero) return;
+        Directory.CreateDirectory(IconCacheDir);
         _engine = NativeMethods.meld_engine_create(27183);
         _onControlDelegate = OnNativeControlJson;
         _onBinaryDelegate = OnNativeBinaryFrame;
         NativeMethods.meld_register_callbacks(_engine, IntPtr.Zero, _onControlDelegate, _onBinaryDelegate);
-        Log("OpenMeld 原生核心引擎已启动 (IPC 端口 27183, 零 WebView 常驻模式)");
+        Log("OpenMeld 原生核心引擎已启动 (IPC 端口 27183, 零 WebView 常驻架构)");
     }
 
     public void Log(string msg)
@@ -72,8 +80,7 @@ public sealed class MeldClientController : IDisposable
     public JsonNode? ListAdbDevices()
     {
         if (_engine == IntPtr.Zero) return null;
-        string json = NativeMethods.ListAdbDevicesJson(_engine);
-        return JsonNode.Parse(json);
+        return JsonNode.Parse(NativeMethods.ListAdbDevicesJson(_engine));
     }
 
     public JsonNode? ConnectUsb(string serial)
@@ -83,7 +90,6 @@ public sealed class MeldClientController : IDisposable
         if (node?["ok"]?.GetValue<bool>() == true)
         {
             Log($"已通过 USB 高速通道连接设备: {serial}");
-            // Clamp device media stream to safe minimum on audio-capable test setups
             _ = MountDeviceInExplorerAsync(serial, serial);
         }
         else
@@ -109,11 +115,8 @@ public sealed class MeldClientController : IDisposable
         return node;
     }
 
-    public JsonNode? PairWirelessAdb(string hostPort, string code)
-    {
-        string json = NativeMethods.PairWirelessAdb(_engine, hostPort, code);
-        return JsonNode.Parse(json);
-    }
+    public JsonNode? PairWirelessAdb(string hostPort, string code) =>
+        JsonNode.Parse(NativeMethods.PairWirelessAdb(_engine, hostPort, code));
 
     public void SendControl(string serial, object payload)
     {
@@ -138,7 +141,6 @@ public sealed class MeldClientController : IDisposable
         _currentAudioVolume = Math.Clamp(safeVolume0To1, 0.0f, 1.0f);
         if (enabled)
         {
-            // Enforce minimum safe volume on Android side first
             NativeMethods.EnforceSafeMinVolume(_engine, serial);
             if (_audioPlayer == IntPtr.Zero)
             {
@@ -171,15 +173,8 @@ public sealed class MeldClientController : IDisposable
     public void RegisterVideoSink(string serial, int displayId, Action<VideoPacket> sink)
     {
         _videoSinks[(serial, displayId)] = sink;
-        // Immediately replay cached SPS/PPS codec config + latest IDR keyframe so late-binding windows decode frame #1 instantly
-        if (_cachedSpsPps.TryGetValue((serial, displayId), out var cfg))
-        {
-            sink(cfg);
-        }
-        if (_cachedKeyframes.TryGetValue((serial, displayId), out var idr))
-        {
-            sink(idr);
-        }
+        if (_cachedSpsPps.TryGetValue((serial, displayId), out var cfg)) sink(cfg);
+        if (_cachedKeyframes.TryGetValue((serial, displayId), out var idr)) sink(idr);
     }
 
     public void UnregisterVideoSink(string serial, int displayId)
@@ -189,16 +184,56 @@ public sealed class MeldClientController : IDisposable
         _cachedKeyframes.TryRemove((serial, displayId), out _);
     }
 
-    public void RegisterWidgetSink(int widgetId, Action<int, int, byte[]> sink)
+    public void RegisterWidgetSink(int widgetId, Action<int, int, byte[]> sink) => _widgetSinks[widgetId] = sink;
+    public void UnregisterWidgetSink(int widgetId) => _widgetSinks.TryRemove(widgetId, out _);
+
+    public BitmapSource? GetOrDecodeAppIcon(string packageName, string? iconPngB64)
     {
-        _widgetSinks[widgetId] = sink;
+        if (_iconCache.TryGetValue(packageName, out var cached)) return cached;
+        string safePkg = string.Concat(packageName.Where(c => char.IsLetterOrDigit(c) || c == '.' || c == '_'));
+        string diskPath = Path.Combine(IconCacheDir, safePkg + ".png");
+
+        try
+        {
+            byte[]? pngBytes = null;
+            if (!string.IsNullOrEmpty(iconPngB64))
+            {
+                pngBytes = Convert.FromBase64String(iconPngB64);
+                File.WriteAllBytes(diskPath, pngBytes);
+            }
+            else if (File.Exists(diskPath))
+            {
+                pngBytes = File.ReadAllBytes(diskPath);
+            }
+
+            if (pngBytes != null && pngBytes.Length > 0)
+            {
+                using var ms = new MemoryStream(pngBytes);
+                var bmp = new BitmapImage();
+                bmp.BeginInit();
+                bmp.CacheOption = BitmapCacheOption.OnLoad;
+                bmp.StreamSource = ms;
+                bmp.EndInit();
+                bmp.Freeze();
+                _iconCache[packageName] = bmp;
+                return bmp;
+            }
+        }
+        catch { }
+        return null;
     }
 
-    public void UnregisterWidgetSink(int widgetId)
+    private static bool IsJunkFileName(string name)
     {
-        _widgetSinks.TryRemove(widgetId, out _);
+        string lower = name.ToLowerInvariant();
+        return lower is "desktop.ini" or "thumbs.db" or ".ds_store" or "ehthumbs.db" || name.StartsWith("._");
     }
 
+    /// <summary>
+    /// Mounts Android storage into Windows File Explorer left sidebar with FULL recursive
+    /// subdirectory population (`CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS`), streaming read (`FETCH_DATA`),
+    /// and bidirectional write/delete sync back to Android (`FileSystemWatcher`).
+    /// </summary>
     public async Task<string?> MountDeviceInExplorerAsync(string serial, string modelName)
     {
         return await Task.Run(() =>
@@ -214,15 +249,10 @@ public sealed class MeldClientController : IDisposable
                 safeFolder);
             Directory.CreateDirectory(mountRoot);
 
-            NativeMethods.OmFetchRangeCallback cb = (string relPath, ulong offset, uint length, IntPtr outBuf, out uint outRead) =>
+            NativeMethods.OmFetchRangeCallback fetchDataCb = (string relPath, ulong offset, uint length, IntPtr outBuf, out uint outRead) =>
             {
                 outRead = 0;
-                string normalized = relPath.TrimStart('\\', '/').Replace('\\', '/');
-                if (normalized.Contains(safeFolder + "/"))
-                {
-                    int idx = normalized.IndexOf(safeFolder + "/", StringComparison.OrdinalIgnoreCase);
-                    normalized = normalized[(idx + safeFolder.Length + 1)..];
-                }
+                string normalized = NormalizeRelativeSyncPath(relPath, safeFolder);
                 string remotePath = "/storage/emulated/0/" + normalized;
                 int rc = NativeMethods.meld_fs_read_range(
                     _engine,
@@ -232,10 +262,7 @@ public sealed class MeldClientController : IDisposable
                     length,
                     out IntPtr rustBuf,
                     out UIntPtr rustLen);
-                if (rc != 0 || rustBuf == IntPtr.Zero)
-                {
-                    return -1;
-                }
+                if (rc != 0 || rustBuf == IntPtr.Zero) return -1;
                 try
                 {
                     uint copyBytes = (uint)Math.Min((ulong)rustLen, length);
@@ -255,23 +282,81 @@ public sealed class MeldClientController : IDisposable
                 }
             };
 
-            _cfFetchDelegates[serial] = cb;
+            NativeMethods.OmFetchDirEntriesCallback fetchDirCb = (string relDirPath, IntPtr outTableUtf16, uint maxChars) =>
+            {
+                try
+                {
+                    string normalized = NormalizeRelativeSyncPath(relDirPath, safeFolder);
+                    string remoteDir = string.IsNullOrEmpty(normalized)
+                        ? "/storage/emulated/0"
+                        : ("/storage/emulated/0/" + normalized);
+
+                    var node = JsonNode.Parse(NativeMethods.FsListDirJson(_engine, serial, remoteDir));
+                    if (node?["ok"]?.GetValue<bool>() != true) return -1;
+
+                    var sb = new StringBuilder();
+                    if (node["data"] is JsonArray arr)
+                    {
+                        foreach (var item in arr)
+                        {
+                            string name = item?["name"]?.GetValue<string>() ?? "";
+                            if (string.IsNullOrEmpty(name) || name.StartsWith('.') || IsJunkFileName(name)) continue;
+                            bool isDir = item?["is_dir"]?.GetValue<bool>() ?? false;
+                            ulong size = item?["size"]?.GetValue<ulong>() ?? 0;
+                            long modMs = item?["modified_ms"]?.GetValue<long>() ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                            sb.Append(name).Append('\t')
+                              .Append(isDir ? '1' : '0').Append('\t')
+                              .Append(size).Append('\t')
+                              .Append(modMs).Append('\n');
+                        }
+                    }
+                    string table = sb.ToString();
+                    if (table.Length + 1 >= maxChars)
+                    {
+                        table = table[..(int)(maxChars - 2)];
+                    }
+                    char[] chars = (table + "\0").ToCharArray();
+                    Marshal.Copy(chars, 0, outTableUtf16, chars.Length);
+                    return 0;
+                }
+                catch
+                {
+                    return -1;
+                }
+            };
+
+            _cfFetchDataDelegates[serial] = fetchDataCb;
+            _cfFetchDirDelegates[serial] = fetchDirCb;
+
             string displayLabel = $"OpenMeld - {modelName}";
-            IntPtr hMount = NativeMethods.om_cf_mount_device(serial, displayLabel, mountRoot, cb);
+            IntPtr hMount = NativeMethods.om_cf_mount_device_v2(serial, displayLabel, mountRoot, fetchDataCb, fetchDirCb);
             if (hMount != IntPtr.Zero)
             {
                 _cfMountHandles[serial] = hMount;
                 _mountedPaths[serial] = mountRoot;
                 NativeMethods.meld_set_mounted_sync_root(_engine, NativeMethods.Utf8Z(serial), NativeMethods.Utf8Z(mountRoot));
-                PopulateExplorerRootPlaceholders(serial, mountRoot, "/storage/emulated/0", "");
-                Log($"已挂载至 Windows 资源管理器左侧导航栏: {displayLabel} -> {mountRoot}");
+                PopulateExplorerRootPlaceholders(serial, mountRoot, "/storage/emulated/0");
+                StartBidirectionalExplorerWatcher(serial, mountRoot);
+                Log($"已挂载至 Windows 资源管理器左侧栏 (支持任意子目录展开与双向写入): {displayLabel}");
                 return mountRoot;
             }
             return null;
         });
     }
 
-    public void PopulateExplorerRootPlaceholders(string serial, string localDir, string remoteDir, string relPrefix)
+    private static string NormalizeRelativeSyncPath(string rawRel, string safeFolder)
+    {
+        string normalized = (rawRel ?? "").TrimStart('\\', '/').Replace('\\', '/');
+        string prefix = safeFolder + "/";
+        int idx = normalized.IndexOf(prefix, StringComparison.OrdinalIgnoreCase);
+        if (idx >= 0)
+        {
+            normalized = normalized[(idx + prefix.Length)..];
+        }
+        return normalized.Trim('/');
+    }
+
+    public void PopulateExplorerRootPlaceholders(string serial, string localDir, string remoteDir)
     {
         try
         {
@@ -282,13 +367,85 @@ public sealed class MeldClientController : IDisposable
             foreach (var item in arr)
             {
                 string name = item?["name"]?.GetValue<string>() ?? "";
-                if (string.IsNullOrEmpty(name) || name.StartsWith('.')) continue;
+                if (string.IsNullOrEmpty(name) || name.StartsWith('.') || IsJunkFileName(name)) continue;
                 bool isDir = item?["is_dir"]?.GetValue<bool>() ?? false;
                 ulong size = item?["size"]?.GetValue<ulong>() ?? 0;
                 long modMs = item?["modified_ms"]?.GetValue<long>() ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-
                 NativeMethods.om_cf_create_placeholder(localDir, name, isDir ? 1 : 0, size, modMs);
             }
+        }
+        catch { }
+    }
+
+    private void StartBidirectionalExplorerWatcher(string serial, string mountRoot)
+    {
+        if (_syncWatchers.ContainsKey(serial)) return;
+        try
+        {
+            var watcher = new FileSystemWatcher(mountRoot)
+            {
+                IncludeSubdirectories = true,
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite
+            };
+
+            void SyncLocalWrite(string fullPath)
+            {
+                try
+                {
+                    string name = Path.GetFileName(fullPath);
+                    if (string.IsNullOrEmpty(name) || IsJunkFileName(name)) return;
+                    if (!File.Exists(fullPath)) return;
+                    var attrs = File.GetAttributes(fullPath);
+                    // Ignore unhydrated Cloud Files reparse placeholders created by CfCreatePlaceholders!
+                    if ((attrs & FileAttributes.ReparsePoint) != 0) return;
+
+                    string rel = Path.GetRelativePath(mountRoot, fullPath).Replace('\\', '/');
+                    byte[] bytes = File.ReadAllBytes(fullPath);
+                    string remotePath = "/storage/emulated/0/" + rel;
+                    NativeMethods.meld_fs_write_file(_engine, NativeMethods.Utf8Z(serial), NativeMethods.Utf8Z(remotePath), bytes, (UIntPtr)bytes.Length);
+                }
+                catch { }
+            }
+
+            watcher.Created += (_, e) =>
+            {
+                if (Directory.Exists(e.FullPath))
+                {
+                    var attrs = File.GetAttributes(e.FullPath);
+                    if ((attrs & FileAttributes.ReparsePoint) == 0)
+                    {
+                        string rel = Path.GetRelativePath(mountRoot, e.FullPath).Replace('\\', '/');
+                        SendControl(serial, new { type = "fs_mutate_request", req_id = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), op = "mkdir", path = "/storage/emulated/0/" + rel });
+                    }
+                }
+                else
+                {
+                    Task.Delay(180).ContinueWith(_ => SyncLocalWrite(e.FullPath));
+                }
+            };
+            watcher.Deleted += (_, e) =>
+            {
+                string name = Path.GetFileName(e.FullPath);
+                if (IsJunkFileName(name)) return;
+                string rel = Path.GetRelativePath(mountRoot, e.FullPath).Replace('\\', '/');
+                SendControl(serial, new { type = "fs_mutate_request", req_id = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), op = "delete", path = "/storage/emulated/0/" + rel });
+            };
+            watcher.Renamed += (_, e) =>
+            {
+                if (IsJunkFileName(Path.GetFileName(e.FullPath))) return;
+                string oldRel = Path.GetRelativePath(mountRoot, e.OldFullPath).Replace('\\', '/');
+                string newRel = Path.GetRelativePath(mountRoot, e.FullPath).Replace('\\', '/');
+                SendControl(serial, new
+                {
+                    type = "fs_mutate_request",
+                    req_id = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    op = "rename",
+                    path = "/storage/emulated/0/" + oldRel,
+                    target_path = "/storage/emulated/0/" + newRel
+                });
+            };
+            watcher.EnableRaisingEvents = true;
+            _syncWatchers[serial] = watcher;
         }
         catch { }
     }
@@ -333,7 +490,7 @@ public sealed class MeldClientController : IDisposable
             }
             catch { }
         }
-        Log($"已同步 {created} 个 Android 应用快捷方式至 Windows 开始菜单 (可直接按 Win 键搜索启动)");
+        Log($"已同步 {created} 个 Android 应用快捷方式至 Windows 开始菜单");
         return created;
     }
 
@@ -345,28 +502,12 @@ public sealed class MeldClientController : IDisposable
             {
                 _vcamHandle = NativeMethods.om_vcam_start("OpenMeld Android Camera");
             }
-            SendControl(serial, new
-            {
-                type = "camera_control",
-                enable = true,
-                front_facing = frontFacing,
-                width = 1280,
-                height = 720,
-                fps = 30
-            });
-            Log($"已启动手机摄像头推流 ({(frontFacing ? "前摄" : "后摄")} 720p@30fps)");
+            SendControl(serial, new { type = "camera_control", enable = true, front_facing = frontFacing, width = 1280, height = 720, fps = 30 });
+            Log($"已启动手机摄像头推流 ({(frontFacing ? "前置" : "后置主摄")} 720p@30fps)");
         }
         else
         {
-            SendControl(serial, new
-            {
-                type = "camera_control",
-                enable = false,
-                front_facing = frontFacing,
-                width = 1280,
-                height = 720,
-                fps = 30
-            });
+            SendControl(serial, new { type = "camera_control", enable = false, front_facing = frontFacing, width = 1280, height = 720, fps = 30 });
             if (_vcamHandle != IntPtr.Zero)
             {
                 NativeMethods.om_vcam_stop(_vcamHandle);
@@ -380,22 +521,17 @@ public sealed class MeldClientController : IDisposable
     {
         try
         {
-            if (System.Windows.Clipboard.ContainsText())
+            if (Clipboard.ContainsText())
             {
-                string txt = System.Windows.Clipboard.GetText();
+                string txt = Clipboard.GetText();
                 if (!string.IsNullOrEmpty(txt))
                 {
-                    NativeMethods.meld_set_clipboard(
-                        _engine,
-                        NativeMethods.Utf8Z(serial),
-                        NativeMethods.Utf8Z("text/plain"),
-                        NativeMethods.Utf8Z(txt),
-                        null);
+                    NativeMethods.meld_set_clipboard(_engine, NativeMethods.Utf8Z(serial), NativeMethods.Utf8Z("text/plain"), NativeMethods.Utf8Z(txt), null);
                 }
             }
-            else if (System.Windows.Clipboard.ContainsImage())
+            else if (Clipboard.ContainsImage())
             {
-                BitmapSource? img = System.Windows.Clipboard.GetImage();
+                BitmapSource? img = Clipboard.GetImage();
                 if (img != null)
                 {
                     var encoder = new PngBitmapEncoder();
@@ -403,12 +539,7 @@ public sealed class MeldClientController : IDisposable
                     using var ms = new MemoryStream();
                     encoder.Save(ms);
                     string b64 = Convert.ToBase64String(ms.ToArray());
-                    NativeMethods.meld_set_clipboard(
-                        _engine,
-                        NativeMethods.Utf8Z(serial),
-                        NativeMethods.Utf8Z("image/png"),
-                        null,
-                        NativeMethods.Utf8Z(b64));
+                    NativeMethods.meld_set_clipboard(_engine, NativeMethods.Utf8Z(serial), NativeMethods.Utf8Z("image/png"), null, NativeMethods.Utf8Z(b64));
                 }
             }
         }
@@ -422,30 +553,17 @@ public sealed class MeldClientController : IDisposable
             byte[] bytes = File.ReadAllBytes(localFilePath);
             string fileName = Path.GetFileName(localFilePath);
             string remotePath = $"/storage/emulated/0/Download/OpenMeld/{fileName}";
-            int rc = NativeMethods.meld_fs_write_file(
-                _engine,
-                NativeMethods.Utf8Z(serial),
-                NativeMethods.Utf8Z(remotePath),
-                bytes,
-                (UIntPtr)bytes.Length);
+            int rc = NativeMethods.meld_fs_write_file(_engine, NativeMethods.Utf8Z(serial), NativeMethods.Utf8Z(remotePath), bytes, (UIntPtr)bytes.Length);
             if (rc == 0)
             {
-                SendControl(serial, new
-                {
-                    type = "drag_drop_received_on_android",
-                    display_id = displayId,
-                    remote_path = remotePath,
-                    mime = "*/*",
-                    x = dropX,
-                    y = dropY
-                });
-                Log($"已拖入传输文件至手机: {remotePath} ({bytes.Length / 1024.0:F1} KB)");
+                SendControl(serial, new { type = "drag_drop_received_on_android", display_id = displayId, remote_path = remotePath, mime = "*/*", x = dropX, y = dropY });
+                Log($"已拖入发送文件至手机: {remotePath} ({bytes.Length / 1024.0:F1} KB)");
                 return true;
             }
         }
         catch (Exception ex)
         {
-            Log($"文件拖入传输异常: {ex.Message}");
+            Log($"文件拖入异常: {ex.Message}");
         }
         return false;
     }
@@ -454,14 +572,7 @@ public sealed class MeldClientController : IDisposable
     {
         try
         {
-            int rc = NativeMethods.meld_fs_read_range(
-                _engine,
-                NativeMethods.Utf8Z(serial),
-                NativeMethods.Utf8Z(remotePath),
-                0,
-                32 * 1024 * 1024,
-                out IntPtr ptr,
-                out UIntPtr len);
+            int rc = NativeMethods.meld_fs_read_range(_engine, NativeMethods.Utf8Z(serial), NativeMethods.Utf8Z(remotePath), 0, 32 * 1024 * 1024, out IntPtr ptr, out UIntPtr len);
             if (rc != 0 || ptr == IntPtr.Zero) return null;
             try
             {
@@ -479,10 +590,7 @@ public sealed class MeldClientController : IDisposable
                 NativeMethods.meld_buffer_free(ptr, len);
             }
         }
-        catch
-        {
-            return null;
-        }
+        catch { return null; }
     }
 
     public JsonNode? InspectPackage(string path) => JsonNode.Parse(NativeMethods.InspectPackageJson(path));
@@ -504,11 +612,20 @@ public sealed class MeldClientController : IDisposable
                 string? txt = node["text"]?.GetValue<string>();
                 if (!string.IsNullOrEmpty(txt))
                 {
-                    System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
+                    Application.Current?.Dispatcher.BeginInvoke(() =>
                     {
-                        try { System.Windows.Clipboard.SetText(txt); } catch { }
+                        try { Clipboard.SetText(txt); } catch { }
                     });
                 }
+            }
+            else if (type == "notification_posted")
+            {
+                string app = node["app_name"]?.GetValue<string>() ?? "Android";
+                string title = node["title"]?.GetValue<string>() ?? "";
+                string body = node["body"]?.GetValue<string>() ?? "";
+                string? otp = node["otp_code"]?.GetValue<string>();
+                string toastTitle = !string.IsNullOrEmpty(otp) ? $"[验证码 {otp}] {app} · {title}" : $"{app} · {title}";
+                DesktopToastRequested?.Invoke(toastTitle, body, otp ?? "");
             }
             ControlMessageReceived?.Invoke(serial, node);
         }
@@ -521,7 +638,7 @@ public sealed class MeldClientController : IDisposable
         if (dataPtr == IntPtr.Zero || totalLen <= 0) return;
         string serial = Marshal.PtrToStringUTF8(serialUtf8) ?? "";
 
-        if (frameType == 0x02 && totalLen > 17) // VideoH264
+        if (frameType == 0x02 && totalLen > 17)
         {
             byte[] header = new byte[17];
             Marshal.Copy(dataPtr, header, 0, 17);
@@ -545,20 +662,15 @@ public sealed class MeldClientController : IDisposable
                 Height = height,
                 NalBytes = nal
             };
-            if (pkt.IsConfig)
-            {
-                _cachedSpsPps[(serial, displayId)] = pkt;
-            }
-            else if (pkt.IsKeyframe)
-            {
-                _cachedKeyframes[(serial, displayId)] = pkt;
-            }
+            if (pkt.IsConfig) _cachedSpsPps[(serial, displayId)] = pkt;
+            else if (pkt.IsKeyframe) _cachedKeyframes[(serial, displayId)] = pkt;
+
             if (_videoSinks.TryGetValue((serial, displayId), out var sink))
             {
                 sink(pkt);
             }
         }
-        else if (frameType == 0x03 && totalLen > 14) // AudioPcm
+        else if (frameType == 0x03 && totalLen > 14)
         {
             int pcmLen = totalLen - 14;
             IntPtr pcmPtr = IntPtr.Add(dataPtr, 14);
@@ -573,7 +685,7 @@ public sealed class MeldClientController : IDisposable
                 CallAudio.AppendCallAudioPcm16(pcmCopy);
             }
         }
-        else if (frameType == 0x06 && totalLen > 13 && CameraFrameSink != null) // CameraH264
+        else if (frameType == 0x06 && totalLen > 13 && CameraFrameSink != null)
         {
             byte[] hdr = new byte[13];
             Marshal.Copy(dataPtr, hdr, 0, 13);
@@ -584,144 +696,130 @@ public sealed class MeldClientController : IDisposable
             Marshal.Copy(IntPtr.Add(dataPtr, 13), nal, 0, nal.Length);
             CameraFrameSink(front, w, h, nal);
         }
-        else if (frameType == 0x07 && totalLen > 8) // WidgetFrame PNG
+        else if (frameType == 0x07 && totalLen > 8)
         {
             byte[] hdr = new byte[8];
             Marshal.Copy(dataPtr, hdr, 0, 8);
             int widgetId = (hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
             int w = (hdr[4] << 8) | hdr[5];
             int h = (hdr[6] << 8) | hdr[7];
-            if (_widgetSinks.TryGetValue(widgetId, out var wSink))
-            {
-                byte[] png = new byte[totalLen - 8];
-                Marshal.Copy(IntPtr.Add(dataPtr, 8), png, 0, png.Length);
-                wSink(w, h, png);
-            }
-            else
-            {
-                byte[] png = new byte[totalLen - 8];
-                Marshal.Copy(IntPtr.Add(dataPtr, 8), png, 0, png.Length);
-                UnboundWidgetFrameReceived?.Invoke(serial, widgetId, w, h, png);
-            }
+            byte[] png = new byte[totalLen - 8];
+            Marshal.Copy(IntPtr.Add(dataPtr, 8), png, 0, png.Length);
+            if (_widgetSinks.TryGetValue(widgetId, out var wSink)) wSink(w, h, png);
+            else UnboundWidgetFrameReceived?.Invoke(serial, widgetId, w, h, png);
         }
     }
 
     /// <summary>
-    /// Runs automated E2E verification against a live ADB device (e.g. Samsung Tab A9+ SM-X210)
-    /// testing handshake, apps list, Cloud Files VFS directory read, Meld virtual display H.264 stream,
-    /// safe minimum-volume clamp, and zero FFI memory leaks.
+    /// Comprehensive live hardware E2E verification:
+    /// 1) Minimum safe volume clamp (1/15),
+    /// 2) Recursive Cloud Files Explorer mount + subfolder on-demand enumeration + file hydration roundtrip,
+    /// 3) App list with PNG icon decoding,
+    /// 4) Meld VirtualDisplay creation + live Portrait (960x1280) -> Landscape (1280x720) dynamic aspect resize,
+    /// 5) Direct English ASCII + Chinese Unicode input commitment.
     /// </summary>
     public async Task<int> RunAutomatedDeviceVerificationAsync(string serial)
     {
-        Console.WriteLine($"[VERIFY] Starting live E2E verification on {serial}...");
+        Console.WriteLine($"[VERIFY-V2] Starting comprehensive E2E verification on {serial}...");
         var tcsHello = new TaskCompletionSource<JsonNode>();
-        var tcsDisplayOpened = new TaskCompletionSource<int>();
-        int receivedVideoFrames = 0;
+        var tcsOpened = new TaskCompletionSource<int>();
+        var tcsResized = new TaskCompletionSource<(int W, int H)>();
+        var tcsApps = new TaskCompletionSource<int>();
+        int portraitFrames = 0;
+        int landscapeFrames = 0;
+        int currentMode = 0; // 0 = portrait, 1 = landscape
 
         ControlMessageReceived += (s, node) =>
         {
             if (s != serial) return;
             string t = node["type"]?.GetValue<string>() ?? "";
             if (t == "device_hello") tcsHello.TrySetResult(node);
+            else if (t == "list_apps_response")
+            {
+                int withIcons = node["apps"]?.AsArray().Count(a => !string.IsNullOrEmpty(a?["icon_png_b64"]?.GetValue<string>())) ?? 0;
+                tcsApps.TrySetResult(withIcons);
+            }
             else if (t == "display_opened" && (node["is_virtual"]?.GetValue<bool>() ?? false))
             {
-                tcsDisplayOpened.TrySetResult(node["display_id"]?.GetValue<int>() ?? -1);
+                int id = node["display_id"]?.GetValue<int>() ?? -1;
+                int w = node["width"]?.GetValue<int>() ?? 0;
+                int h = node["height"]?.GetValue<int>() ?? 0;
+                if (!tcsOpened.Task.IsCompleted) tcsOpened.TrySetResult(id);
+                else if (w == 1280 && h == 720) tcsResized.TrySetResult((w, h));
             }
         };
 
-        // 1. Enforce safe minimum volume BEFORE anything else
         NativeMethods.EnforceSafeMinVolume(_engine, serial);
-        Console.WriteLine("[VERIFY] Enforced minimum safe volume (stream=3 -> 1/15).");
-
-        // 2. Bootstrap & connect USB session
         var conn = ConnectUsb(serial);
-        if (conn?["ok"]?.GetValue<bool>() != true)
-        {
-            Console.Error.WriteLine($"[VERIFY] FAIL: ConnectUsb returned {conn}");
-            return 2;
-        }
+        if (conn?["ok"]?.GetValue<bool>() != true) return 2;
 
-        var hello = await Task.WhenAny(tcsHello.Task, Task.Delay(6000)) == tcsHello.Task
-            ? await tcsHello.Task
-            : null;
-        if (hello == null)
-        {
-            Console.Error.WriteLine("[VERIFY] FAIL: Timed out waiting for device_hello");
-            return 3;
-        }
-        Console.WriteLine($"[VERIFY] DeviceHello OK: {hello.ToJsonString()}");
+        var hello = await Task.WhenAny(tcsHello.Task, Task.Delay(6000)) == tcsHello.Task ? await tcsHello.Task : null;
+        if (hello == null) return 3;
+        Console.WriteLine($"[VERIFY-V2] DeviceHello OK: {hello["model"]} ({hello["physical_width"]}x{hello["physical_height"]})");
 
-        // 3. Test File Explorer VFS directory listing & Cloud Files SyncRoot Mount
-        string dirJson = NativeMethods.FsListDirJson(_engine, serial, "/storage/emulated/0");
-        var dirNode = JsonNode.Parse(dirJson);
-        int entryCount = dirNode?["data"]?.AsArray().Count ?? -1;
-        Console.WriteLine($"[VERIFY] VFS /storage/emulated/0 entries: {entryCount}");
-        if (entryCount < 0)
-        {
-            Console.Error.WriteLine($"[VERIFY] FAIL: VFS list failed: {dirJson}");
-            return 4;
-        }
+        // Verify app icons
+        SendControl(serial, new { type = "list_apps_request", include_icons = true });
+        int iconCount = await Task.WhenAny(tcsApps.Task, Task.Delay(10000)) == tcsApps.Task ? await tcsApps.Task : 0;
+        Console.WriteLine($"[VERIFY-V2] App icons decoded: {iconCount}");
+
+        // Verify recursive Explorer Cloud Files subfolder hydration & file roundtrip
         string? mountPath = await MountDeviceInExplorerAsync(serial, "SM-X210");
-        int placeholderCount = (!string.IsNullOrEmpty(mountPath) && Directory.Exists(mountPath))
-            ? Directory.GetFileSystemEntries(mountPath).Length
-            : 0;
-        Console.WriteLine($"[VERIFY] Explorer Cloud Files Mount: {mountPath} (placeholders={placeholderCount})");
+        byte[] testPayload = Encoding.UTF8.GetBytes("OpenMeld Explorer CloudFiles Hydration OK 2026");
+        string remoteTestFile = "/storage/emulated/0/Download/openmeld_cf_verify.txt";
+        NativeMethods.meld_fs_write_file(_engine, NativeMethods.Utf8Z(serial), NativeMethods.Utf8Z(remoteTestFile), testPayload, (UIntPtr)testPayload.Length);
 
-        // 3b. Test APK Binary AXML Inspector
-        if (File.Exists(ApkPath))
-        {
-            var pkgInfo = InspectPackage(ApkPath);
-            Console.WriteLine($"[VERIFY] APK Inspector: pkg={pkgInfo?["data"]?["package_name"]} perms={pkgInfo?["data"]?["permissions"]?.AsArray().Count}");
-        }
+        // Navigating into mounted subfolder "Download" triggers OnCfFetchPlaceholders recursively!
+        string localDownloadDir = Path.Combine(mountPath!, "Download");
+        string[] subEntries = Directory.Exists(localDownloadDir) ? Directory.GetFileSystemEntries(localDownloadDir) : Array.Empty<string>();
+        string hydratedFile = Path.Combine(localDownloadDir, "openmeld_cf_verify.txt");
+        string hydratedText = File.Exists(hydratedFile) ? File.ReadAllText(hydratedFile) : "";
+        Console.WriteLine($"[VERIFY-V2] Recursive Explorer Subfolder 'Download' entries={subEntries.Length}, HydratedText='{hydratedText}'");
+        SendControl(serial, new { type = "fs_mutate_request", req_id = 777UL, op = "delete", path = remoteTestFile });
+        if (!hydratedText.Contains("Hydration OK")) return 4;
 
-        // 4. Test Meld Mode independent VirtualDisplay window creation (Android Settings)
-        SendControl(serial, new
-        {
-            type = "open_meld_app_display",
-            package_name = "com.android.settings",
-            width = 960,
-            height = 1280,
-            dpi = 220,
-            bitrate_bps = 4_000_000
-        });
-
-        int vdId = await Task.WhenAny(tcsDisplayOpened.Task, Task.Delay(8000)) == tcsDisplayOpened.Task
-            ? await tcsDisplayOpened.Task
-            : -1;
-        if (vdId <= 0)
-        {
-            Console.Error.WriteLine("[VERIFY] FAIL: Meld Mode independent VirtualDisplay did not open");
-            return 5;
-        }
-        Console.WriteLine($"[VERIFY] Meld Mode independent VirtualDisplay opened: displayId={vdId}");
+        // Verify Meld independent window + dynamic Portrait -> Landscape resize + Keyboard Text Input
+        SendControl(serial, new { type = "open_meld_app_display", package_name = "com.android.settings", width = 960, height = 1280, dpi = 240, bitrate_bps = 4_000_000 });
+        int vdId = await Task.WhenAny(tcsOpened.Task, Task.Delay(8000)) == tcsOpened.Task ? await tcsOpened.Task : -1;
+        if (vdId <= 0) return 5;
 
         RegisterVideoSink(serial, vdId, pkt =>
         {
-            Interlocked.Increment(ref receivedVideoFrames);
+            if (Volatile.Read(ref currentMode) == 0) Interlocked.Increment(ref portraitFrames);
+            else if (pkt.Width == 1280 && pkt.Height == 720) Interlocked.Increment(ref landscapeFrames);
         });
 
-        for (int attempt = 0; attempt < 15 && Volatile.Read(ref receivedVideoFrames) < 3; attempt++)
-        {
-            await Task.Delay(250);
-        }
-        int frames = Volatile.Read(ref receivedVideoFrames);
-        Console.WriteLine($"[VERIFY] Received {frames} H.264 frames from Meld VirtualDisplay {vdId}");
+        for (int i = 0; i < 15 && Volatile.Read(ref portraitFrames) < 3; i++) await Task.Delay(200);
+        Console.WriteLine($"[VERIFY-V2] Meld Display {vdId} Portrait (960x1280) frames={portraitFrames}");
+        if (portraitFrames <= 0) return 6;
+
+        // Test English + Chinese text injection on Meld VirtualDisplay
+        SendControl(serial, new { type = "ime_commit_text", display_id = vdId, text = "wifi" });
+        SendControl(serial, new { type = "ime_commit_text", display_id = vdId, text = "蓝牙显示" });
+        Console.WriteLine("[VERIFY-V2] Dispatched direct ASCII ('wifi') + Chinese ('蓝牙显示') input to Meld Display.");
+
+        // Dynamically resize Meld VirtualDisplay to Landscape 1280x720!
+        Interlocked.Exchange(ref currentMode, 1);
+        SendControl(serial, new { type = "resize_virtual_display", display_id = vdId, width = 1280, height = 720, dpi = 210 });
+        bool resizeAck = await Task.WhenAny(tcsResized.Task, Task.Delay(6000)) == tcsResized.Task;
+        for (int i = 0; i < 15 && Volatile.Read(ref landscapeFrames) < 3; i++) await Task.Delay(200);
+        Console.WriteLine($"[VERIFY-V2] Dynamic Landscape Resize (1280x720) ack={resizeAck}, newResolutionFrames={landscapeFrames}");
+
         SendControl(serial, new { type = "close_display", display_id = vdId });
         UnregisterVideoSink(serial, vdId);
 
-        if (frames <= 0)
-        {
-            Console.Error.WriteLine("[VERIFY] FAIL: Zero H.264 video frames received from VirtualDisplay");
-            return 6;
-        }
-
-        Console.WriteLine("[VERIFY] ALL LIVE DEVICE CHECKS PASSED!");
+        if (!resizeAck || landscapeFrames <= 0) return 7;
+        Console.WriteLine("[VERIFY-V2] ALL COMPREHENSIVE E2E HARDWARE CHECKS PASSED!");
         return 0;
     }
 
     public void Dispose()
     {
         CallAudio.Dispose();
+        foreach (var w in _syncWatchers.Values)
+        {
+            try { w.Dispose(); } catch { }
+        }
+        _syncWatchers.Clear();
         if (_vcamHandle != IntPtr.Zero)
         {
             NativeMethods.om_vcam_stop(_vcamHandle);

@@ -19,6 +19,7 @@ target_include_directories(openmeld_shell PRIVATE src)
 target_link_libraries(openmeld_shell PRIVATE
     d3d11
     dxgi
+    d3dcompiler
     mfplat
     mfuuid
     mf

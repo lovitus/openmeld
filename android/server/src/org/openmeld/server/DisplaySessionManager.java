@@ -7,8 +7,11 @@ import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.graphics.Rect;
+import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.Surface;
 
@@ -41,14 +44,73 @@ public final class DisplaySessionManager {
 
     private final Context systemContext;
     private final Map<Integer, ActiveStream> activeStreams = new ConcurrentHashMap<>();
+    private DisplayManager.DisplayListener rotationListener;
+    private int lastMainMaxSize = 1600;
+    private int lastMainBitrate = 8_000_000;
+    private int lastMainFps = 60;
+    private volatile WireProtocol.Writer mainMirrorWriter;
+    private int lastPhysicalW = 0;
+    private int lastPhysicalH = 0;
 
     public DisplaySessionManager(Context systemContext) {
         this.systemContext = systemContext;
+        registerMainRotationWatcher();
+    }
+
+    private void registerMainRotationWatcher() {
+        if (systemContext == null) return;
+        try {
+            final DisplayManager dm = (DisplayManager) systemContext.getSystemService(Context.DISPLAY_SERVICE);
+            if (dm == null) return;
+            Handler h = new Handler(Looper.getMainLooper());
+            rotationListener = new DisplayManager.DisplayListener() {
+                @Override
+                public void onDisplayAdded(int displayId) {}
+
+                @Override
+                public void onDisplayRemoved(int displayId) {}
+
+                @Override
+                public void onDisplayChanged(int displayId) {
+                    if (displayId != Display.DEFAULT_DISPLAY) return;
+                    if (!activeStreams.containsKey(0) || mainMirrorWriter == null) return;
+                    int[] cur = queryRotatedDisplayMetrics(systemContext);
+                    if (cur[0] != lastPhysicalW || cur[1] != lastPhysicalH) {
+                        try {
+                            openMainDisplay(mainMirrorWriter, lastMainMaxSize, lastMainBitrate, lastMainFps);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+            };
+            dm.registerDisplayListener(rotationListener, h);
+        } catch (Throwable ignored) {
+        }
     }
 
     private static int align8(int v) {
         int a = (v / 8) * 8;
         return Math.max(256, a);
+    }
+
+    public static int[] queryRotatedDisplayMetrics(Context ctx) {
+        if (ctx != null) {
+            try {
+                DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+                if (dm != null) {
+                    Display d = dm.getDisplay(Display.DEFAULT_DISPLAY);
+                    if (d != null) {
+                        DisplayMetrics metrics = new DisplayMetrics();
+                        d.getRealMetrics(metrics);
+                        if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+                            return new int[]{metrics.widthPixels, metrics.heightPixels, metrics.densityDpi};
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return queryPhysicalDisplayMetrics();
     }
 
     public static int[] queryPhysicalDisplayMetrics() {
@@ -78,8 +140,15 @@ public final class DisplaySessionManager {
 
     public synchronized void openMainDisplay(WireProtocol.Writer writer, int maxSize, int bitrate, int maxFps) throws Exception {
         closeDisplay(0, writer, false);
-        int[] phys = queryPhysicalDisplayMetrics();
+        this.mainMirrorWriter = writer;
+        this.lastMainMaxSize = maxSize;
+        this.lastMainBitrate = bitrate;
+        this.lastMainFps = maxFps;
+
+        int[] phys = queryRotatedDisplayMetrics(systemContext);
         int srcW = phys[0], srcH = phys[1], dpi = phys[2];
+        this.lastPhysicalW = srcW;
+        this.lastPhysicalH = srcH;
         int outW = srcW, outH = srcH;
         if (maxSize > 0 && Math.max(srcW, srcH) > maxSize) {
             if (srcW >= srcH) {
@@ -162,7 +231,21 @@ public final class DisplaySessionManager {
             return;
         }
         try {
-            stream.resize(align8(width), align8(height), dpi > 0 ? dpi : stream.dpi, writer);
+            int newW = align8(width);
+            int newH = align8(height);
+            int newDpi = dpi > 0 ? dpi : stream.dpi;
+            stream.resize(newW, newH, newDpi, writer);
+            if (writer != null) {
+                JSONObject resized = new JSONObject();
+                resized.put("type", "display_opened");
+                resized.put("display_id", displayId);
+                if (stream.packageName != null) resized.put("package_name", stream.packageName);
+                resized.put("width", newW);
+                resized.put("height", newH);
+                resized.put("dpi", newDpi);
+                resized.put("is_virtual", true);
+                writer.sendJson(resized);
+            }
         } catch (Exception ignored) {
         }
     }

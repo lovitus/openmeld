@@ -5,7 +5,9 @@ typedef LONG NTSTATUS;
 #include <shlwapi.h>
 #include <string>
 #include <vector>
+#include <sstream>
 #include <mutex>
+#include <algorithm>
 
 #ifndef STATUS_SUCCESS
 #define STATUS_SUCCESS ((NTSTATUS)0x00000000L)
@@ -23,14 +25,13 @@ struct CloudMountContext {
     std::wstring clsidStr;
     CF_CONNECTION_KEY connectionKey{};
     bool cfConnected = false;
-    OmFetchRangeCallback fetchCb = nullptr;
+    OmFetchRangeCallback fetchDataCb = nullptr;
+    OmFetchDirEntriesCallback fetchDirCb = nullptr;
 };
 
 static std::mutex g_mountsMtx;
 static std::vector<CloudMountContext*> g_activeMounts;
 
-// Deterministic per-device Shell Namespace CLSID so the connected phone/tablet appears directly
-// in Windows 10 & Windows 11 File Explorer left navigation pane without requiring MSIX packaging!
 std::wstring BuildExplorerNamespaceClsid(const std::wstring& deviceId) {
     uint32_t hash = 2166136261u;
     for (wchar_t c : deviceId) {
@@ -56,7 +57,7 @@ void RegisterExplorerSidebarPin(const std::wstring& clsid, const std::wstring& d
 
     std::wstring iconKey = clsBase + L"\\DefaultIcon";
     if (RegCreateKeyExW(HKEY_CURRENT_USER, iconKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
-        std::wstring iconVal = L"%SystemRoot%\\System32\\imageres.dll,-196"; // Modern phone/tablet icon
+        std::wstring iconVal = L"%SystemRoot%\\System32\\imageres.dll,-196";
         RegSetValueExW(hKey, nullptr, 0, REG_EXPAND_SZ, reinterpret_cast<const BYTE*>(iconVal.c_str()), static_cast<DWORD>((iconVal.size() + 1) * sizeof(wchar_t)));
         RegCloseKey(hKey);
     }
@@ -110,17 +111,130 @@ void UnregisterExplorerSidebarPin(const std::wstring& clsid) {
     RegDeleteTreeW(HKEY_CURRENT_USER, clsBase.c_str());
 }
 
+// Converts NormalizedPath (e.g. "\Device\HarddiskVolume3\Users\fanli\OpenMeld\R9TX405TZDP\DCIM\Camera")
+// into a clean relative POSIX path ("DCIM/Camera") relative to ctx->rootPath!
+std::wstring ExtractRelativePathFromCallback(const CloudMountContext* ctx, const CF_CALLBACK_INFO* info) {
+    if (!ctx || !info) return L"";
+    std::wstring norm = info->NormalizedPath ? info->NormalizedPath : L"";
+    // Find folder suffix matching rootPath after drive letter (e.g. "\Users\fanli\OpenMeld\R9TX405TZDP")
+    std::wstring rootNoDrive = ctx->rootPath;
+    if (rootNoDrive.size() >= 2 && rootNoDrive[1] == L':') {
+        rootNoDrive = rootNoDrive.substr(2);
+    }
+    auto pos = norm.find(rootNoDrive);
+    std::wstring rel;
+    if (pos != std::wstring::npos) {
+        rel = norm.substr(pos + rootNoDrive.size());
+    } else if (info->FileIdentity && info->FileIdentityLength >= sizeof(wchar_t)) {
+        rel = static_cast<const wchar_t*>(info->FileIdentity);
+    }
+    while (!rel.empty() && (rel.front() == L'\\' || rel.front() == L'/')) rel.erase(rel.begin());
+    std::replace(rel.begin(), rel.end(), L'\\', L'/');
+    return rel;
+}
+
+// Triggered automatically by Windows Explorer whenever the user opens ANY unpopulated directory (e.g. DCIM, Camera, Download)!
+void CALLBACK OnCfFetchPlaceholders(
+    const CF_CALLBACK_INFO* callbackInfo,
+    const CF_CALLBACK_PARAMETERS* /*callbackParameters*/)
+{
+    if (!callbackInfo) return;
+    auto* ctx = reinterpret_cast<CloudMountContext*>(callbackInfo->CallbackContext);
+
+    CF_OPERATION_INFO opInfo{};
+    opInfo.StructSize = sizeof(opInfo);
+    opInfo.Type = CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS;
+    opInfo.ConnectionKey = callbackInfo->ConnectionKey;
+    opInfo.TransferKey = callbackInfo->TransferKey;
+
+    if (!ctx || !ctx->fetchDirCb) {
+        CF_OPERATION_PARAMETERS opParams{};
+        opParams.ParamSize = sizeof(opParams);
+        opParams.TransferPlaceholders.CompletionStatus = STATUS_UNSUCCESSFUL;
+        CfExecute(&opInfo, &opParams);
+        return;
+    }
+
+    std::wstring relDir = ExtractRelativePathFromCallback(ctx, callbackInfo);
+    std::vector<wchar_t> tableBuf(256 * 1024, L'\0');
+    int rc = ctx->fetchDirCb(relDir.c_str(), tableBuf.data(), static_cast<uint32_t>(tableBuf.size()));
+    if (rc != 0) {
+        CF_OPERATION_PARAMETERS opParams{};
+        opParams.ParamSize = sizeof(opParams);
+        opParams.TransferPlaceholders.CompletionStatus = STATUS_UNSUCCESSFUL;
+        CfExecute(&opInfo, &opParams);
+        return;
+    }
+
+    struct ParsedEntry {
+        std::wstring name;
+        std::wstring identity;
+        bool isDir;
+        uint64_t size;
+        int64_t modMs;
+    };
+    std::vector<ParsedEntry> parsed;
+    std::wstringstream ss(tableBuf.data());
+    std::wstring line;
+    while (std::getline(ss, line, L'\n')) {
+        if (line.empty()) continue;
+        size_t t1 = line.find(L'\t');
+        if (t1 == std::wstring::npos) continue;
+        size_t t2 = line.find(L'\t', t1 + 1);
+        if (t2 == std::wstring::npos) continue;
+        size_t t3 = line.find(L'\t', t2 + 1);
+        if (t3 == std::wstring::npos) continue;
+
+        ParsedEntry e{};
+        e.name = line.substr(0, t1);
+        e.isDir = (line.substr(t1 + 1, t2 - t1 - 1) == L"1");
+        e.size = _wcstoui64(line.substr(t2 + 1, t3 - t2 - 1).c_str(), nullptr, 10);
+        e.modMs = _wcstoi64(line.substr(t3 + 1).c_str(), nullptr, 10);
+        e.identity = relDir.empty() ? e.name : (relDir + L"/" + e.name);
+        parsed.push_back(std::move(e));
+    }
+
+    std::vector<CF_PLACEHOLDER_CREATE_INFO> infos;
+    infos.reserve(parsed.size());
+    for (const auto& e : parsed) {
+        LONGLONG ftTicks = (e.modMs * 10000LL) + 116444736000000000LL;
+        LARGE_INTEGER ft{};
+        ft.QuadPart = ftTicks;
+
+        CF_PLACEHOLDER_CREATE_INFO ci{};
+        ci.RelativeFileName = e.name.c_str();
+        ci.FileIdentity = e.identity.c_str();
+        ci.FileIdentityLength = static_cast<DWORD>((e.identity.size() + 1) * sizeof(wchar_t));
+        // For subdirectories, leave DISABLE_ON_DEMAND_POPULATION unset so opening child folders recursively invokes OnCfFetchPlaceholders!
+        ci.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
+        ci.FsMetadata.BasicInfo.CreationTime = ft;
+        ci.FsMetadata.BasicInfo.LastAccessTime = ft;
+        ci.FsMetadata.BasicInfo.LastWriteTime = ft;
+        ci.FsMetadata.BasicInfo.ChangeTime = ft;
+        ci.FsMetadata.BasicInfo.FileAttributes = e.isDir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+        ci.FsMetadata.FileSize.QuadPart = e.isDir ? 0 : static_cast<LONGLONG>(e.size);
+        infos.push_back(ci);
+    }
+
+    CF_OPERATION_PARAMETERS opParams{};
+    opParams.ParamSize = sizeof(opParams);
+    opParams.TransferPlaceholders.Flags = CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION;
+    opParams.TransferPlaceholders.CompletionStatus = STATUS_SUCCESS;
+    opParams.TransferPlaceholders.PlaceholderTotalCount.QuadPart = static_cast<LONGLONG>(infos.size());
+    opParams.TransferPlaceholders.PlaceholderArray = infos.empty() ? nullptr : infos.data();
+    opParams.TransferPlaceholders.PlaceholderCount = static_cast<DWORD>(infos.size());
+    CfExecute(&opInfo, &opParams);
+}
+
 void CALLBACK OnCfFetchData(
     const CF_CALLBACK_INFO* callbackInfo,
     const CF_CALLBACK_PARAMETERS* callbackParameters)
 {
     if (!callbackInfo || !callbackParameters) return;
     auto* ctx = reinterpret_cast<CloudMountContext*>(callbackInfo->CallbackContext);
-    if (!ctx || !ctx->fetchCb) return;
+    if (!ctx || !ctx->fetchDataCb) return;
 
-    const wchar_t* relPath = static_cast<const wchar_t*>(callbackInfo->FileIdentity);
-    if (!relPath) relPath = callbackInfo->NormalizedPath;
-
+    std::wstring relPath = ExtractRelativePathFromCallback(ctx, callbackInfo);
     uint64_t reqOffset = static_cast<uint64_t>(callbackParameters->FetchData.RequiredFileOffset.QuadPart);
     uint64_t reqLen = static_cast<uint64_t>(callbackParameters->FetchData.RequiredLength.QuadPart);
 
@@ -132,23 +246,7 @@ void CALLBACK OnCfFetchData(
     while (remaining > 0) {
         uint32_t ask = static_cast<uint32_t>(remaining > chunkCap ? chunkCap : remaining);
         uint32_t actualRead = 0;
-        int rc = ctx->fetchCb(relPath, curOffset, ask, chunk.data(), &actualRead);
-        if (rc != 0) {
-            CF_OPERATION_INFO opInfo{};
-            opInfo.StructSize = sizeof(opInfo);
-            opInfo.Type = CF_OPERATION_TYPE_TRANSFER_DATA;
-            opInfo.ConnectionKey = callbackInfo->ConnectionKey;
-            opInfo.TransferKey = callbackInfo->TransferKey;
-
-            CF_OPERATION_PARAMETERS opParams{};
-            opParams.ParamSize = sizeof(opParams);
-            opParams.TransferData.CompletionStatus = STATUS_UNSUCCESSFUL;
-            opParams.TransferData.Buffer = nullptr;
-            opParams.TransferData.Offset.QuadPart = static_cast<LONGLONG>(curOffset);
-            opParams.TransferData.Length.QuadPart = 0;
-            CfExecute(&opInfo, &opParams);
-            return;
-        }
+        int rc = ctx->fetchDataCb(relPath.c_str(), curOffset, ask, chunk.data(), &actualRead);
 
         CF_OPERATION_INFO opInfo{};
         opInfo.StructSize = sizeof(opInfo);
@@ -158,6 +256,11 @@ void CALLBACK OnCfFetchData(
 
         CF_OPERATION_PARAMETERS opParams{};
         opParams.ParamSize = sizeof(opParams);
+        if (rc != 0) {
+            opParams.TransferData.CompletionStatus = STATUS_UNSUCCESSFUL;
+            CfExecute(&opInfo, &opParams);
+            return;
+        }
         opParams.TransferData.CompletionStatus = STATUS_SUCCESS;
         opParams.TransferData.Buffer = chunk.data();
         opParams.TransferData.Offset.QuadPart = static_cast<LONGLONG>(curOffset);
@@ -171,17 +274,19 @@ void CALLBACK OnCfFetchData(
 }
 
 static CF_CALLBACK_REGISTRATION g_cfCallbacks[] = {
-    { CF_CALLBACK_TYPE_FETCH_DATA, OnCfFetchData },
+    { CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS, OnCfFetchPlaceholders },
+    { CF_CALLBACK_TYPE_FETCH_DATA,         OnCfFetchData },
     CF_CALLBACK_REGISTRATION_END
 };
 
 } // namespace
 
-OM_API void* om_cf_mount_device(
+OM_API void* om_cf_mount_device_v2(
     const wchar_t* device_id,
     const wchar_t* display_name,
     const wchar_t* local_root_path,
-    OmFetchRangeCallback fetch_callback)
+    OmFetchRangeCallback fetch_data_cb,
+    OmFetchDirEntriesCallback fetch_dir_cb)
 {
     if (!device_id || !display_name || !local_root_path) return nullptr;
     SHCreateDirectoryExW(nullptr, local_root_path, nullptr);
@@ -191,19 +296,18 @@ OM_API void* om_cf_mount_device(
     ctx->displayName = display_name;
     ctx->rootPath = local_root_path;
     ctx->clsidStr = BuildExplorerNamespaceClsid(ctx->deviceId);
-    ctx->fetchCb = fetch_callback;
+    ctx->fetchDataCb = fetch_data_cb;
+    ctx->fetchDirCb = fetch_dir_cb;
 
-    // 1. Pin directly into File Explorer Navigation Pane (works on Windows 10 19045 & Windows 11 22621+)
     RegisterExplorerSidebarPin(ctx->clsidStr, ctx->displayName, ctx->rootPath);
 
-    // 2. Register & connect Windows Cloud Files SyncRoot (cldapi.dll) for on-demand streaming hydration
     static const GUID kOpenMeldProviderId = {
         0x4f4d454c, 0x4400, 0x4a2b, { 0x9c, 0x11, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 }
     };
     CF_SYNC_REGISTRATION reg{};
     reg.StructSize = sizeof(reg);
     reg.ProviderName = L"OpenMeld";
-    reg.ProviderVersion = L"0.1.0";
+    reg.ProviderVersion = L"0.2.0";
     reg.SyncRootIdentity = device_id;
     reg.SyncRootIdentityLength = static_cast<DWORD>((wcslen(device_id) + 1) * sizeof(wchar_t));
     reg.ProviderId = kOpenMeldProviderId;
@@ -211,7 +315,8 @@ OM_API void* om_cf_mount_device(
     CF_SYNC_POLICIES policies{};
     policies.StructSize = sizeof(policies);
     policies.Hydration.Primary = CF_HYDRATION_POLICY_FULL;
-    policies.Population.Primary = CF_POPULATION_POLICY_FULL;
+    // CF_POPULATION_POLICY_PARTIAL instructs Windows Explorer to invoke OnCfFetchPlaceholders recursively for every directory!
+    policies.Population.Primary = CF_POPULATION_POLICY_PARTIAL;
     policies.InSync = CF_INSYNC_POLICY_NONE;
     policies.HardLink = CF_HARDLINK_POLICY_NONE;
 
@@ -232,15 +337,14 @@ OM_API void* om_cf_mount_device(
 }
 
 OM_API int om_cf_create_placeholder(
-    const wchar_t* local_root_path,
+    const wchar_t* local_dir_path,
     const wchar_t* relative_name,
     int is_directory,
     uint64_t file_size,
     int64_t modified_unix_ms)
 {
-    if (!local_root_path || !relative_name) return -1;
+    if (!local_dir_path || !relative_name) return -1;
 
-    // Convert Unix ms to Windows FILETIME (100ns intervals since Jan 1, 1601)
     LONGLONG ftTicks = (modified_unix_ms * 10000LL) + 116444736000000000LL;
     LARGE_INTEGER ft{};
     ft.QuadPart = ftTicks;
@@ -254,26 +358,12 @@ OM_API int om_cf_create_placeholder(
     info.FsMetadata.BasicInfo.LastAccessTime = ft;
     info.FsMetadata.BasicInfo.LastWriteTime = ft;
     info.FsMetadata.BasicInfo.ChangeTime = ft;
-
-    if (is_directory) {
-        info.FsMetadata.BasicInfo.FileAttributes = FILE_ATTRIBUTE_DIRECTORY;
-        info.FsMetadata.FileSize.QuadPart = 0;
-    } else {
-        info.FsMetadata.BasicInfo.FileAttributes = FILE_ATTRIBUTE_NORMAL;
-        info.FsMetadata.FileSize.QuadPart = static_cast<LONGLONG>(file_size);
-    }
+    info.FsMetadata.BasicInfo.FileAttributes = is_directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    info.FsMetadata.FileSize.QuadPart = is_directory ? 0 : static_cast<LONGLONG>(file_size);
 
     DWORD processed = 0;
-    HRESULT hr = CfCreatePlaceholders(local_root_path, &info, 1, CF_CREATE_FLAG_NONE, &processed);
-    if (SUCCEEDED(hr)) return 0;
-
-    // Fallback when directory already exists or SyncRoot uses regular directories
-    if (is_directory) {
-        std::wstring sub = std::wstring(local_root_path) + L"\\" + relative_name;
-        SHCreateDirectoryExW(nullptr, sub.c_str(), nullptr);
-        return 0;
-    }
-    return -1;
+    HRESULT hr = CfCreatePlaceholders(local_dir_path, &info, 1, CF_CREATE_FLAG_NONE, &processed);
+    return SUCCEEDED(hr) ? 0 : -1;
 }
 
 OM_API void om_cf_unmount_device(void* mount_handle) {

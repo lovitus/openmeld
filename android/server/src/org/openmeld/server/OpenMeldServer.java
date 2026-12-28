@@ -38,7 +38,10 @@ public final class OpenMeldServer {
 
     private final List<WireProtocol.Writer> desktopClients = new CopyOnWriteArrayList<>();
     private volatile WireProtocol.Writer helperClient = null;
+    private volatile boolean helperImeBound = false;
+    private volatile String savedUserIme = null;
     private volatile String lastClipboardSha = "";
+    private static final String MELD_IME_ID = "org.openmeld.helper/.MeldInputMethodService";
 
     public static void main(String[] args) throws Exception {
         int tcpPort = 27185;
@@ -214,7 +217,18 @@ public final class OpenMeldServer {
                 while ((frame = WireProtocol.readFrame(in)) != null) {
                     if (frame.type == WireProtocol.FRAME_CONTROL_JSON) {
                         String txt = new String(frame.payload, StandardCharsets.UTF_8);
-                        broadcastToDesktops(new JSONObject(txt));
+                        JSONObject hObj = new JSONObject(txt);
+                        String hType = hObj.optString("type");
+                        if ("helper_ime_state".equals(hType)) {
+                            helperImeBound = hObj.optBoolean("bound", false);
+                            continue;
+                        } else if ("ime_fallback_inject".equals(hType)) {
+                            int fbDisp = hObj.optInt("display_id", 0);
+                            String fbText = hObj.optString("text", "");
+                            injectTextDirectFallback(fbDisp, fbText);
+                            continue;
+                        }
+                        broadcastToDesktops(hObj);
                     } else if (frame.type == WireProtocol.FRAME_CAMERA_H264 || frame.type == WireProtocol.FRAME_WIDGET_FRAME) {
                         broadcastBinaryToDesktops(frame.type, frame.payload);
                     }
@@ -230,7 +244,7 @@ public final class OpenMeldServer {
     }
 
     private JSONObject buildDeviceHello() throws Exception {
-        int[] phys = DisplaySessionManager.queryPhysicalDisplayMetrics();
+        int[] phys = DisplaySessionManager.queryRotatedDisplayMetrics(systemContext);
         String serial = WireProtocol.execShellCapture("getprop ro.serialno");
         if (serial.isEmpty()) serial = Build.MODEL;
         String oneUi = WireProtocol.execShellCapture("getprop ro.build.version.oneui");
@@ -265,6 +279,7 @@ public final class OpenMeldServer {
         WireProtocol.Writer writer = new WireProtocol.Writer(rawOut);
         DataInputStream in = new DataInputStream(rawIn);
         desktopClients.add(writer);
+        activateCollaborativeImeIfAvailable();
         try {
             writer.sendJson(buildDeviceHello());
             WireProtocol.Frame frame;
@@ -303,6 +318,7 @@ public final class OpenMeldServer {
             if (desktopClients.isEmpty()) {
                 audioEngine.stop();
                 displayManager.closeAll();
+                restoreUserIme();
             }
         }
     }
@@ -352,20 +368,26 @@ public final class OpenMeldServer {
                 audioEngine.setEnabled(msg.optBoolean("enabled", false), writer);
                 break;
             case "ime_set_composing":
-            case "ime_commit_text":
-            case "ime_key_action":
-                if (helperClient != null) {
+                if (helperClient != null && helperImeBound) {
                     helperClient.sendJson(msg);
-                } else if ("ime_commit_text".equals(type)) {
-                    // Fallback when helper IME is not active: inject text via shell input or clipboard paste
-                    String text = msg.optString("text", "");
-                    if (!text.isEmpty() && text.chars().allMatch(c -> c >= 32 && c < 127)) {
-                        String escaped = text.replace(" ", "%s").replace("'", "");
-                        WireProtocol.execShellCapture("input text '" + escaped + "'");
-                    } else if (!text.isEmpty()) {
-                        setDeviceClipboardText(text);
-                        WireProtocol.execShellCapture("input keyevent 279"); // KEYCODE_PASTE
-                    }
+                }
+                break;
+            case "ime_commit_text": {
+                int targetDisp = msg.optInt("display_id", 0);
+                String text = msg.optString("text", "");
+                if (text.isEmpty()) break;
+                if (helperClient != null && helperImeBound) {
+                    helperClient.sendJson(msg);
+                } else {
+                    injectTextDirectFallback(targetDisp, text);
+                }
+                break;
+            }
+            case "ime_key_action":
+                if (helperClient != null && helperImeBound) {
+                    helperClient.sendJson(msg);
+                } else {
+                    inputAndCall.injectKeyTap(msg.optInt("display_id", 0), android.view.KeyEvent.KEYCODE_ENTER, 0);
                 }
                 break;
             case "clipboard_update":
@@ -467,6 +489,44 @@ public final class OpenMeldServer {
                 break;
             default:
                 break;
+        }
+    }
+
+    private void injectTextDirectFallback(int targetDisp, String text) {
+        if (text == null || text.isEmpty()) return;
+        if (!inputAndCall.tryInjectAsciiKeyEvents(targetDisp, text)) {
+            setDeviceClipboardText(text);
+            try { Thread.sleep(15); } catch (InterruptedException ignored) {}
+            inputAndCall.injectKeyTap(targetDisp, android.view.KeyEvent.KEYCODE_PASTE, 0);
+        }
+    }
+
+    private synchronized void activateCollaborativeImeIfAvailable() {
+        new Thread(() -> {
+            try {
+                String current = WireProtocol.execShellCapture("settings get secure default_input_method");
+                if (!current.isEmpty() && !MELD_IME_ID.equals(current) && !"null".equals(current)) {
+                    savedUserIme = current;
+                }
+                String checkPkg = WireProtocol.execShellCapture("pm path org.openmeld.helper");
+                if (checkPkg.contains("package:")) {
+                    WireProtocol.execShellCapture("ime enable " + MELD_IME_ID + " >/dev/null 2>&1; ime set " + MELD_IME_ID + " >/dev/null 2>&1");
+                }
+            } catch (Throwable ignored) {
+            }
+        }, "OpenMeld-ImeEnable").start();
+    }
+
+    private synchronized void restoreUserIme() {
+        final String prev = savedUserIme;
+        if (prev != null && !prev.isEmpty() && !MELD_IME_ID.equals(prev)) {
+            helperImeBound = false;
+            new Thread(() -> {
+                try {
+                    WireProtocol.execShellCapture("ime set " + prev + " >/dev/null 2>&1");
+                } catch (Throwable ignored) {
+                }
+            }, "OpenMeld-ImeRestore").start();
         }
     }
 

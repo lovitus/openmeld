@@ -18,6 +18,7 @@ import org.json.JSONObject;
  */
 public final class MeldInputMethodService extends InputMethodService implements HelperWire.MessageListener {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private volatile boolean editorActive = false;
 
     @Override
     public void onCreate() {
@@ -55,6 +56,9 @@ public final class MeldInputMethodService extends InputMethodService implements 
     public void onStartInput(EditorInfo attribute, boolean restarting) {
         super.onStartInput(attribute, restarting);
         InputConnection ic = getCurrentInputConnection();
+        boolean bound = (ic != null && attribute != null && attribute.inputType != EditorInfo.TYPE_NULL);
+        editorActive = bound;
+        notifyBindingState(bound);
         if (ic != null) {
             ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE | InputConnection.CURSOR_UPDATE_MONITOR);
         }
@@ -63,7 +67,19 @@ public final class MeldInputMethodService extends InputMethodService implements 
     @Override
     public void onFinishInput() {
         super.onFinishInput();
+        editorActive = false;
+        notifyBindingState(false);
         emitCaret(false, 0f, 0f, 0f);
+    }
+
+    private void notifyBindingState(boolean bound) {
+        try {
+            JSONObject st = new JSONObject();
+            st.put("type", "helper_ime_state");
+            st.put("bound", bound);
+            HelperWire.sendJson(st);
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -112,7 +128,13 @@ public final class MeldInputMethodService extends InputMethodService implements 
         if (!type.startsWith("ime_")) return;
         mainHandler.post(() -> {
             InputConnection ic = getCurrentInputConnection();
-            if (ic == null) return;
+            int dispId = msg.optInt("display_id", 0);
+            if (ic == null) {
+                if ("ime_commit_text".equals(type)) {
+                    sendFallbackInject(dispId, msg.optString("text", ""));
+                }
+                return;
+            }
             switch (type) {
                 case "ime_set_composing":
                     String comp = msg.optString("text", "");
@@ -124,7 +146,9 @@ public final class MeldInputMethodService extends InputMethodService implements 
                     break;
                 case "ime_commit_text":
                     String txt = msg.optString("text", "");
-                    ic.commitText(txt, 1);
+                    if (!ic.commitText(txt, 1)) {
+                        sendFallbackInject(dispId, txt);
+                    }
                     break;
                 case "ime_key_action":
                     int action = msg.optInt("editor_action", EditorInfo.IME_ACTION_DONE);
@@ -134,5 +158,17 @@ public final class MeldInputMethodService extends InputMethodService implements 
                     break;
             }
         });
+    }
+
+    private static void sendFallbackInject(int displayId, String text) {
+        if (text == null || text.isEmpty()) return;
+        try {
+            JSONObject fb = new JSONObject();
+            fb.put("type", "ime_fallback_inject");
+            fb.put("display_id", displayId);
+            fb.put("text", text);
+            HelperWire.sendJson(fb);
+        } catch (Exception ignored) {
+        }
     }
 }

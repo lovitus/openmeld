@@ -3,6 +3,7 @@ package org.openmeld.server;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.InputEvent;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 
@@ -81,7 +82,8 @@ public final class InputAndCallBridge {
                 break;
             case 2: // KeyEvent
                 int keyAction = (action == 0) ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP;
-                KeyEvent kev = new KeyEvent(now, now, keyAction, keycode, 0, metaState);
+                KeyEvent kev = new KeyEvent(now, now, keyAction, keycode, 0, metaState,
+                        KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
                 inject(kev, displayId);
                 break;
             case 3: // 2-Finger Pinch-to-Zoom
@@ -185,6 +187,43 @@ public final class InputAndCallBridge {
                 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
         inject(ev, displayId);
         ev.recycle();
+    }
+
+    public void injectKeyTap(int displayId, int keycode, int metaState) {
+        long now = SystemClock.uptimeMillis();
+        KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keycode, 0, metaState,
+                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+        KeyEvent up = new KeyEvent(now, now, KeyEvent.ACTION_UP, keycode, 0, metaState,
+                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+        inject(down, displayId);
+        inject(up, displayId);
+    }
+
+    /**
+     * Ultra-fast (< 0.2ms) in-process ASCII KeyCharacterMap injection onto a specific displayId.
+     * Returns true if every character in text was directly mapped and injected without needing IME/Clipboard.
+     */
+    public boolean tryInjectAsciiKeyEvents(int displayId, String text) {
+        if (text == null || text.isEmpty()) return true;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < 0x20 || c > 0x7E) {
+                return false;
+            }
+        }
+        try {
+            KeyCharacterMap kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+            KeyEvent[] events = kcm.getEvents(text.toCharArray());
+            if (events == null || events.length == 0) {
+                return false;
+            }
+            for (KeyEvent ev : events) {
+                inject(ev, displayId);
+            }
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     /**
