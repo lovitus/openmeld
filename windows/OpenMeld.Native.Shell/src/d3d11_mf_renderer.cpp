@@ -975,7 +975,7 @@ struct OmStreamSurface {
 
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
-        stream.InputSurface = pictureInputView.Get();
+        stream.pInputSurface = pictureInputView.Get();
         return videoContext->VideoProcessorBlt(videoProcessor.Get(), targetView, 0u, 1u, &stream);
     }
 
