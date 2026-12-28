@@ -26,13 +26,10 @@ tokio = { version = "1.40", features = ["rt-multi-thread", "net", "io-util", "sy
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 parking_lot = "0.12"
-crossbeam-channel = "0.5"
 sha2 = "0.10"
 base64 = "0.22"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 rand = "0.8"
 mdns-sd = "0.11"
 axum = { version = "0.7", features = ["ws"] }
-tokio-tungstenite = "0.24"
 futures-util = "0.3"
-libc = "0.2"

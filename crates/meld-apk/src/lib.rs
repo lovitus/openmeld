@@ -204,7 +204,7 @@ pub fn inspect_single_apk<R: Read + Seek>(reader: R, format_label: &str) -> Resu
 }
 
 #[derive(Default)]
-struct AxmlParsed {
+pub struct AxmlParsed {
     package_name: String,
     app_label: Option<String>,
     version_name: Option<String>,

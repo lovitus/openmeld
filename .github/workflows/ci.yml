@@ -108,7 +108,9 @@ jobs:
         shell: pwsh
         run: |
           cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release -p meld-ffi -p meld-mcp-server
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path dist/openmeld-win-x64 | Out-Null
           Copy-Item target/release/meld_ffi.dll dist/openmeld-win-x64/
           Copy-Item target/release/openmeld-mcp-server.exe dist/openmeld-win-x64/

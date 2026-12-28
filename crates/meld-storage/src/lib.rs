@@ -132,14 +132,16 @@ impl BoundedVfsCache {
             let parent_norm = if parent.is_empty() { "/" } else { parent };
             g.dirs.remove(parent_norm);
         }
+        let mut freed = 0usize;
         g.blocks.retain(|b| {
             if b.key.0 == path {
-                g.current_block_bytes = g.current_block_bytes.saturating_sub(b.data.len());
+                freed += b.data.len();
                 false
             } else {
                 true
             }
         });
+        g.current_block_bytes = g.current_block_bytes.saturating_sub(freed);
     }
 
     pub fn put_block(&self, path: String, offset: u64, data: Bytes) {
