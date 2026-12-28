@@ -33,6 +33,7 @@ target_link_libraries(openmeld_shell PRIVATE
     shlwapi
     advapi32
     cldapi
+    avrt
     user32
     gdi32
 )

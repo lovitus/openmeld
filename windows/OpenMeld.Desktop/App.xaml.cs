@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using OpenMeld.Desktop.Services;
@@ -51,26 +52,73 @@ public partial class App : Application
         };
 
         _mainWindow = new MainWindow();
-        _mainWindow.Show();
+        PackageWindow.LaunchInstalledAppRequested += (serial, pkg, label, icon) =>
+        {
+            Dispatcher.BeginInvoke(() => _mainWindow.OpenAppInMeldWindowForDevice(serial, pkg, label, icon));
+        };
 
+        // Check CLI arguments for --inspect-apk <path>, bare .apk/.xapk file association, or --launch-meld <pkg>
+        string? inspectPkgPath = null;
+        string? launchMeldPkg = null;
         for (int i = 0; i < e.Args.Length; i++)
         {
-            if (e.Args[i] == "--launch-meld" && i + 1 < e.Args.Length)
+            string arg = e.Args[i];
+            if (arg == "--inspect-apk" && i + 1 < e.Args.Length)
             {
-                string pkg = e.Args[i + 1];
-                await _mainWindow.AutoConnectAndOpenMeldAppAsync(pkg);
-                break;
+                inspectPkgPath = e.Args[++i];
             }
+            else if (arg == "--launch-meld" && i + 1 < e.Args.Length)
+            {
+                launchMeldPkg = e.Args[++i];
+            }
+            else if (!arg.StartsWith('-') && File.Exists(arg))
+            {
+                string ext = Path.GetExtension(arg).ToLowerInvariant();
+                if (ext is ".apk" or ".apks" or ".apkm" or ".xapk")
+                {
+                    inspectPkgPath = arg;
+                }
+            }
+        }
+
+        _mainWindow.Show();
+
+        if (!string.IsNullOrEmpty(inspectPkgPath) && File.Exists(inspectPkgPath))
+        {
+            PackageWindow.Open(inspectPkgPath, _mainWindow.SelectedSerial);
+        }
+
+        if (!string.IsNullOrEmpty(launchMeldPkg))
+        {
+            await _mainWindow.AutoConnectAndOpenMeldAppAsync(launchMeldPkg);
         }
     }
 
     private void SetupSystemTray()
     {
         var menu = new Forms.ContextMenuStrip();
-        menu.Items.Add("打开 OpenMeld 协同中心", null, (_, _) => RestoreMainWindow());
+        menu.Items.Add("打开 OpenMeld 独立面板", null, (_, _) => RestoreMainWindow());
+        menu.Items.Add("托盘悬浮面板 (Tray Flyout)", null, (_, _) =>
+        {
+            Dispatcher.Invoke(() => _mainWindow?.ToggleTrayFlyout());
+        });
         menu.Items.Add("打开手机主屏镜像 (Phone Screen)", null, (_, _) =>
         {
             Dispatcher.Invoke(() => _mainWindow?.OpenMainScreenForSelectedDevice());
+        });
+        menu.Items.Add("检查 APK / XAPK 安装包...", null, (_, _) =>
+        {
+            Dispatcher.Invoke(() =>
+            {
+                var dlg = new Microsoft.Win32.OpenFileDialog
+                {
+                    Filter = "Android Packages (*.apk;*.apks;*.apkm;*.xapk)|*.apk;*.apks;*.apkm;*.xapk|All Files (*.*)|*.*"
+                };
+                if (dlg.ShowDialog() == true)
+                {
+                    PackageWindow.Open(dlg.FileName, _mainWindow?.SelectedSerial);
+                }
+            });
         });
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("完全退出 OpenMeld", null, (_, _) => ExitCleanly());
@@ -82,15 +130,22 @@ public partial class App : Application
             ContextMenuStrip = menu,
             Visible = true
         };
-        _trayIcon.DoubleClick += (_, _) => RestoreMainWindow();
+        _trayIcon.MouseClick += (_, args) =>
+        {
+            if (args.Button == Forms.MouseButtons.Left)
+            {
+                Dispatcher.Invoke(() =>
+                {
+                    _mainWindow ??= new MainWindow();
+                    _mainWindow.ToggleTrayFlyout();
+                });
+            }
+        };
         _trayIcon.BalloonTipClicked += (_, _) =>
         {
             if (!string.IsNullOrEmpty(_latestToastOtp))
             {
-                Dispatcher.Invoke(() =>
-                {
-                    try { Clipboard.SetText(_latestToastOtp); } catch { }
-                });
+                VerificationCodeFeedbackWindow.ShowCopied(_latestToastOtp);
             }
             else
             {
@@ -115,12 +170,7 @@ public partial class App : Application
         Dispatcher.Invoke(() =>
         {
             _mainWindow ??= new MainWindow();
-            _mainWindow.Show();
-            if (_mainWindow.WindowState == WindowState.Minimized)
-            {
-                _mainWindow.WindowState = WindowState.Normal;
-            }
-            _mainWindow.Activate();
+            _mainWindow.PresentStandaloneWindow();
         });
     }
 

@@ -10,20 +10,22 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
 
 public final class WireProtocol {
     public static final short WIRE_MAGIC = 0x4F4D; // "OM"
     public static final int MAX_FRAME_SIZE = 32 * 1024 * 1024;
 
-    public static final byte FRAME_CONTROL_JSON = 0x01;
-    public static final byte FRAME_VIDEO_H264   = 0x02;
-    public static final byte FRAME_AUDIO_PCM    = 0x03;
-    public static final byte FRAME_INPUT_FAST   = 0x04;
-    public static final byte FRAME_FILE_CHUNK   = 0x05;
-    public static final byte FRAME_CAMERA_H264  = 0x06;
-    public static final byte FRAME_WIDGET_FRAME = 0x07;
-    public static final byte FRAME_PING         = 0x08;
-    public static final byte FRAME_PONG         = 0x09;
+    public static final byte FRAME_CONTROL_JSON   = 0x01;
+    public static final byte FRAME_VIDEO_H264     = 0x02;
+    public static final byte FRAME_AUDIO_PCM      = 0x03;
+    public static final byte FRAME_INPUT_FAST     = 0x04;
+    public static final byte FRAME_FILE_CHUNK     = 0x05;
+    public static final byte FRAME_CAMERA_H264    = 0x06;
+    public static final byte FRAME_WIDGET_FRAME   = 0x07;
+    public static final byte FRAME_PING           = 0x08;
+    public static final byte FRAME_PONG           = 0x09;
+    public static final byte FRAME_CALL_AUDIO_PCM = 0x0A;
 
     public static final class Frame {
         public final byte type;
@@ -79,6 +81,20 @@ public final class WireProtocol {
             sendFrame(FRAME_AUDIO_PCM, bb.array());
         }
 
+        /**
+         * Sends FrameType 0x0A (`CallAudioPcm`): 9-byte Big-Endian header
+         * `[direction: u8 (0=Downlink Phone->PC, 1=Uplink PC->Phone)][pts_us: i64_be][pcm16le_16khz_mono...]`
+         */
+        public void sendCallAudioFrame(byte direction, long ptsUs, byte[] pcm, int len) throws IOException {
+            ByteBuffer bb = ByteBuffer.allocate(9 + len);
+            bb.put(direction);
+            bb.putLong(ptsUs);
+            if (len > 0) {
+                bb.put(pcm, 0, len);
+            }
+            sendFrame(FRAME_CALL_AUDIO_PCM, bb.array());
+        }
+
         public void sendFileChunk(long reqId, long offset, boolean eof, byte[] data, int len) throws IOException {
             ByteBuffer bb = ByteBuffer.allocate(17 + len);
             bb.putLong(reqId);
@@ -115,7 +131,7 @@ public final class WireProtocol {
 
     public static String execShellCapture(String cmd) {
         try {
-            Process p = Runtime.getRuntime().exec(new String[]{"sh", "-c", cmd});
+            Process p = Runtime.getRuntime().exec(new String[]{"/system/bin/sh", "-c", cmd});
             InputStream is = p.getInputStream();
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             byte[] buf = new byte[4096];
@@ -123,10 +139,23 @@ public final class WireProtocol {
             while ((r = is.read(buf)) != -1) {
                 bos.write(buf, 0, r);
             }
-            p.waitFor();
+            p.waitFor(15, TimeUnit.SECONDS);
             return bos.toString("UTF-8").trim();
         } catch (Exception e) {
             return "";
+        }
+    }
+
+    public static int execShellExitCode(String cmd) {
+        try {
+            Process p = Runtime.getRuntime().exec(new String[]{"/system/bin/sh", "-c", cmd});
+            if (!p.waitFor(15, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                return -1;
+            }
+            return p.exitValue();
+        } catch (Exception e) {
+            return -1;
         }
     }
 }

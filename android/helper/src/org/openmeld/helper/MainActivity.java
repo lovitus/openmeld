@@ -25,7 +25,8 @@ import java.util.List;
 
 /**
  * Clean native setup & OEM permission guide Activity (Samsung One UI, Xiaomi HyperOS,
- * OPPO ColorOS, vivo OriginOS, Huawei HarmonyOS) with 1-tap system settings shortcuts.
+ * OPPO ColorOS, vivo OriginOS, Huawei HarmonyOS) with 1-tap system settings shortcuts
+ * and live `input_test_echo` verification box.
  */
 public final class MainActivity extends Activity {
     private TextView statusLabel;
@@ -44,7 +45,7 @@ public final class MainActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("OpenMeld Continuity Helper");
+        title.setText("OpenMeld Continuity Helper v0.3.0");
         title.setTextSize(22f);
         root.addView(title);
 
@@ -80,7 +81,7 @@ public final class MainActivity extends Activity {
         root.addView(statusLabel);
 
         addActionButton(root, "1. Grant Call, Contacts, Camera & Bluetooth Permissions", () -> requestRuntimePermissions());
-        addActionButton(root, "2. Enable Notification Sync & Inline Reply", () -> {
+        addActionButton(root, "2. Notification Sync (Auto-Enabled via UID 2000 / Fallback Settings)", () -> {
             startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
         });
         addActionButton(root, "3. Enable Desktop Cursor-Following IME", () -> {
@@ -170,13 +171,13 @@ public final class MainActivity extends Activity {
         }
         if (m.contains("samsung")) {
             return "Samsung One UI Note:\n" +
-                   "• Multi-window Meld Mode automatically suppresses DeX desktop takeover.\n" +
-                   "• Pair Bluetooth with your PC to enable two-way Phone Call voice routing.";
+                   "• Multi-window Meld Mode automatically suppresses DeX desktop takeover and routes cursor-following IME per window.\n" +
+                   "• Zero-Bluetooth two-way 16 kHz PSTN call audio is supported directly over USB / Wi-Fi.";
         }
         if (m.contains("oppo") || m.contains("oneplus") || m.contains("realme") || m.contains("vivo")) {
             return "ColorOS / OriginOS Note:\n" +
-                   "• Turn off 'Permission Monitoring' at the bottom of Developer Options if touch injection is blocked.";
+                   "• Turn off 'Disable permission monitoring' at the bottom of Developer Options so automatic IME & settings setup succeeds.";
         }
-        return "Tip: Pair Bluetooth between this device and your Windows/Mac computer to route live cellular Phone Call voice audio.";
+        return "Tip: Two-way 16 kHz PSTN Phone Call audio, live Notifications, and Multi-Window Cursor-Following IME run directly over USB / Wi-Fi with zero Bluetooth pairing required.";
     }
 }

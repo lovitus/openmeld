@@ -2,96 +2,788 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <audiopolicy.h>
+#include <audiosessiontypes.h>
+#include <avrt.h>
 #include <wrl/client.h>
+#include <atomic>
+#include <climits>
+#include <cmath>
+#include <cstring>
+#include <deque>
 #include <mutex>
+#include <thread>
+#include <vector>
 #include <algorithm>
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
 
+// Mandatory OpenMeld safety rule: initial WASAPI render volume MUST be clamped to <= 2% (0.02f).
+static constexpr float kMandatoryInitialSafeVolumeCap = 0.02f;
+
+// ============================================================================
+// 1. System Audio Player (Pro-Audio thread + 2-second idle WASAPI auto-release)
+// ============================================================================
 struct WasapiAudioPlayer {
-    std::mutex mtx;
-    ComPtr<IMMDevice> device;
-    ComPtr<IAudioClient> audioClient;
-    ComPtr<IAudioRenderClient> renderClient;
-    ComPtr<ISimpleAudioVolume> volumeControl;
-    UINT32 bufferFrameCount = 0;
+    uint32_t sampleRate = 48000;
     uint16_t channels = 2;
     uint16_t bytesPerFrame = 4;
+    uint32_t maxQueuedBytes = 48000 * 4 / 2; // ~500 ms cap
 
-    bool Init(uint32_t sampleRate, uint16_t ch, float initialSafeVolume) {
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        channels = ch > 0 ? ch : 2;
-        bytesPerFrame = channels * 2; // PCM16LE
+    std::atomic<float> targetVolume{ kMandatoryInitialSafeVolumeCap };
+    std::atomic<bool> volumeDirty{ false };
+
+    std::mutex queueMtx;
+    struct PcmChunk {
+        std::vector<uint8_t> bytes;
+        size_t readOffset = 0;
+    };
+    std::deque<PcmChunk> queue;
+    size_t queuedBytes = 0;
+
+    HANDLE stopEvent = nullptr;
+    HANDLE wakeEvent = nullptr;
+    HANDLE renderEvent = nullptr;
+    std::thread renderThread;
+
+    bool Init(uint32_t rate, uint16_t ch, float initialSafeVolume) {
+        sampleRate = (rate > 0u) ? rate : 48000u;
+        channels = (ch > 0u) ? ch : 2u;
+        bytesPerFrame = static_cast<uint16_t>(channels * 2u); // PCM16LE
+        // ~400 ms max buffered backlog (1:1 bounded low-latency queue)
+        maxQueuedBytes = (std::max)(
+            static_cast<uint32_t>(bytesPerFrame * 1024u),
+            static_cast<uint32_t>((static_cast<uint64_t>(sampleRate) * bytesPerFrame * 4ULL) / 10ULL));
+
+        float safeInit = (initialSafeVolume < 0.0f)
+            ? kMandatoryInitialSafeVolumeCap
+            : (std::min)(initialSafeVolume, kMandatoryInitialSafeVolumeCap);
+        targetVolume.store(std::clamp(safeInit, 0.0f, kMandatoryInitialSafeVolumeCap));
+
+        stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        renderEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!stopEvent || !wakeEvent || !renderEvent) {
+            CleanupHandles();
+            return false;
+        }
+
+        renderThread = std::thread([this]() { RenderThreadMain(); });
+        return true;
+    }
+
+    int SetVolume(float vol) {
+        float clamped = std::clamp(vol, 0.0f, 1.0f);
+        targetVolume.store(clamped);
+        volumeDirty.store(true);
+        if (wakeEvent) SetEvent(wakeEvent);
+        return 0;
+    }
+
+    int SubmitPcm16(const uint8_t* pcm, uint32_t byteLen) {
+        if (!pcm || byteLen < bytesPerFrame) return -1;
+        uint32_t alignedBytes = (byteLen / bytesPerFrame) * bytesPerFrame;
+        if (alignedBytes == 0u) return 0;
+
+        {
+            std::lock_guard<std::mutex> lk(queueMtx);
+            while (!queue.empty() && (queuedBytes + alignedBytes > maxQueuedBytes)) {
+                size_t frontRem = queue.front().bytes.size() - queue.front().readOffset;
+                queuedBytes = (queuedBytes >= frontRem) ? (queuedBytes - frontRem) : 0u;
+                queue.pop_front();
+            }
+            PcmChunk chunk{};
+            chunk.bytes.assign(pcm, pcm + alignedBytes);
+            chunk.readOffset = 0;
+            queuedBytes += alignedBytes;
+            queue.push_back(std::move(chunk));
+        }
+        if (wakeEvent) SetEvent(wakeEvent);
+        return static_cast<int>(alignedBytes / bytesPerFrame);
+    }
+
+    bool HasQueuedPcm() {
+        std::lock_guard<std::mutex> lk(queueMtx);
+        return queuedBytes >= bytesPerFrame;
+    }
+
+    void ClearQueue() {
+        std::lock_guard<std::mutex> lk(queueMtx);
+        queue.clear();
+        queuedBytes = 0;
+    }
+
+    uint32_t DequeueBytes(uint8_t* dst, uint32_t maxBytes) {
+        uint32_t written = 0;
+        {
+            std::lock_guard<std::mutex> lk(queueMtx);
+            while (written < maxBytes && !queue.empty()) {
+                auto& front = queue.front();
+                size_t avail = front.bytes.size() - front.readOffset;
+                size_t take = (std::min)(avail, static_cast<size_t>(maxBytes - written));
+                std::memcpy(dst + written, front.bytes.data() + front.readOffset, take);
+                written += static_cast<uint32_t>(take);
+                front.readOffset += take;
+                queuedBytes = (queuedBytes >= take) ? (queuedBytes - take) : 0u;
+                if (front.readOffset >= front.bytes.size()) {
+                    queue.pop_front();
+                }
+            }
+        }
+        if (written < maxBytes) {
+            std::memset(dst + written, 0, maxBytes - written);
+        }
+        return written;
+    }
+
+    struct OpenRenderSession {
+        ComPtr<IMMDevice> device;
+        ComPtr<IAudioClient> client;
+        ComPtr<IAudioRenderClient> render;
+        ComPtr<ISimpleAudioVolume> volume;
+        UINT32 bufferFrames = 0;
+        bool eventDriven = false;
+
+        void Close() {
+            if (client) {
+                client->Stop();
+            }
+            volume.Reset();
+            render.Reset();
+            client.Reset();
+            device.Reset();
+            bufferFrames = 0;
+            eventDriven = false;
+        }
+    };
+
+    bool OpenWasapiStream(OpenRenderSession& out) {
+        out.Close();
 
         ComPtr<IMMDeviceEnumerator> enumerator;
         HRESULT hr = CoCreateInstance(
             __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
-        if (FAILED(hr)) return false;
+        if (FAILED(hr) || !enumerator) return false;
 
-        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device))) return false;
-        if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &audioClient))) return false;
+        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &out.device)) || !out.device) {
+            return false;
+        }
+        if (FAILED(out.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &out.client)) || !out.client) {
+            out.Close();
+            return false;
+        }
 
         WAVEFORMATEX wfx{};
         wfx.wFormatTag = WAVE_FORMAT_PCM;
         wfx.nChannels = channels;
-        wfx.nSamplesPerSec = sampleRate > 0 ? sampleRate : 48000;
+        wfx.nSamplesPerSec = sampleRate;
         wfx.wBitsPerSample = 16;
         wfx.nBlockAlign = bytesPerFrame;
-        wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
+        wfx.nAvgBytesPerSec = sampleRate * bytesPerFrame;
+        wfx.cbSize = 0;
 
-        DWORD streamFlags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        REFERENCE_TIME hnsBuffer = 60 * 10000; // 60ms low-latency buffer
-        hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, streamFlags, hnsBuffer, 0, &wfx, nullptr);
-        if (FAILED(hr)) return false;
-
-        if (FAILED(audioClient->GetBufferSize(&bufferFrameCount))) return false;
-        if (FAILED(audioClient->GetService(IID_PPV_ARGS(&renderClient)))) return false;
-        audioClient->GetService(IID_PPV_ARGS(&volumeControl));
-
-        // Mandatory safety guard: clamp initial audio session volume (default 2% = 0.02f)
-        float clamped = std::clamp(initialSafeVolume, 0.0f, 1.0f);
-        if (volumeControl) {
-            volumeControl->SetMasterVolume(clamped, nullptr);
+        DWORD baseFlags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        DWORD eventFlags = baseFlags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST;
+        hr = out.client->Initialize(AUDCLNT_SHAREMODE_SHARED, eventFlags, 0, 0, &wfx, nullptr);
+        if (FAILED(hr)) {
+            hr = out.client->Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                baseFlags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                0, 0, &wfx, nullptr);
+        }
+        if (SUCCEEDED(hr)) {
+            if (SUCCEEDED(out.client->SetEventHandle(renderEvent))) {
+                out.eventDriven = true;
+            } else {
+                out.Close();
+                return false;
+            }
+        } else {
+            REFERENCE_TIME hnsBuffer = 60 * 10000; // 60 ms fallback for drivers without event-callback SRC
+            hr = out.client->Initialize(AUDCLNT_SHAREMODE_SHARED, baseFlags, hnsBuffer, 0, &wfx, nullptr);
+            if (FAILED(hr)) {
+                out.Close();
+                return false;
+            }
+            out.eventDriven = false;
         }
 
-        return SUCCEEDED(audioClient->Start());
+        if (FAILED(out.client->GetBufferSize(&out.bufferFrames)) || out.bufferFrames == 0) {
+            out.Close();
+            return false;
+        }
+        if (FAILED(out.client->GetService(IID_PPV_ARGS(&out.render))) || !out.render) {
+            out.Close();
+            return false;
+        }
+        out.client->GetService(IID_PPV_ARGS(&out.volume));
+
+        // CRITICAL SAFETY: Apply clamped volume BEFORE starting the WASAPI stream!
+        if (out.volume) {
+            out.volume->SetMasterVolume(std::clamp(targetVolume.load(), 0.0f, 1.0f), nullptr);
+        }
+        volumeDirty.store(false);
+        return true;
     }
 
-    int SetVolume(float vol) {
-        std::lock_guard<std::mutex> lk(mtx);
-        if (!volumeControl) return -1;
-        float clamped = std::clamp(vol, 0.0f, 1.0f);
-        return SUCCEEDED(volumeControl->SetMasterVolume(clamped, nullptr)) ? 0 : -1;
-    }
+    // Returns: 0 = ok, 1 = 2s idle threshold reached (release stream), -1 = WASAPI error / invalidated
+    int FillRenderBuffer(OpenRenderSession& sess, uint64_t& silentFrames) {
+        if (!sess.client || !sess.render) return -1;
 
-    int SubmitPcm16(const uint8_t* pcm, uint32_t byteLen) {
-        std::lock_guard<std::mutex> lk(mtx);
-        if (!audioClient || !renderClient || !pcm || byteLen < bytesPerFrame) return -1;
+        if (volumeDirty.exchange(false) && sess.volume) {
+            sess.volume->SetMasterVolume(std::clamp(targetVolume.load(), 0.0f, 1.0f), nullptr);
+        }
 
         UINT32 padding = 0;
-        if (FAILED(audioClient->GetCurrentPadding(&padding))) return -1;
-        UINT32 availFrames = (bufferFrameCount > padding) ? (bufferFrameCount - padding) : 0;
-        UINT32 inFrames = byteLen / bytesPerFrame;
-        UINT32 writeFrames = std::min(availFrames, inFrames);
-        if (writeFrames == 0) return 0;
+        if (FAILED(sess.client->GetCurrentPadding(&padding))) return -1;
+        UINT32 availFrames = (sess.bufferFrames > padding) ? (sess.bufferFrames - padding) : 0u;
+        if (availFrames == 0u) return 0;
 
         BYTE* dst = nullptr;
-        if (FAILED(renderClient->GetBuffer(writeFrames, &dst))) return -1;
-        memcpy(dst, pcm, writeFrames * bytesPerFrame);
-        renderClient->ReleaseBuffer(writeFrames, 0);
-        return static_cast<int>(writeFrames);
+        if (FAILED(sess.render->GetBuffer(availFrames, &dst)) || !dst) return -1;
+        uint32_t realBytes = DequeueBytes(dst, availFrames * bytesPerFrame);
+        if (FAILED(sess.render->ReleaseBuffer(availFrames, 0))) return -1;
+
+        if (realBytes > 0u) {
+            silentFrames = 0;
+        } else {
+            silentFrames += availFrames;
+        }
+
+        // Auto-close WASAPI render stream after 2 seconds of continuous silence!
+        uint64_t idleThresholdFrames = static_cast<uint64_t>(sampleRate) * 2ULL;
+        if (silentFrames >= idleThresholdFrames && !HasQueuedPcm()) {
+            return 1;
+        }
+        return 0;
+    }
+
+    void RenderThreadMain() {
+        HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        DWORD mmcssTaskIndex = 0;
+        HANDLE mmcssHandle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mmcssTaskIndex);
+
+        OpenRenderSession sess{};
+        bool streamActive = false;
+        uint64_t silentFrames = 0;
+
+        while (true) {
+            if (!streamActive) {
+                HANDLE idleHandles[2] = { stopEvent, wakeEvent };
+                DWORD waitRc = WaitForMultipleObjects(2, idleHandles, FALSE, INFINITE);
+                if (waitRc == WAIT_OBJECT_0) break;
+
+                if (!HasQueuedPcm()) {
+                    continue;
+                }
+
+                if (OpenWasapiStream(sess)) {
+                    silentFrames = 0;
+                    int fillRc = FillRenderBuffer(sess, silentFrames);
+                    if (fillRc >= 0 && SUCCEEDED(sess.client->Start())) {
+                        streamActive = true;
+                    } else {
+                        sess.Close();
+                    }
+                } else {
+                    // Endpoint unavailable (e.g. headless VM or unplugged speakers); avoid spin-looping
+                    ClearQueue();
+                    if (WaitForSingleObject(stopEvent, 250) == WAIT_OBJECT_0) break;
+                }
+            } else {
+                HANDLE activeHandles[3] = { stopEvent, renderEvent, wakeEvent };
+                DWORD timeoutMs = sess.eventDriven ? 500u : 10u;
+                DWORD waitRc = WaitForMultipleObjects(3, activeHandles, FALSE, timeoutMs);
+                if (waitRc == WAIT_OBJECT_0) break;
+
+                int fillRc = FillRenderBuffer(sess, silentFrames);
+                if (fillRc == 1) {
+                    // 2 seconds of continuous silence -> release WASAPI stream cleanly!
+                    sess.Close();
+                    streamActive = false;
+                    silentFrames = 0;
+                } else if (fillRc < 0) {
+                    // Stream invalidated (e.g. default audio output changed) -> close & hot-reopen
+                    sess.Close();
+                    streamActive = false;
+                    silentFrames = 0;
+                    if (HasQueuedPcm()) SetEvent(wakeEvent);
+                }
+            }
+        }
+
+        sess.Close();
+        if (mmcssHandle) {
+            AvRevertMmThreadCharacteristics(mmcssHandle);
+        }
+        if (SUCCEEDED(hrCo)) {
+            CoUninitialize();
+        }
+    }
+
+    void CleanupHandles() {
+        if (stopEvent) { CloseHandle(stopEvent); stopEvent = nullptr; }
+        if (wakeEvent) { CloseHandle(wakeEvent); wakeEvent = nullptr; }
+        if (renderEvent) { CloseHandle(renderEvent); renderEvent = nullptr; }
     }
 
     ~WasapiAudioPlayer() {
-        if (audioClient) {
-            audioClient->Stop();
+        if (stopEvent) {
+            SetEvent(stopEvent);
         }
+        if (renderThread.joinable()) {
+            renderThread.join();
+        }
+        CleanupHandles();
+    }
+};
+
+// ============================================================================
+// 2. Full-Duplex 16 kHz Mono Call Audio Engine (1:1 CallAudioEngine.cs parity)
+// ============================================================================
+
+// Adaptive 16 kHz mono playback jitter queue (64-sample linear-crossfade drift trimmer)
+class CallPlaybackQueue {
+public:
+    static constexpr int kSampleRate        = 16000;
+    static constexpr int kFrameSamples      = 320;   // 20 ms
+    static constexpr int kPrimeDepth        = 640;   // 40 ms
+    static constexpr int kTargetDepth       = 960;   // 60 ms
+    static constexpr int kMaximumDepth      = 6400;  // 400 ms
+    static constexpr int kTrimWindowSamples = 32000; // 2.0 s
+    static constexpr int kCrossfadeSamples  = 64;
+
+    CallPlaybackQueue() : samples_(12800, 0) {}
+
+    void Enqueue(const uint8_t* pcm, uint32_t byteLen) {
+        if (!pcm || byteLen < 2u) return;
+        int count = static_cast<int>(byteLen / 2u);
+        std::lock_guard<std::mutex> lk(mtx_);
+        ReserveLocked(count);
+        std::memcpy(samples_.data() + tail_, pcm, static_cast<size_t>(count) * sizeof(int16_t));
+        tail_ += count;
+        int overflow = (tail_ - head_) - kMaximumDepth;
+        if (overflow > 0) {
+            head_ += overflow;
+        }
+    }
+
+    bool Render(int16_t* output, int outCount) {
+        if (!output || outCount <= 0) return false;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!primed_) {
+            if ((tail_ - head_) < kPrimeDepth) {
+                std::memset(output, 0, static_cast<size_t>(outCount) * sizeof(int16_t));
+                return false;
+            }
+            primed_ = true;
+            windowMinDepth_ = INT_MAX;
+            windowRendered_ = 0;
+        }
+
+        int avail = tail_ - head_;
+        int copyCount = (std::min)(avail, outCount);
+        if (copyCount > 0) {
+            std::memcpy(output, samples_.data() + head_, static_cast<size_t>(copyCount) * sizeof(int16_t));
+            head_ += copyCount;
+        }
+        if (copyCount < outCount) {
+            std::memset(output + copyCount, 0, static_cast<size_t>(outCount - copyCount) * sizeof(int16_t));
+            primed_ = false;
+            return copyCount > 0;
+        }
+
+        TrimBacklogLocked(outCount);
+        return true;
+    }
+
+    void Clear() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        head_ = 0;
+        tail_ = 0;
+        primed_ = false;
+    }
+
+private:
+    void TrimBacklogLocked(int rendered) {
+        windowMinDepth_ = (std::min)(windowMinDepth_, tail_ - head_);
+        windowRendered_ += rendered;
+        if (windowRendered_ < kTrimWindowSamples) {
+            return;
+        }
+
+        int excess = windowMinDepth_ - kTargetDepth;
+        windowMinDepth_ = INT_MAX;
+        windowRendered_ = 0;
+        if (excess > 0) {
+            int remainingAfterTrim = (tail_ - head_) - excess;
+            int xfade = (std::min)(kCrossfadeSamples, (std::min)(excess, remainingAfterTrim));
+            for (int i = 0; i < xfade; ++i) {
+                float alpha = static_cast<float>(i + 1) / static_cast<float>(xfade + 1);
+                int dstIdx = head_ + excess + i;
+                float blended = static_cast<float>(samples_[head_ + i]) * (1.0f - alpha)
+                              + static_cast<float>(samples_[dstIdx]) * alpha;
+                samples_[dstIdx] = static_cast<int16_t>(std::lround(blended));
+            }
+            head_ += excess;
+        }
+    }
+
+    void ReserveLocked(int count) {
+        if (static_cast<size_t>(tail_ + count) > samples_.size()) {
+            int live = tail_ - head_;
+            if (static_cast<size_t>(live + count) > samples_.size()) {
+                size_t newCap = (std::max)(samples_.size() * 2u, static_cast<size_t>(live + count));
+                std::vector<int16_t> grown(newCap, 0);
+                if (live > 0) {
+                    std::memcpy(grown.data(), samples_.data() + head_, static_cast<size_t>(live) * sizeof(int16_t));
+                }
+                samples_.swap(grown);
+            } else if (live > 0 && head_ > 0) {
+                std::memmove(samples_.data(), samples_.data() + head_, static_cast<size_t>(live) * sizeof(int16_t));
+            }
+            head_ = 0;
+            tail_ = live;
+        }
+    }
+
+    std::mutex mtx_;
+    std::vector<int16_t> samples_;
+    int head_ = 0;
+    int tail_ = 0;
+    bool primed_ = false;
+    int windowMinDepth_ = INT_MAX;
+    int windowRendered_ = 0;
+};
+
+// 16 kHz mono microphone uplink framer (exact 640-byte / 20ms frames)
+class CallUplinkFramer {
+public:
+    static constexpr uint32_t kFrameBytes = 640u;
+
+    void Append(const uint8_t* pcmOrNullIfSilent, uint32_t byteLen, bool muted, OmCallUplinkCallback cb) {
+        static const uint8_t kZeroFrame[kFrameBytes] = { 0 };
+        while (byteLen > 0u) {
+            uint32_t take = (std::min)(byteLen, kFrameBytes - filled_);
+            if (pcmOrNullIfSilent) {
+                std::memcpy(carry_ + filled_, pcmOrNullIfSilent, take);
+                pcmOrNullIfSilent += take;
+            } else {
+                std::memset(carry_ + filled_, 0, take);
+            }
+            filled_ += take;
+            byteLen -= take;
+            if (filled_ < kFrameBytes) {
+                break;
+            }
+            filled_ = 0u;
+            if (cb) {
+                cb(muted ? kZeroFrame : carry_, kFrameBytes);
+            }
+        }
+    }
+
+    void Reset() {
+        filled_ = 0u;
+    }
+
+private:
+    uint8_t carry_[kFrameBytes]{};
+    uint32_t filled_ = 0u;
+};
+
+struct WasapiCallAudioEngine {
+    OmCallUplinkCallback uplinkCb = nullptr;
+    CallPlaybackQueue playbackQueue;
+    CallUplinkFramer uplinkFramer;
+
+    std::atomic<bool> muted{ false };
+    std::atomic<float> targetVolume{ kMandatoryInitialSafeVolumeCap };
+    std::atomic<bool> volumeDirty{ false };
+
+    HANDLE stopEvent = nullptr;
+    HANDLE controlEvent = nullptr;
+    HANDLE renderEvent = nullptr;
+    HANDLE captureEvent = nullptr;
+    std::thread audioThread;
+
+    struct CommStream {
+        ComPtr<IMMDevice> endpoint;
+        ComPtr<IAudioClient> client;
+        ComPtr<IAudioRenderClient> render;
+        ComPtr<IAudioCaptureClient> capture;
+        ComPtr<ISimpleAudioVolume> volume;
+        UINT32 bufferFrames = 0;
+        bool active = false;
+
+        void Close() {
+            if (client) {
+                client->Stop();
+            }
+            volume.Reset();
+            capture.Reset();
+            render.Reset();
+            client.Reset();
+            endpoint.Reset();
+            bufferFrames = 0;
+            active = false;
+        }
+    };
+
+    bool Init(OmCallUplinkCallback cb, float initialSafeVolume) {
+        uplinkCb = cb;
+        float safeInit = (initialSafeVolume < 0.0f)
+            ? kMandatoryInitialSafeVolumeCap
+            : (std::min)(initialSafeVolume, kMandatoryInitialSafeVolumeCap);
+        targetVolume.store(std::clamp(safeInit, 0.0f, kMandatoryInitialSafeVolumeCap));
+
+        stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        controlEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        renderEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        captureEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!stopEvent || !controlEvent || !renderEvent || !captureEvent) {
+            CleanupHandles();
+            return false;
+        }
+
+        audioThread = std::thread([this]() { CallAudioThreadMain(); });
+        return true;
+    }
+
+    int SubmitDownlink(const uint8_t* pcm, uint32_t byteLen) {
+        if (!pcm || byteLen < 2u) return -1;
+        playbackQueue.Enqueue(pcm, byteLen);
+        return static_cast<int>(byteLen / 2u);
+    }
+
+    void SetMute(bool isMuted) {
+        muted.store(isMuted);
+    }
+
+    int SetVolume(float vol) {
+        targetVolume.store(std::clamp(vol, 0.0f, 1.0f));
+        volumeDirty.store(true);
+        if (controlEvent) SetEvent(controlEvent);
+        return 0;
+    }
+
+    bool OpenCommEndpoint(IMMDeviceEnumerator* enumerator, bool isRender, HANDLE readyEvent, CommStream& out) {
+        out.Close();
+        if (!enumerator) return false;
+
+        EDataFlow flow = isRender ? eRender : eCapture;
+        if (FAILED(enumerator->GetDefaultAudioEndpoint(flow, eCommunications, &out.endpoint)) || !out.endpoint) {
+            if (FAILED(enumerator->GetDefaultAudioEndpoint(flow, eConsole, &out.endpoint)) || !out.endpoint) {
+                return false;
+            }
+        }
+
+        ComPtr<IAudioClient2> client2;
+        if (SUCCEEDED(out.endpoint->Activate(__uuidof(IAudioClient2), CLSCTX_ALL, nullptr, &client2)) && client2) {
+            AudioClientProperties props{};
+            props.cbSize = sizeof(AudioClientProperties);
+            props.bIsOffload = FALSE;
+            props.eCategory = AudioCategory_Communications;
+            props.Options = AUDCLNT_STREAMOPTIONS_NONE;
+            client2->SetClientProperties(&props);
+            out.client = client2;
+        } else {
+            if (FAILED(out.endpoint->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &out.client)) || !out.client) {
+                out.Close();
+                return false;
+            }
+        }
+
+        WAVEFORMATEX wfx{};
+        wfx.wFormatTag = WAVE_FORMAT_PCM;
+        wfx.nChannels = 1;
+        wfx.nSamplesPerSec = 16000;
+        wfx.wBitsPerSample = 16;
+        wfx.nBlockAlign = 2;
+        wfx.nAvgBytesPerSec = 32000;
+        wfx.cbSize = 0;
+
+        REFERENCE_TIME hnsBuffer = 600000; // 60 ms (1:1 CallAudioEngine.CommunicationsStream)
+        DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                    | AUDCLNT_STREAMFLAGS_NOPERSIST
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        HRESULT hr = out.client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, hnsBuffer, 0, &wfx, nullptr);
+        if (FAILED(hr)) {
+            flags &= ~AUDCLNT_STREAMFLAGS_NOPERSIST;
+            hr = out.client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, hnsBuffer, 0, &wfx, nullptr);
+            if (FAILED(hr)) {
+                out.Close();
+                return false;
+            }
+        }
+
+        if (FAILED(out.client->GetBufferSize(&out.bufferFrames)) || out.bufferFrames == 0) {
+            out.Close();
+            return false;
+        }
+        if (FAILED(out.client->SetEventHandle(readyEvent))) {
+            out.Close();
+            return false;
+        }
+
+        if (isRender) {
+            if (FAILED(out.client->GetService(IID_PPV_ARGS(&out.render))) || !out.render) {
+                out.Close();
+                return false;
+            }
+            out.client->GetService(IID_PPV_ARGS(&out.volume));
+            // CRITICAL SAFETY: Apply mandatory 0.02f initial volume clamp BEFORE Start()!
+            if (out.volume) {
+                out.volume->SetMasterVolume(std::clamp(targetVolume.load(), 0.0f, 1.0f), nullptr);
+            }
+            volumeDirty.store(false);
+        } else {
+            if (FAILED(out.client->GetService(IID_PPV_ARGS(&out.capture))) || !out.capture) {
+                out.Close();
+                return false;
+            }
+        }
+
+        if (FAILED(out.client->Start())) {
+            out.Close();
+            return false;
+        }
+        out.active = true;
+        return true;
+    }
+
+    void CallAudioThreadMain() {
+        HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        DWORD mmcssTaskIndex = 0;
+        HANDLE mmcssHandle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mmcssTaskIndex);
+
+        while (WaitForSingleObject(stopEvent, 0) != WAIT_OBJECT_0) {
+            ComPtr<IMMDeviceEnumerator> enumerator;
+            CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
+
+            CommStream renderStream{};
+            CommStream captureStream{};
+            if (enumerator) {
+                OpenCommEndpoint(enumerator.Get(), /*isRender=*/true, renderEvent, renderStream);
+                OpenCommEndpoint(enumerator.Get(), /*isRender=*/false, captureEvent, captureStream);
+            }
+            enumerator.Reset();
+
+            if (!renderStream.active && !captureStream.active) {
+                // No audio devices available (e.g. headless CI); retry periodically until stopped
+                if (WaitForSingleObject(stopEvent, 500) == WAIT_OBJECT_0) break;
+                continue;
+            }
+
+            uplinkFramer.Reset();
+            bool needReopen = false;
+
+            while (!needReopen) {
+                HANDLE handles[4] = { stopEvent, controlEvent, renderEvent, captureEvent };
+                DWORD waitRc = WaitForMultipleObjects(4, handles, FALSE, 500);
+                if (waitRc == WAIT_OBJECT_0) {
+                    renderStream.Close();
+                    captureStream.Close();
+                    if (mmcssHandle) AvRevertMmThreadCharacteristics(mmcssHandle);
+                    if (SUCCEEDED(hrCo)) CoUninitialize();
+                    return;
+                }
+
+                if (volumeDirty.exchange(false) && renderStream.active && renderStream.volume) {
+                    renderStream.volume->SetMasterVolume(std::clamp(targetVolume.load(), 0.0f, 1.0f), nullptr);
+                }
+
+                if (renderStream.active && (waitRc == WAIT_OBJECT_0 + 2 || waitRc == WAIT_TIMEOUT)) {
+                    UINT32 padding = 0;
+                    if (FAILED(renderStream.client->GetCurrentPadding(&padding))) {
+                        needReopen = true;
+                        break;
+                    }
+                    int availFrames = (renderStream.bufferFrames > padding)
+                        ? static_cast<int>(renderStream.bufferFrames - padding)
+                        : 0;
+                    if (availFrames > 0) {
+                        BYTE* dst = nullptr;
+                        if (FAILED(renderStream.render->GetBuffer(static_cast<UINT32>(availFrames), &dst)) || !dst) {
+                            needReopen = true;
+                            break;
+                        }
+                        playbackQueue.Render(reinterpret_cast<int16_t*>(dst), availFrames);
+                        if (FAILED(renderStream.render->ReleaseBuffer(static_cast<UINT32>(availFrames), 0))) {
+                            needReopen = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (captureStream.active && (waitRc == WAIT_OBJECT_0 + 3 || waitRc == WAIT_TIMEOUT)) {
+                    while (true) {
+                        UINT32 nextPacketFrames = 0;
+                        if (FAILED(captureStream.capture->GetNextPacketSize(&nextPacketFrames))) {
+                            needReopen = true;
+                            break;
+                        }
+                        if (nextPacketFrames == 0u) break;
+
+                        BYTE* capData = nullptr;
+                        UINT32 framesRead = 0;
+                        DWORD capFlags = 0;
+                        if (FAILED(captureStream.capture->GetBuffer(&capData, &framesRead, &capFlags, nullptr, nullptr))) {
+                            needReopen = true;
+                            break;
+                        }
+                        bool isSilent = ((capFlags & AUDCLNT_BUFFERFLAGS_SILENT) != 0) || (capData == nullptr);
+                        uplinkFramer.Append(
+                            isSilent ? nullptr : capData,
+                            framesRead * 2u,
+                            muted.load(),
+                            uplinkCb);
+                        if (FAILED(captureStream.capture->ReleaseBuffer(framesRead))) {
+                            needReopen = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            renderStream.Close();
+            captureStream.Close();
+            // Brief backoff before reopening invalidated endpoints (1:1 CallAudioEngine.Run)
+            if (WaitForSingleObject(stopEvent, 200) == WAIT_OBJECT_0) break;
+        }
+
+        if (mmcssHandle) {
+            AvRevertMmThreadCharacteristics(mmcssHandle);
+        }
+        if (SUCCEEDED(hrCo)) {
+            CoUninitialize();
+        }
+    }
+
+    void CleanupHandles() {
+        if (stopEvent) { CloseHandle(stopEvent); stopEvent = nullptr; }
+        if (controlEvent) { CloseHandle(controlEvent); controlEvent = nullptr; }
+        if (renderEvent) { CloseHandle(renderEvent); renderEvent = nullptr; }
+        if (captureEvent) { CloseHandle(captureEvent); captureEvent = nullptr; }
+    }
+
+    ~WasapiCallAudioEngine() {
+        if (stopEvent) {
+            SetEvent(stopEvent);
+        }
+        if (audioThread.joinable()) {
+            audioThread.join();
+        }
+        playbackQueue.Clear();
+        CleanupHandles();
     }
 };
 
 } // namespace
+
+// ==================== System Audio Exports ====================
 
 OM_API void* om_audio_player_create(uint32_t sample_rate, uint16_t channels, float initial_safe_volume) {
     auto* p = new WasapiAudioPlayer();
@@ -115,4 +807,35 @@ OM_API int om_audio_player_submit_pcm16(void* handle, const uint8_t* pcm_data, u
 OM_API void om_audio_player_destroy(void* handle) {
     if (!handle) return;
     delete static_cast<WasapiAudioPlayer*>(handle);
+}
+
+// ==================== Full-Duplex 16 kHz Call Audio Exports ====================
+
+OM_API void* om_call_audio_create(OmCallUplinkCallback uplink_cb, float initial_safe_volume) {
+    auto* eng = new WasapiCallAudioEngine();
+    if (!eng->Init(uplink_cb, initial_safe_volume)) {
+        delete eng;
+        return nullptr;
+    }
+    return eng;
+}
+
+OM_API int om_call_audio_submit_downlink_pcm16(void* handle, const uint8_t* pcm_data, uint32_t byte_len) {
+    if (!handle) return -1;
+    return static_cast<WasapiCallAudioEngine*>(handle)->SubmitDownlink(pcm_data, byte_len);
+}
+
+OM_API void om_call_audio_set_mute(void* handle, int muted) {
+    if (!handle) return;
+    static_cast<WasapiCallAudioEngine*>(handle)->SetMute(muted != 0);
+}
+
+OM_API int om_call_audio_set_volume(void* handle, float volume_0_to_1) {
+    if (!handle) return -1;
+    return static_cast<WasapiCallAudioEngine*>(handle)->SetVolume(volume_0_to_1);
+}
+
+OM_API void om_call_audio_destroy(void* handle) {
+    if (!handle) return;
+    delete static_cast<WasapiCallAudioEngine*>(handle);
 }

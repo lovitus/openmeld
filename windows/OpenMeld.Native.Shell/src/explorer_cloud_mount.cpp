@@ -3,6 +3,7 @@ typedef LONG NTSTATUS;
 #include <cfapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <cstddef>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -111,17 +112,60 @@ void UnregisterExplorerSidebarPin(const std::wstring& clsid) {
     RegDeleteTreeW(HKEY_CURRENT_USER, clsBase.c_str());
 }
 
+// Safely removes any stale/orphaned Cloud Files reparse placeholders from a previous crashed session
+// using FILE_FLAG_OPEN_REPARSE_POINT so cldflt.sys never blocks cleanup in user mode.
+void DeleteRawReparseItem(const std::wstring& path) {
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    HANDLE h = CreateFileW(
+        path.c_str(),
+        DELETE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_DELETE_ON_CLOSE,
+        nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+    }
+}
+
+void WipeSyncRootTreeRaw(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE hf = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring full = dir + L"\\" + fd.cFileName;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                DeleteRawReparseItem(full);
+                if (GetFileAttributesW(full.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    WipeSyncRootTreeRaw(full);
+                    DeleteRawReparseItem(full);
+                }
+            } else {
+                DeleteRawReparseItem(full);
+            }
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    DeleteRawReparseItem(dir);
+}
+
 // Converts NormalizedPath (e.g. "\Device\HarddiskVolume3\Users\fanli\OpenMeld\R9TX405TZDP\DCIM\Camera")
-// into a clean relative POSIX path ("DCIM/Camera") relative to ctx->rootPath!
+// into a clean relative POSIX path ("DCIM/Camera") relative to ctx->rootPath (case-insensitive)!
 std::wstring ExtractRelativePathFromCallback(const CloudMountContext* ctx, const CF_CALLBACK_INFO* info) {
     if (!ctx || !info) return L"";
     std::wstring norm = info->NormalizedPath ? info->NormalizedPath : L"";
-    // Find folder suffix matching rootPath after drive letter (e.g. "\Users\fanli\OpenMeld\R9TX405TZDP")
     std::wstring rootNoDrive = ctx->rootPath;
     if (rootNoDrive.size() >= 2 && rootNoDrive[1] == L':') {
         rootNoDrive = rootNoDrive.substr(2);
     }
-    auto pos = norm.find(rootNoDrive);
+    std::wstring normLower = norm;
+    std::wstring rootLower = rootNoDrive;
+    if (!normLower.empty()) CharLowerBuffW(normLower.data(), static_cast<DWORD>(normLower.size()));
+    if (!rootLower.empty()) CharLowerBuffW(rootLower.data(), static_cast<DWORD>(rootLower.size()));
+
+    auto pos = (!rootLower.empty()) ? normLower.find(rootLower) : std::wstring::npos;
     std::wstring rel;
     if (pos != std::wstring::npos) {
         rel = norm.substr(pos + rootNoDrive.size());
@@ -149,7 +193,8 @@ void CALLBACK OnCfFetchPlaceholders(
 
     if (!ctx || !ctx->fetchDirCb) {
         CF_OPERATION_PARAMETERS opParams{};
-        opParams.ParamSize = sizeof(opParams);
+        opParams.ParamSize = static_cast<ULONG>(
+            offsetof(CF_OPERATION_PARAMETERS, TransferPlaceholders) + sizeof(opParams.TransferPlaceholders));
         opParams.TransferPlaceholders.CompletionStatus = STATUS_UNSUCCESSFUL;
         CfExecute(&opInfo, &opParams);
         return;
@@ -160,7 +205,8 @@ void CALLBACK OnCfFetchPlaceholders(
     int rc = ctx->fetchDirCb(relDir.c_str(), tableBuf.data(), static_cast<uint32_t>(tableBuf.size()));
     if (rc != 0) {
         CF_OPERATION_PARAMETERS opParams{};
-        opParams.ParamSize = sizeof(opParams);
+        opParams.ParamSize = static_cast<ULONG>(
+            offsetof(CF_OPERATION_PARAMETERS, TransferPlaceholders) + sizeof(opParams.TransferPlaceholders));
         opParams.TransferPlaceholders.CompletionStatus = STATUS_UNSUCCESSFUL;
         CfExecute(&opInfo, &opParams);
         return;
@@ -194,6 +240,12 @@ void CALLBACK OnCfFetchPlaceholders(
         parsed.push_back(std::move(e));
     }
 
+    // CRITICAL FOR NTFS $I30 B-TREE: CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS requires
+    // PlaceholderArray to be sorted in case-insensitive ordinal order (CompareStringOrdinal)!
+    std::sort(parsed.begin(), parsed.end(), [](const ParsedEntry& a, const ParsedEntry& b) {
+        return CompareStringOrdinal(a.name.c_str(), -1, b.name.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+    });
+
     std::vector<CF_PLACEHOLDER_CREATE_INFO> infos;
     infos.reserve(parsed.size());
     for (const auto& e : parsed) {
@@ -217,7 +269,8 @@ void CALLBACK OnCfFetchPlaceholders(
     }
 
     CF_OPERATION_PARAMETERS opParams{};
-    opParams.ParamSize = sizeof(opParams);
+    opParams.ParamSize = static_cast<ULONG>(
+        offsetof(CF_OPERATION_PARAMETERS, TransferPlaceholders) + sizeof(opParams.TransferPlaceholders));
     opParams.TransferPlaceholders.Flags = CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION;
     opParams.TransferPlaceholders.CompletionStatus = STATUS_SUCCESS;
     opParams.TransferPlaceholders.PlaceholderTotalCount.QuadPart = static_cast<LONGLONG>(infos.size());
@@ -255,8 +308,9 @@ void CALLBACK OnCfFetchData(
         opInfo.TransferKey = callbackInfo->TransferKey;
 
         CF_OPERATION_PARAMETERS opParams{};
-        opParams.ParamSize = sizeof(opParams);
-        if (rc != 0) {
+        opParams.ParamSize = static_cast<ULONG>(
+            offsetof(CF_OPERATION_PARAMETERS, TransferData) + sizeof(opParams.TransferData));
+        if (rc != 0 || (actualRead == 0 && ask > 0)) {
             opParams.TransferData.CompletionStatus = STATUS_UNSUCCESSFUL;
             CfExecute(&opInfo, &opParams);
             return;
@@ -267,7 +321,6 @@ void CALLBACK OnCfFetchData(
         opParams.TransferData.Length.QuadPart = static_cast<LONGLONG>(actualRead);
         CfExecute(&opInfo, &opParams);
 
-        if (actualRead == 0) break;
         curOffset += actualRead;
         remaining = (actualRead >= remaining) ? 0 : (remaining - actualRead);
     }
@@ -289,6 +342,9 @@ OM_API void* om_cf_mount_device_v2(
     OmFetchDirEntriesCallback fetch_dir_cb)
 {
     if (!device_id || !display_name || !local_root_path) return nullptr;
+    // Self-heal any orphaned reparse placeholders left behind if a prior session crashed or was force-killed
+    CfUnregisterSyncRoot(local_root_path);
+    WipeSyncRootTreeRaw(local_root_path);
     SHCreateDirectoryExW(nullptr, local_root_path, nullptr);
 
     auto* ctx = new CloudMountContext();
@@ -329,7 +385,9 @@ OM_API void* om_cf_mount_device_v2(
             local_root_path,
             g_cfCallbacks,
             ctx,
-            CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO | CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
+            CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO
+                | CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH
+                | CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION,
             &ctx->connectionKey);
         ctx->cfConnected = SUCCEEDED(hr);
     }
@@ -369,6 +427,44 @@ OM_API int om_cf_create_placeholder(
     return SUCCEEDED(hr) ? 0 : -1;
 }
 
+OM_API int om_cf_enable_dir_population(const wchar_t* local_dir_path) {
+    if (!local_dir_path || local_dir_path[0] == L'\0') return -1;
+
+    // Open directory attributes only (with WRITE_DAC fallback) + FILE_FLAG_BACKUP_SEMANTICS — NEVER hydrating!
+    HANDLE hDir = CreateFileW(
+        local_dir_path,
+        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | WRITE_DAC,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (hDir == INVALID_HANDLE_VALUE) {
+        hDir = CreateFileW(
+            local_dir_path,
+            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            nullptr);
+    }
+    if (hDir == INVALID_HANDLE_VALUE) return -1;
+
+    HRESULT hr = CfUpdatePlaceholder(
+        hDir,
+        nullptr,
+        nullptr,
+        0,
+        nullptr,
+        0,
+        CF_UPDATE_FLAG_ENABLE_ON_DEMAND_POPULATION,
+        nullptr,
+        nullptr);
+    CloseHandle(hDir);
+    return SUCCEEDED(hr) ? 0 : -1;
+}
+
 OM_API void om_cf_unmount_device(void* mount_handle) {
     if (!mount_handle) return;
     auto* ctx = static_cast<CloudMountContext*>(mount_handle);
@@ -376,6 +472,7 @@ OM_API void om_cf_unmount_device(void* mount_handle) {
         CfDisconnectSyncRoot(ctx->connectionKey);
         CfUnregisterSyncRoot(ctx->rootPath.c_str());
     }
+    WipeSyncRootTreeRaw(ctx->rootPath);
     UnregisterExplorerSidebarPin(ctx->clsidStr);
     {
         std::lock_guard<std::mutex> lk(g_mountsMtx);

@@ -38,6 +38,7 @@ public final class MeldBridgeService extends Service implements HelperWire.Messa
         if (clip == null || clip.getItemCount() == 0) return;
         CharSequence txt = clip.getItemAt(0).getText();
         if (txt != null && txt.length() > 0) {
+            MeldInputMethodService.setLatestClipboardImageUri(null);
             String s = txt.toString();
             String sha = sha256(s.getBytes());
             if (!sha.equals(lastClipboardSha)) {
@@ -153,6 +154,7 @@ public final class MeldBridgeService extends Service implements HelperWire.Messa
 
         if (msg.has("text") && !msg.isNull("text")) {
             final String txt = msg.optString("text", "");
+            MeldInputMethodService.setLatestClipboardImageUri(null);
             if (!txt.isEmpty()) {
                 mainHandler.post(() -> {
                     try {
@@ -178,11 +180,17 @@ public final class MeldBridgeService extends Service implements HelperWire.Messa
                 bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
             }
             bmp.recycle();
-            Uri uri = MeldFileProvider.uriForFile(imgFile);
-            if (clipboardManager != null) {
-                ClipData clip = ClipData.newUri(getContentResolver(), "OpenMeld Image", uri);
-                clipboardManager.setPrimaryClip(clip);
-            }
+            final Uri uri = MeldFileProvider.uriForFile(imgFile);
+            MeldInputMethodService.setLatestClipboardImageUri(uri);
+            mainHandler.post(() -> {
+                try {
+                    if (clipboardManager != null) {
+                        ClipData clip = ClipData.newUri(getContentResolver(), "OpenMeld Image", uri);
+                        clipboardManager.setPrimaryClip(clip);
+                    }
+                } catch (Throwable ignored) {
+                }
+            });
         } catch (Throwable ignored) {
         }
     }

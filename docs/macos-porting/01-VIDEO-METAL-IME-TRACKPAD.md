@@ -12,8 +12,11 @@ When `OnBinaryFrameCallback` fires with `frame_type == 0x02` (`VideoH264`), pars
 
 ### Implementation Steps
 1. When `flags & 0x02 != 0`, extract SPS (`nalType == 7`) and PPS (`nalType == 8`) from the Annex-B start codes and create/update `CMVideoFormatDescriptionCreateFromH264ParameterSets`.
-2. Convert Annex-B start codes (`00 00 00 01` or `00 00 01`) to 4-byte AVCC big-endian NAL lengths in-place inside a `CMBlockBuffer`, wrap in `CMSampleBuffer`, set `kCMSampleAttachmentKey_DisplayImmediately = kCFBooleanTrue`, and enqueue directly onto `AVSampleBufferDisplayLayer` (or decode via `VTDecompressionSession` with `kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder` into `IOSurface`-backed `CVPixelBuffer` rendered on `CAMetalLayer`).
-3. On window `NSWindowDelegate.windowDidEndLiveResize`, send debounced `resize_virtual_display` JSON via `meld_send_control_json` so Meld Mode per-app windows dynamically reflow DPI/layout!
+2. Convert Annex-B start codes (`00 00 00 01` or `00 00 01`) to 4-byte AVCC big-endian NAL lengths in-place inside a `CMBlockBuffer`, wrap in `CMSampleBuffer`, set `kCMSampleAttachmentKey_DisplayImmediately = kCFBooleanTrue`, and enqueue directly onto `AVSampleBufferDisplayLayer` (with `videoGravity = .resizeAspect` so frames are never stretched) or `CAMetalLayer` aspect-fitted viewport.
+3. **Auto-Adapting Aspect Ratio (`Phone Screen` vs `Meld Mode`)**:
+   - **Phone Screen (`displayId == 0`)**: Whenever SPS/PPS or `display_opened` updates `(vw, vh)`, set `window.contentAspectRatio = NSSize(width: vw, height: vh)` and resize the window content frame to fit `80%` of `NSScreen.main?.visibleFrame` at exact `vw:vh` aspect ratio (zero black bars, automatic landscape/portrait flip on tablet rotation or foldable unfold). Wire the toolbar Rotate button to `{"type":"rotate_main_display"}`.
+   - **Meld Mode (`displayId > 0`)**: Leave `contentAspectRatio` unlocked for freeform resizing; debounce `windowDidResize` (160ms) and send `{"type":"resize_virtual_display","display_id":displayId,"width":aligned8W,"height":aligned8H,"dpi":minSide >= 820 ? 210 : 260}` so Android apps switch smoothly between compact phone UI and two-pane tablet layout.
+   - Map mouse/touch coordinates against the aspect-fitted video sub-rect inside `MeldStreamNSView` rather than raw view bounds.
 
 ---
 
@@ -29,8 +32,8 @@ When `OnBinaryFrameCallback` fires with `frame_type == 0x02` (`VideoH264`), pars
 
 This is essential for native macOS Pinyin / Shuangpin / Wubi / Japanese / Voice Dictation integration:
 
-1. Have `MeldStreamNSView` conform to `NSTextInputClient` and override `acceptsFirstResponder -> true`.
-2. Route `keyDown(with event: NSEvent)` through `self.inputContext?.handleEvent(event)`.
+1. Have `MeldStreamNSView` conform to `NSTextInputClient` and override `acceptsFirstResponder -> true`. Set `refusesFirstResponder = true` on all `NSWindow` toolbar / navigation bar `NSButton` and `NSSlider` controls so clicking toolbar actions never steals keyboard focus away from `MeldStreamNSView`.
+2. Route `keyDown(with event: NSEvent)` through `self.inputContext?.handleEvent(event)`. Handle `Cmd+V` before `inputContext` by pushing `NSPasteboard.general` via `meld_set_clipboard` and injecting Android `KEYCODE_PASTE` (`279`); implement `doCommand(by selector: Selector)` to map `deleteBackward:` (`67`), `deleteForward:` (`112`), `insertNewline:` (`66`), `insertTab:` (`61`), `cancelOperation:` (`4`), and arrow keys (`19..22`) via `meld_send_fast_input(kind: 2, ...)`.
 3. Implement `setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange)`:
    - Extract plain string and send `{"type":"ime_set_composing","display_id":displayId,"text":markedStr}`.
 4. Implement `insertText(_ string: Any, replacementRange: NSRange)`:

@@ -5,13 +5,13 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using OpenMeld.Desktop.Interop;
+using OpenMeld.Desktop.Services;
 
 namespace OpenMeld.Desktop.Windows;
 
 /// <summary>
-/// Hosts the custom-registered Win32 "OpenMeldStreamSurfaceWnd" HWND backed by C++20 D3D11
-/// aspect-ratio shader rendering + native Win32 mouse/touch/scroll/pinch/keyboard/IMM32 IME handling.
-/// Zero WPF Airspace overlay conflicts!
+/// Hosts the custom-registered Win32 "OpenMeldStreamSurfaceWnd" HWND backed by C++20 D3D11VA
+/// hardware decoding + native Win32 mouse/touch/scroll/pinch/keyboard/IME handling.
 /// </summary>
 public sealed class StreamHostControl : HwndHost
 {
@@ -19,22 +19,27 @@ public sealed class StreamHostControl : HwndHost
     private IntPtr _hwnd = IntPtr.Zero;
     private NativeMethods.OmSurfaceEventCallback? _pinnedEventCb;
 
-    public event Action<byte, byte, byte, float, float, float, float, float, float, int, int>? FastInputGenerated;
+    public event Action<byte, byte, byte, float, float, float, float, float, float, int, int, uint>? FastInputGenerated;
     public event Action<string>? ImeComposingChanged;
     public event Action<string>? ImeTextCommitted;
     public event Action? PasteRequested;
     public event Action<int, int>? VideoResolutionChanged;
+    public event Action? SyncFrameNeeded;
+    public event Action<float>? LumaUpdated;
 
     protected override HandleRef BuildWindowCore(HandleRef hwndParent)
     {
         _pinnedEventCb = OnNativeSurfaceEvent;
         _surfaceHandle = NativeMethods.om_surface_create(hwndParent.Handle, 640, 960, _pinnedEventCb);
         _hwnd = NativeMethods.om_surface_get_hwnd(_surfaceHandle);
+        SetRightClickMode(MeldPreferences.Instance.RightClickMode);
+        MeldPreferences.Instance.RightClickModeChanged += SetRightClickMode;
         return new HandleRef(this, _hwnd);
     }
 
     protected override void DestroyWindowCore(HandleRef hwnd)
     {
+        MeldPreferences.Instance.RightClickModeChanged -= SetRightClickMode;
         if (_surfaceHandle != IntPtr.Zero)
         {
             NativeMethods.om_surface_destroy(_surfaceHandle);
@@ -60,12 +65,48 @@ public sealed class StreamHostControl : HwndHost
         }
     }
 
+    public void SetRightClickMode(int mode)
+    {
+        if (_surfaceHandle == IntPtr.Zero) return;
+        try
+        {
+            NativeMethods.om_surface_set_right_click_mode(_surfaceHandle, mode);
+        }
+        catch { }
+    }
+
     public void SetAndroidImeCaret(float androidX, float androidY, float androidHeight)
     {
         if (_surfaceHandle != IntPtr.Zero)
         {
             NativeMethods.om_surface_set_android_caret(_surfaceHandle, androidX, androidY, androidHeight);
         }
+    }
+
+    /// <summary>
+    /// Returns the aspect-fitted video sub-rectangle inside this control in WPF DIPs.
+    /// </summary>
+    public Rect GetVideoRectDip()
+    {
+        double aw = Math.Max(1.0, ActualWidth);
+        double ah = Math.Max(1.0, ActualHeight);
+        if (_surfaceHandle == IntPtr.Zero)
+        {
+            return new Rect(0, 0, aw, ah);
+        }
+        try
+        {
+            NativeMethods.om_surface_get_video_rect(_surfaceHandle, out float px, out float py, out float pw, out float ph);
+            if (pw > 1f && ph > 1f)
+            {
+                var dpi = VisualTreeHelper.GetDpi(this);
+                double sx = dpi.DpiScaleX > 0.1 ? dpi.DpiScaleX : 1.0;
+                double sy = dpi.DpiScaleY > 0.1 ? dpi.DpiScaleY : 1.0;
+                return new Rect(px / sx, py / sy, pw / sx, ph / sy);
+            }
+        }
+        catch { }
+        return new Rect(0, 0, aw, ah);
     }
 
     public unsafe void SubmitH264Nal(byte[] nalBytes, long ptsUs)
@@ -104,6 +145,19 @@ public sealed class StreamHostControl : HwndHost
         }
     }
 
+    private uint GetLastTimingUsSafe()
+    {
+        if (_surfaceHandle == IntPtr.Zero) return 0u;
+        try
+        {
+            return NativeMethods.om_surface_get_last_timing_us(_surfaceHandle);
+        }
+        catch
+        {
+            return 0u;
+        }
+    }
+
     private void OnNativeSurfaceEvent(
         int eventType,
         int kind,
@@ -122,9 +176,10 @@ public sealed class StreamHostControl : HwndHost
         switch (eventType)
         {
             case NativeMethods.OM_SURFACE_EVENT_FAST_INPUT:
+                uint timingUs = GetLastTimingUsSafe();
                 FastInputGenerated?.Invoke(
                     (byte)kind, (byte)action, (byte)pointerCount,
-                    x1, y1, x2, y2, scrollX, scrollY, keycode, metaState);
+                    x1, y1, x2, y2, scrollX, scrollY, keycode, metaState, timingUs);
                 break;
             case NativeMethods.OM_SURFACE_EVENT_IME_COMPOSING:
                 ImeComposingChanged?.Invoke(textUtf16 != IntPtr.Zero ? (Marshal.PtrToStringUni(textUtf16) ?? "") : "");
@@ -144,6 +199,12 @@ public sealed class StreamHostControl : HwndHost
                 break;
             case NativeMethods.OM_SURFACE_EVENT_RESOLUTION_CHANGED:
                 VideoResolutionChanged?.Invoke((int)x1, (int)y1);
+                break;
+            case NativeMethods.OM_SURFACE_EVENT_SYNC_FRAME_NEEDED:
+                SyncFrameNeeded?.Invoke();
+                break;
+            case NativeMethods.OM_SURFACE_EVENT_LUMA_UPDATED:
+                LumaUpdated?.Invoke(x1);
                 break;
         }
     }

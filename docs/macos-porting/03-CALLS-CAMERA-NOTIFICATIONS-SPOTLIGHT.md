@@ -1,19 +1,18 @@
 # macOS Module 3: Phone Calls, CoreMediaIO Virtual Webcam, Notifications, Spotlight & Widgets
 
-## 1. Desktop Phone Calls & Bluetooth HFP Voice Routing
+## 1. Desktop Phone Calls & Zero-Bluetooth 16 kHz Direct Call Voice (`FrameType 0x0A`)
 
-1. **Call Signaling (`call_state_changed` & `call_command`)**:
-   - When `OnControlJsonCallback` delivers `{"type":"call_state_changed","state":"ringing"|"dialing"|"active"|"ended", ...}`, present a floating non-activating `NSPanel` (`.nonactivatingPanel`, `.floating` level) in the top-right corner of the main screen (matching macOS FaceTime call banners).
+1. **Call Signaling (`call_state_changed`, `call_command`, & `set_call_audio_on_host`)**:
+   - When `OnControlJsonCallback` delivers `{"type":"call_state_changed","state":"ringing"|"dialing"|"active"|"holding"|"ended","is_audio_on_host":...,"is_audio_supported":...}`, present a horizontally centered top-screen Dynamic Island `NSPanel` (`.nonactivatingPanel`, `.floating` level, `#171717` capsule).
    - Wire buttons directly to `meld_send_control_json`:
-     - **Answer**: `{"type":"call_command","action":"answer"}`
+     - **Answer on Mac**: `{"type":"set_call_audio_on_host","enabled":true}` + `{"type":"call_command","action":"answer"}`
      - **Decline / Hang Up**: `{"type":"call_command","action":"hangup"}`
-     - **Dial Number**: `{"type":"call_command","action":"dial","argument":"+86138..."}`
-     - **DTMF Keypad**: `{"type":"call_command","action":"send_dtmf","argument":"1"}`
-     - **Mute**: `{"type":"call_command","action":"set_mute","argument":"true"}`
-     - **Switch Audio Route**: `{"type":"call_command","action":"route_to_bluetooth"}` vs `{"type":"call_command","action":"route_to_phone"}`
-2. **Two-Way Call Voice Audio & Call Recording on macOS**:
-   - Use `IOBluetoothDevice` (`IOBluetooth.framework`) to verify Bluetooth pairing with the phone and open Hands-Free audio when `route_to_bluetooth` is selected (or prompt user once to pair Bluetooth in System Settings -> Bluetooth).
-   - Local Call Recording: Mix input + output audio tap into `AVAudioFile` (`~/Documents/OpenMeld/CallRecordings/Call_<number>_<timestamp>.m4a`).
+     - **Switch Audio Mac <-> Phone**: `{"type":"set_call_audio_on_host","enabled":true|false}`
+2. **Zero-Bluetooth Two-Way 16 kHz PCM16 Call Voice & `.m4a` Call Recording**:
+   - Android UID 2000 `PstnCallEngine` extracts cellular downlink (`getCallDownlinkExtractionAudioRecord`) and injects Mac mic uplink (`AudioTrack` `setCallRedirectionMode(1)` -> `TYPE_TELEPHONY [18]`) directly over USB/Wi-Fi without requiring Bluetooth HFP pairing!
+   - **Downlink (`frame_type == 0x0A`, `bytes[0] == 0`)**: Strip the 9-byte header (`[direction:u8][pts_us:i64_be]`) and enqueue `16,000 Hz` Mono `Int16` LE PCM into `AVAudioPlayerNode` / `AudioUnit` (`kAudioUnitSubType_VoiceProcessingIO`, initialized at mandatory `0.02` 2% safe volume clamp!) with 64-sample linear crossfade drift trimming (`targetDepth = 960` samples / 60ms).
+   - **Uplink (`meld_send_call_audio_uplink`)**: Capture `16,000 Hz` Mono `Int16` LE mic frames (`640` bytes / 20ms, zero-filled when muted) and call `meld_send_call_audio_uplink(engine, serial, ptr, 640)`.
+   - **Call Recording**: Mix 16 kHz downlink + uplink, upsample 3× to 48 kHz via 48-tap Blackman-sinc polyphase FIR, and encode 96 kbps AAC `.m4a` via `AVAssetWriter` (`~/Documents/OpenMeld/CallRecordings/Call_<number>_<timestamp>.m4a`).
 
 ---
 

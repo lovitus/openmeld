@@ -1,7 +1,9 @@
 use meld_apk::inspect_package_file;
 use meld_protocol::{ControlMessage, FastInputEvent};
+use meld_storage::ConnectCode;
 use meld_transport::{
-    start_daemon_ipc_listener, AdbBridge, MeldSession, SessionEvent, DEFAULT_DAEMON_IPC_PORT,
+    start_daemon_ipc_listener, AdbBridge, MeldSession, SessionEvent, WirelessAdbQrPayload,
+    DEFAULT_DAEMON_IPC_PORT,
 };
 use meld_web_host::{start_web_desktop_host, RunningWebHost};
 use parking_lot::{Mutex, RwLock};
@@ -44,6 +46,7 @@ pub struct MeldEngine {
     sessions: Arc<RwLock<HashMap<String, Arc<MeldSession>>>>,
     callbacks: Arc<RwLock<CallbackSink>>,
     web_host: Mutex<Option<RunningWebHost>>,
+    last_wireless_qr: RwLock<Option<WirelessAdbQrPayload>>,
 }
 
 fn alloc_c_string(s: String) -> *mut c_char {
@@ -130,6 +133,7 @@ pub extern "C" fn meld_engine_create(ipc_port: u16) -> *mut MeldEngine {
             on_binary: None,
         })),
         web_host: Mutex::new(None),
+        last_wireless_qr: RwLock::new(None),
     });
     LIVE_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
     Box::into_raw(engine)
@@ -199,6 +203,33 @@ pub extern "C" fn meld_pair_wireless_adb(
 }
 
 #[no_mangle]
+pub extern "C" fn meld_generate_wireless_adb_qr_json(handle: *mut MeldEngine) -> *mut c_char {
+    let payload = WirelessAdbQrPayload::generate();
+    if !handle.is_null() {
+        let engine = unsafe { &*handle };
+        *engine.last_wireless_qr.write() = Some(payload.clone());
+    }
+    json_ok(payload)
+}
+
+#[no_mangle]
+pub extern "C" fn meld_generate_connect_code_json(version_code: u16) -> *mut c_char {
+    let generated = ConnectCode::generate(version_code);
+    json_ok(generated)
+}
+
+#[no_mangle]
+pub extern "C" fn meld_validate_connect_code_json(code_utf8: *const c_char) -> *mut c_char {
+    let Some(raw) = cstr_to_str(code_utf8) else {
+        return json_err("invalid connect code string");
+    };
+    match ConnectCode::decode(raw) {
+        Some(decoded) => json_ok(decoded),
+        None => json_err("invalid connect code or checksum mismatch"),
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn meld_enforce_safe_min_volume(
     handle: *mut MeldEngine,
     serial: *const c_char,
@@ -243,8 +274,10 @@ fn attach_session_pump(engine: &MeldEngine, sess: Arc<MeldSession>) {
                 SessionEvent::AudioFrame(b) => dispatch_bin(&callbacks, &serial_c, 0x03, &b),
                 SessionEvent::CameraFrame(b) => dispatch_bin(&callbacks, &serial_c, 0x06, &b),
                 SessionEvent::WidgetFrame(b) => dispatch_bin(&callbacks, &serial_c, 0x07, &b),
+                SessionEvent::CallAudioFrame(b) => dispatch_bin(&callbacks, &serial_c, 0x0A, &b),
                 SessionEvent::Disconnected(reason) => {
-                    let payload = serde_json::json!({"type": "disconnected", "reason": reason}).to_string();
+                    let payload =
+                        serde_json::json!({"type": "disconnected", "reason": reason}).to_string();
                     if let Ok(c_json) = CString::new(payload) {
                         let cb = callbacks.read();
                         if let Some(f) = cb.on_control {
@@ -284,9 +317,17 @@ pub extern "C" fn meld_connect_usb_device(
     let (Some(ser), Some(dex)) = (cstr_to_str(serial), cstr_to_str(dex_path)) else {
         return json_err("invalid serial or dex_path");
     };
-    let apk_opt = cstr_to_str(apk_path).filter(|s| !s.is_empty()).map(PathBuf::from);
+    let apk_opt = cstr_to_str(apk_path)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let engine = unsafe { &*handle };
-    let platform = if cfg!(windows) { "windows" } else { "macos" };
+    let platform = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
 
     let res = engine.rt.block_on(async {
         let local_port = engine
@@ -320,7 +361,13 @@ pub extern "C" fn meld_connect_tcp_endpoint(
         return json_err("invalid arguments");
     };
     let engine = unsafe { &*handle };
-    let platform = if cfg!(windows) { "windows" } else { "macos" };
+    let platform = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
     match engine
         .rt
         .block_on(MeldSession::connect_tcp(ser.to_string(), hp, platform))
@@ -381,7 +428,7 @@ pub extern "C" fn meld_send_control_json(
 }
 
 #[no_mangle]
-pub extern "C" fn meld_send_fast_input(
+pub extern "C" fn meld_send_fast_input_timed(
     handle: *mut MeldEngine,
     serial: *const c_char,
     kind: u8,
@@ -396,6 +443,7 @@ pub extern "C" fn meld_send_fast_input(
     scroll_y: f32,
     keycode: i32,
     meta_state: i32,
+    timing_us: u32,
 ) -> c_int {
     if handle.is_null() {
         return -1;
@@ -420,8 +468,70 @@ pub extern "C" fn meld_send_fast_input(
         scroll_y,
         keycode,
         meta_state,
+        timing_us,
     };
     if sess.send_fast_input(ev).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn meld_send_fast_input(
+    handle: *mut MeldEngine,
+    serial: *const c_char,
+    kind: u8,
+    display_id: i32,
+    action: u8,
+    pointer_count: u8,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    keycode: i32,
+    meta_state: i32,
+) -> c_int {
+    meld_send_fast_input_timed(
+        handle,
+        serial,
+        kind,
+        display_id,
+        action,
+        pointer_count,
+        x1,
+        y1,
+        x2,
+        y2,
+        scroll_x,
+        scroll_y,
+        keycode,
+        meta_state,
+        0,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn meld_send_call_audio_uplink(
+    handle: *mut MeldEngine,
+    serial: *const c_char,
+    pcm16le_ptr: *const u8,
+    pcm_len: usize,
+) -> c_int {
+    if handle.is_null() || pcm16le_ptr.is_null() || pcm_len == 0 || pcm_len > 1024 * 1024 {
+        return -1;
+    }
+    let Some(ser) = cstr_to_str(serial) else {
+        return -1;
+    };
+    let engine = unsafe { &*handle };
+    let Some(sess) = engine.sessions.read().get(ser).cloned() else {
+        return -1;
+    };
+    let pcm = unsafe { std::slice::from_raw_parts(pcm16le_ptr, pcm_len) };
+    if sess.send_call_audio_uplink(pcm).is_ok() {
         0
     } else {
         -1
@@ -442,8 +552,12 @@ pub extern "C" fn meld_set_clipboard(
     let (Some(ser), Some(m)) = (cstr_to_str(serial), cstr_to_str(mime)) else {
         return -1;
     };
-    let text = cstr_to_str(text_utf8).filter(|s| !s.is_empty()).map(String::from);
-    let img = cstr_to_str(image_png_b64).filter(|s| !s.is_empty()).map(String::from);
+    let text = cstr_to_str(text_utf8)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let img = cstr_to_str(image_png_b64)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let mut hasher = Sha256::new();
     if let Some(ref t) = text {
         hasher.update(t.as_bytes());
@@ -638,12 +752,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ffi_lifecycle_has_zero_leaked_allocations() {
+    fn ffi_lifecycle_and_generators_have_zero_leaked_allocations() {
         let baseline = meld_debug_live_allocations();
         let eng = meld_engine_create(0);
         assert!(!eng.is_null());
-        let s = json_ok("ping");
-        meld_string_free(s);
+
+        let qr_ptr = meld_generate_wireless_adb_qr_json(eng);
+        let qr_str = unsafe { CStr::from_ptr(qr_ptr).to_str().unwrap().to_string() };
+        meld_string_free(qr_ptr);
+        let qr_val: serde_json::Value = serde_json::from_str(&qr_str).unwrap();
+        assert_eq!(qr_val["ok"], true);
+        assert!(qr_val["data"]["ssid"].as_str().unwrap().starts_with("studio-"));
+        assert!(qr_val["data"]["qr_payload"]
+            .as_str()
+            .unwrap()
+            .starts_with("WIFI:T:ADB;S:studio-"));
+
+        let cc_ptr = meld_generate_connect_code_json(300);
+        let cc_str = unsafe { CStr::from_ptr(cc_ptr).to_str().unwrap().to_string() };
+        meld_string_free(cc_ptr);
+        let cc_val: serde_json::Value = serde_json::from_str(&cc_str).unwrap();
+        assert_eq!(cc_val["ok"], true);
+        assert_eq!(cc_val["data"]["normalized"].as_str().unwrap().len(), 12);
+        assert_eq!(cc_val["data"]["version_code"], 300);
+
         meld_engine_destroy(eng);
         assert_eq!(meld_debug_live_allocations(), baseline);
     }

@@ -187,6 +187,14 @@ async fn handle_browser_ws(socket: WebSocket, st: WebDesktopState, serial_pref: 
                         break;
                     }
                 }
+                SessionEvent::CallAudioFrame(payload) => {
+                    let mut tagged = Vec::with_capacity(1 + payload.len());
+                    tagged.push(0x0A);
+                    tagged.extend_from_slice(&payload);
+                    if ws_tx.send(Message::Binary(tagged)).await.is_err() {
+                        break;
+                    }
+                }
                 SessionEvent::CameraFrame(_) => {}
                 SessionEvent::Disconnected(_) => break,
             }
@@ -200,6 +208,11 @@ async fn handle_browser_ws(socket: WebSocket, st: WebDesktopState, serial_pref: 
                     let _ = sess.send_control(&ctrl).await;
                 } else if let Ok(inp) = serde_json::from_str::<FastInputEvent>(&txt) {
                     let _ = sess.send_fast_input(inp);
+                }
+            }
+            Message::Binary(bin) => {
+                if bin.first().copied() == Some(0x0A) && bin.len() > 1 {
+                    let _ = sess.send_call_audio_uplink(&bin[1..]);
                 }
             }
             Message::Close(_) => break,

@@ -7,6 +7,7 @@ import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Build;
 import android.os.Looper;
+import android.view.KeyEvent;
 
 import org.json.JSONObject;
 
@@ -21,28 +22,36 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Main entry point for `openmeld-server.dex` launched via ADB `app_process` (UID 2000 shell).
- * Bridges USB ADB (`localabstract:openmeld`), LAN/P2P TCP (`0.0.0.0:27185`), and the companion
- * `openmeld-helper.apk` (`localabstract:openmeld_helper`).
+ * Bridges OpenMeld Desktop continuity across USB ADB (`localabstract:openmeld`),
+ * LAN/P2P TCP (`0.0.0.0:27185`), and the companion `openmeld-helper.apk` (`localabstract:openmeld_helper`).
  */
 public final class OpenMeldServer {
+    private static final String MELD_IME_ID = ImeWatchdogMain.MELD_IME_ID;
+
     private final Context systemContext;
     private final DisplaySessionManager displayManager;
     private final InputAndCallBridge inputAndCall;
     private final AudioCaptureEngine audioEngine;
+    private final PstnCallEngine pstnCallEngine;
+    private final PrivilegedNotificationEngine notificationEngine;
     private final FileAndPackageEngine fileEngine;
     private final McpUiObserver mcpObserver;
 
     private final List<WireProtocol.Writer> desktopClients = new CopyOnWriteArrayList<>();
+    private final Set<Integer> helperBoundImeDisplays = ConcurrentHashMap.newKeySet();
     private volatile WireProtocol.Writer helperClient = null;
-    private volatile boolean helperImeBound = false;
-    private volatile int helperImeDisplayId = 0;
+    private volatile boolean helperImeAnyBound = false;
+    private volatile int helperLastImeDisplayId = 0;
+    private volatile boolean imeBridgeEnabled = true;
     private volatile String savedUserIme = null;
     private volatile String lastClipboardSha = "";
-    private static final String MELD_IME_ID = "org.openmeld.helper/.MeldInputMethodService";
+    private volatile boolean colorOsGrantBlocked = false;
 
     public static void main(String[] args) throws Exception {
         int tcpPort = 27185;
@@ -54,46 +63,101 @@ public final class OpenMeldServer {
         if (Looper.getMainLooper() == null) {
             Looper.prepareMainLooper();
         }
-        Context sysCtx = acquireSystemContext();
-        OpenMeldServer server = new OpenMeldServer(sysCtx);
+        // Crash recovery BEFORE mutating any settings!
+        String recoveredIme = ImeWatchdogMain.recoverStaleLeaseOnStartup();
+        DisplayPowerController.recoverStalePowerOffIfNeeded();
+
+        ShellAttributionContext sysCtx = ShellAttributionContext.acquire();
+        OpenMeldServer server = new OpenMeldServer(sysCtx, recoveredIme);
         server.start(tcpPort);
         Looper.loop();
     }
 
-    private static Context acquireSystemContext() {
-        try {
-            Class<?> atCls = Class.forName("android.app.ActivityThread");
-            Method sysMain = atCls.getMethod("systemMain");
-            Object at = sysMain.invoke(null);
-            Method getSysCtx = atCls.getMethod("getSystemContext");
-            Context sysCtx = (Context) getSysCtx.invoke(at);
-            if (sysCtx != null) {
-                try {
-                    // Crucial under UID 2000: bind opPackageName to "com.android.shell" so DisplayManager/AudioRecord pass AppOps checks!
-                    return sysCtx.createPackageContext(
-                            "com.android.shell",
-                            Context.CONTEXT_INCLUDE_CODE | Context.CONTEXT_IGNORE_SECURITY);
-                } catch (Throwable ignored) {
-                    return sysCtx;
-                }
-            }
-            return null;
-        } catch (Throwable t) {
-            t.printStackTrace(System.err);
-            return null;
-        }
-    }
-
-    public OpenMeldServer(Context systemContext) {
+    public OpenMeldServer(Context systemContext, String preRecoveredUserIme) {
         this.systemContext = systemContext;
+        if (preRecoveredUserIme != null && !preRecoveredUserIme.isEmpty() && !MELD_IME_ID.equals(preRecoveredUserIme)) {
+            this.savedUserIme = preRecoveredUserIme;
+        }
         this.displayManager = new DisplaySessionManager(systemContext);
-        this.inputAndCall = new InputAndCallBridge();
-        this.audioEngine = new AudioCaptureEngine();
+        this.inputAndCall = new InputAndCallBridge(displayManager);
+        this.audioEngine = new AudioCaptureEngine(systemContext);
         this.fileEngine = new FileAndPackageEngine(systemContext);
         this.mcpObserver = new McpUiObserver(systemContext);
+
+        this.displayManager.setEventSink(new DisplaySessionManager.EventSink() {
+            @Override
+            public void onControlEvent(JSONObject event) {
+                broadcastToDesktops(event);
+            }
+
+            @Override
+            public void onDisplayResetInput(int displayId) {
+                inputAndCall.cancelDisplayPointers(displayId);
+            }
+        });
+
+        this.inputAndCall.setCompatibilityListener((code, message) -> emitCompatibilityIssue(code, message));
+
+        this.audioEngine.setRouteEventSink(msg -> broadcastToDesktops(msg));
+
+        this.pstnCallEngine = new PstnCallEngine(systemContext, new PstnCallEngine.EventCallback() {
+            @Override
+            public void onCallStateJson(JSONObject msg) {
+                broadcastToDesktops(msg);
+            }
+
+            @Override
+            public void onDownlinkPcm16(long ptsUs, byte[] pcm640, int byteLen) {
+                for (WireProtocol.Writer w : desktopClients) {
+                    try {
+                        w.sendCallAudioFrame((byte) 0, ptsUs, pcm640, byteLen);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        });
+
+        this.notificationEngine = new PrivilegedNotificationEngine(
+                systemContext,
+                new PrivilegedNotificationEngine.NotificationEventSink() {
+                    @Override
+                    public void onNotificationJson(JSONObject msg) {
+                        broadcastToDesktops(msg);
+                    }
+
+                    @Override
+                    public void onFallbackMediaKey(int keycode) {
+                        inputAndCall.injectKeyTap(0, keycode, 0);
+                    }
+                });
     }
 
     public void start(final int tcpPort) {
+        // 0. Background startup self-configuration: auto-grant helper permissions, detect ColorOS block,
+        //    and start UID 2000 direct notification & PSTN call observers!
+        Thread bootstrapThread = new Thread(() -> {
+            try {
+                colorOsGrantBlocked = ShellAttributionContext.autoGrantHelperPermissions();
+                if (colorOsGrantBlocked) {
+                    emitCompatibilityIssue(
+                            2,
+                            "OPPO/OnePlus/realme ColorOS blocked WRITE_SECURE_SETTINGS. "
+                                    + "Enable 'Disable permission monitoring' in Developer Options.");
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                notificationEngine.start();
+            } catch (Throwable ignored) {
+            }
+            try {
+                pstnCallEngine.start();
+            } catch (Throwable ignored) {
+            }
+        }, "OpenMeld-Bootstrap");
+        bootstrapThread.setDaemon(true);
+        bootstrapThread.start();
+
         // 1. Companion Helper APK abstract socket listener
         Thread helperAccept = new Thread(() -> {
             try (LocalServerSocket lss = new LocalServerSocket("openmeld_helper")) {
@@ -153,13 +217,19 @@ public final class OpenMeldServer {
         tcpAccept.setDaemon(true);
         tcpAccept.start();
 
-        // 4. Foreground App Handoff Watcher (polls current top resumed package lightweightly every 2.5s when clients connected)
-        Thread handoffWatcher = new Thread(() -> {
+        // 4. Foreground App Handoff + IME Lease Heartbeat Watcher
+        Thread handoffAndLeaseWatcher = new Thread(() -> {
             String prevTop = "";
             while (true) {
                 try {
-                    Thread.sleep(2500);
+                    Thread.sleep(2500L);
                     if (desktopClients.isEmpty()) continue;
+
+                    // Refresh crash-safe IME lease heartbeat every 2.5s while connected
+                    if (imeBridgeEnabled && savedUserIme != null && !savedUserIme.isEmpty()) {
+                        ImeWatchdogMain.acquireOrRefreshLease(savedUserIme);
+                    }
+
                     String top = queryTopPackage();
                     if (!top.isEmpty() && !top.equals(prevTop)) {
                         prevTop = top;
@@ -174,8 +244,19 @@ public final class OpenMeldServer {
                 }
             }
         }, "OpenMeld-Handoff");
-        handoffWatcher.setDaemon(true);
-        handoffWatcher.start();
+        handoffAndLeaseWatcher.setDaemon(true);
+        handoffAndLeaseWatcher.start();
+    }
+
+    private void emitCompatibilityIssue(int code, String message) {
+        try {
+            JSONObject ev = new JSONObject();
+            ev.put("type", "compatibility_issue");
+            ev.put("code", code);
+            ev.put("message", message);
+            broadcastToDesktops(ev);
+        } catch (Exception ignored) {
+        }
     }
 
     private static String queryTopPackage() {
@@ -221,14 +302,35 @@ public final class OpenMeldServer {
                         JSONObject hObj = new JSONObject(txt);
                         String hType = hObj.optString("type");
                         if ("helper_ime_state".equals(hType)) {
-                            helperImeBound = hObj.optBoolean("bound", false);
-                            helperImeDisplayId = hObj.optInt("display_id", 0);
+                            boolean bound = hObj.optBoolean("bound", false);
+                            int dId = Math.max(0, hObj.optInt("display_id", 0));
+                            helperLastImeDisplayId = dId;
+                            if (bound) {
+                                helperBoundImeDisplays.add(dId);
+                                helperImeAnyBound = true;
+                            } else {
+                                helperBoundImeDisplays.remove(dId);
+                                helperImeAnyBound = !helperBoundImeDisplays.isEmpty();
+                            }
                             continue;
                         } else if ("ime_fallback_inject".equals(hType)) {
                             int fbDisp = hObj.optInt("display_id", 0);
                             String fbText = hObj.optString("text", "");
                             injectTextDirectFallback(fbDisp, fbText);
                             continue;
+                        } else if ("ime_caret_updated".equals(hType)) {
+                            scaleImeCaretForStreamInPlace(hObj);
+                            broadcastToDesktops(hObj);
+                            continue;
+                        } else if (("notification_posted".equals(hType) || "notification_removed".equals(hType))
+                                && notificationEngine.isActive()) {
+                            // Deduplicate: UID 2000 direct listener is active, so ignore fallback NLS duplicates
+                            continue;
+                        } else if ("call_state_changed".equals(hType)) {
+                            // Enrich or skip if UID 2000 PstnCallEngine is active; only pass contact_name enrichment if needed
+                            if (!hObj.has("is_audio_supported")) {
+                                hObj.put("is_audio_supported", pstnCallEngine.isPstnCallAudioSupported());
+                            }
                         }
                         broadcastToDesktops(hObj);
                     } else if (frame.type == WireProtocol.FRAME_CAMERA_H264 || frame.type == WireProtocol.FRAME_WIDGET_FRAME) {
@@ -238,6 +340,8 @@ public final class OpenMeldServer {
             } catch (Exception ignored) {
             } finally {
                 helperClient = null;
+                helperBoundImeDisplays.clear();
+                helperImeAnyBound = false;
                 try { sock.close(); } catch (Exception ignored) {}
             }
         }, "OpenMeld-HelperBridge");
@@ -245,13 +349,46 @@ public final class OpenMeldServer {
         t.start();
     }
 
+    /**
+     * Scales `ime_caret_updated` coordinates from raw physical display pixels to encoded stream pixels,
+     * so desktop IME popups align 1:1 even when Display 0 is scaled!
+     */
+    private void scaleImeCaretForStreamInPlace(JSONObject caretMsg) {
+        try {
+            int dispId = caretMsg.optInt("display_id", 0);
+            float cx = (float) caretMsg.optDouble("caret_x", 0.0);
+            float cy = (float) caretMsg.optDouble("caret_y", 0.0);
+            float ch = (float) caretMsg.optDouble("caret_height", 0.0);
+            caretMsg.put("caret_x", displayManager.mapDisplayToStreamX(dispId, cx));
+            caretMsg.put("caret_y", displayManager.mapDisplayToStreamY(dispId, cy));
+            float topMapped = displayManager.mapDisplayToStreamY(dispId, Math.max(0f, cy - ch));
+            float bottomMapped = displayManager.mapDisplayToStreamY(dispId, cy);
+            caretMsg.put("caret_height", Math.max(12f, Math.abs(bottomMapped - topMapped)));
+
+            if (caretMsg.has("editor_left")) {
+                caretMsg.put("editor_left", displayManager.mapDisplayToStreamX(dispId, (float) caretMsg.optDouble("editor_left", 0.0)));
+                caretMsg.put("editor_top", displayManager.mapDisplayToStreamY(dispId, (float) caretMsg.optDouble("editor_top", 0.0)));
+                caretMsg.put("editor_right", displayManager.mapDisplayToStreamX(dispId, (float) caretMsg.optDouble("editor_right", 0.0)));
+                caretMsg.put("editor_bottom", displayManager.mapDisplayToStreamY(dispId, (float) caretMsg.optDouble("editor_bottom", 0.0)));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private JSONObject buildDeviceHello() throws Exception {
         int[] phys = DisplaySessionManager.queryRotatedDisplayMetrics(systemContext);
+        int phoneDensityDpi = DisplaySessionManager.queryPhoneDensityDpi(phys[2]);
+        int cornerRadiusPx = DisplaySessionManager.queryDisplayCornerRadiusPx(systemContext);
+        boolean supportsPstnAudio = pstnCallEngine.isPstnCallAudioSupported();
+
         String serial = WireProtocol.execShellCapture("getprop ro.serialno");
         if (serial.isEmpty()) serial = Build.MODEL;
         String oneUi = WireProtocol.execShellCapture("getprop ro.build.version.oneui");
         String miui = WireProtocol.execShellCapture("getprop ro.miui.ui.version.name");
-        String rom = !oneUi.isEmpty() ? ("OneUI " + oneUi) : (!miui.isEmpty() ? ("HyperOS/MIUI " + miui) : "AOSP");
+        String oplus = ShellAttributionContext.getSystemProperty("ro.build.version.oplusrom");
+        String rom = !oneUi.isEmpty()
+                ? ("OneUI " + oneUi)
+                : (!miui.isEmpty() ? ("HyperOS/MIUI " + miui) : (!oplus.isEmpty() ? ("ColorOS " + oplus) : "AOSP"));
 
         boolean hasTelephony = false;
         boolean hasMultiDisplay = Build.VERSION.SDK_INT >= 34;
@@ -274,6 +411,9 @@ public final class OpenMeldServer {
         hello.put("physical_dpi", phys[2]);
         hello.put("supports_multi_display", hasMultiDisplay);
         hello.put("supports_telephony", hasTelephony);
+        hello.put("phone_density_dpi", phoneDensityDpi);
+        hello.put("corner_radius_px", cornerRadiusPx);
+        hello.put("supports_pstn_call_audio", supportsPstnAudio);
         return hello;
     }
 
@@ -281,9 +421,20 @@ public final class OpenMeldServer {
         WireProtocol.Writer writer = new WireProtocol.Writer(rawOut);
         DataInputStream in = new DataInputStream(rawIn);
         desktopClients.add(writer);
-        activateCollaborativeImeIfAvailable();
+        if (imeBridgeEnabled) {
+            activateCollaborativeImeIfAvailable();
+        }
+        setLinkBrowserEnabled(true);
         try {
             writer.sendJson(buildDeviceHello());
+            if (colorOsGrantBlocked) {
+                JSONObject compat = new JSONObject();
+                compat.put("type", "compatibility_issue");
+                compat.put("code", 2);
+                compat.put("message", "OPPO/OnePlus/realme ColorOS blocked WRITE_SECURE_SETTINGS. "
+                        + "Enable 'Disable permission monitoring' in Developer Options.");
+                writer.sendJson(compat);
+            }
             WireProtocol.Frame frame;
             while ((frame = WireProtocol.readFrame(in)) != null) {
                 switch (frame.type) {
@@ -292,6 +443,12 @@ public final class OpenMeldServer {
                         break;
                     case WireProtocol.FRAME_INPUT_FAST:
                         inputAndCall.handleFastInputPayload(frame.payload);
+                        break;
+                    case WireProtocol.FRAME_CALL_AUDIO_PCM:
+                        // [direction: u8 (1 = Uplink PC->Phone)][pts_us: i64_be][pcm16le_16khz_mono...]
+                        if (frame.payload.length > 9 && frame.payload[0] == 1) {
+                            pstnCallEngine.enqueueUplinkPcm(frame.payload, 9, frame.payload.length - 9);
+                        }
                         break;
                     case WireProtocol.FRAME_FILE_CHUNK:
                         if (frame.payload.length >= 17) {
@@ -319,7 +476,10 @@ public final class OpenMeldServer {
             desktopClients.remove(writer);
             if (desktopClients.isEmpty()) {
                 audioEngine.stop();
+                pstnCallEngine.setCallAudioOnHost(false);
                 displayManager.closeAll();
+                DisplayPowerController.restoreOnShutdown();
+                setLinkBrowserEnabled(false);
                 restoreUserIme();
             }
         }
@@ -331,6 +491,15 @@ public final class OpenMeldServer {
         }
         String v = msg.optString(key, null);
         return ("null".equals(v) || (v != null && v.isEmpty())) ? null : v;
+    }
+
+    private boolean canRouteToHelperIme(int targetDisplayId) {
+        if (!imeBridgeEnabled || helperClient == null || !helperImeAnyBound) {
+            return false;
+        }
+        return helperBoundImeDisplays.contains(targetDisplayId)
+                || helperLastImeDisplayId == targetDisplayId
+                || targetDisplayId == 0;
     }
 
     private void dispatchControlMessage(JSONObject msg, WireProtocol.Writer writer) throws Exception {
@@ -356,7 +525,8 @@ public final class OpenMeldServer {
                         msg.optInt("width", 960),
                         msg.optInt("height", 1280),
                         msg.optInt("dpi", 220),
-                        msg.optInt("bitrate_bps", 6_000_000));
+                        msg.optInt("bitrate_bps", 6_000_000),
+                        msg.optBoolean("pins_density", false));
                 break;
             case "resize_virtual_display":
                 displayManager.resizeVirtualDisplay(
@@ -364,17 +534,64 @@ public final class OpenMeldServer {
                         msg.getInt("width"),
                         msg.getInt("height"),
                         msg.optInt("dpi", 0),
+                        msg.optBoolean("pins_density", false),
                         writer);
                 break;
             case "close_display":
                 displayManager.closeDisplay(msg.getInt("display_id"), writer, true);
                 break;
+            case "frame_ack":
+                displayManager.handleFrameAck(
+                        msg.optInt("display_id", 0),
+                        msg.optLong("cumulative_bytes", 0L));
+                break;
+            case "request_sync_frame":
+                displayManager.requestSyncFrame(msg.optInt("display_id", 0));
+                break;
+            case "set_display_power": {
+                int dispId = msg.optInt("display_id", 0);
+                boolean powerOn = msg.optBoolean("power_on", true);
+                boolean applied = DisplayPowerController.setPhysicalDisplayPower(powerOn);
+                JSONObject resp = new JSONObject();
+                resp.put("type", "display_power_changed");
+                resp.put("display_id", dispId);
+                resp.put("power_on", applied ? powerOn : true);
+                writer.sendJson(resp);
+                break;
+            }
+            case "set_forwarded_insets":
+                displayManager.setForwardedInsets(
+                        msg.optInt("display_id", 0),
+                        msg.optInt("top_px", 0));
+                break;
             case "set_audio_enabled":
                 audioEngine.setEnabled(msg.optBoolean("enabled", false), writer);
                 break;
+            case "set_audio_headphone_exception":
+                audioEngine.setHeadphoneExceptionEnabled(msg.optBoolean("enabled", true));
+                break;
+            case "set_call_audio_on_host":
+                pstnCallEngine.setCallAudioOnHost(msg.optBoolean("enabled", false));
+                break;
+            case "media_control_command":
+                notificationEngine.handleMediaControlCommand(msg.optString("action", ""));
+                break;
+            case "set_ime_bridge_enabled": {
+                boolean enabled = msg.optBoolean("enabled", true);
+                imeBridgeEnabled = enabled;
+                if (enabled) {
+                    activateCollaborativeImeIfAvailable();
+                } else {
+                    restoreUserIme();
+                }
+                if (helperClient != null) {
+                    helperClient.sendJson(msg);
+                }
+                break;
+            }
             case "ime_set_composing": {
                 int compDisp = msg.optInt("display_id", 0);
-                if (helperClient != null && helperImeBound && (compDisp == 0 || helperImeDisplayId == compDisp)) {
+                if (canRouteToHelperIme(compDisp)) {
                     helperClient.sendJson(msg);
                 }
                 break;
@@ -383,7 +600,7 @@ public final class OpenMeldServer {
                 int targetDisp = msg.optInt("display_id", 0);
                 String text = msg.optString("text", "");
                 if (text.isEmpty()) break;
-                if (helperClient != null && helperImeBound && (targetDisp == 0 || helperImeDisplayId == targetDisp)) {
+                if (canRouteToHelperIme(targetDisp)) {
                     helperClient.sendJson(msg);
                 } else {
                     injectTextDirectFallback(targetDisp, text);
@@ -392,32 +609,76 @@ public final class OpenMeldServer {
             }
             case "ime_key_action": {
                 int keyDisp = msg.optInt("display_id", 0);
-                if (helperClient != null && helperImeBound && (keyDisp == 0 || helperImeDisplayId == keyDisp)) {
+                if (canRouteToHelperIme(keyDisp)) {
                     helperClient.sendJson(msg);
                 } else {
-                    inputAndCall.injectKeyTap(keyDisp, android.view.KeyEvent.KEYCODE_ENTER, 0);
+                    inputAndCall.injectKeyTap(keyDisp, KeyEvent.KEYCODE_ENTER, 0);
                 }
                 break;
             }
-            case "clipboard_update":
+            case "ime_editor_command": {
+                int cmdDisp = msg.optInt("display_id", 0);
+                int command = msg.optInt("command", 0);
+                if (canRouteToHelperIme(cmdDisp)) {
+                    helperClient.sendJson(msg);
+                } else {
+                    executeFallbackEditorKeyCommand(cmdDisp, command);
+                }
+                break;
+            }
+            case "clipboard_update": {
                 String sha = msg.optString("sha256", "");
-                if (!sha.isEmpty() && !sha.equals(lastClipboardSha)) {
-                    lastClipboardSha = sha;
-                    if (msg.has("text") && !msg.isNull("text")) {
+                boolean pasteNow = msg.optBoolean("paste_now", false);
+                int targetDisp = msg.optInt("target_display_id", 0);
+                boolean isNewClip = !sha.isEmpty() && !sha.equals(lastClipboardSha);
+                if (isNewClip || pasteNow) {
+                    if (!sha.isEmpty()) {
+                        lastClipboardSha = sha;
+                    }
+                    boolean hasText = msg.has("text") && !msg.isNull("text");
+                    boolean hasImg = msg.has("image_png_b64") && !msg.isNull("image_png_b64");
+                    if (hasText && isNewClip) {
                         setDeviceClipboardText(msg.getString("text"));
                     }
                     if (helperClient != null) {
                         helperClient.sendJson(msg);
                     }
+                    if (pasteNow && hasText && !canRouteToHelperIme(targetDisp)) {
+                        inputAndCall.injectKeyTap(targetDisp, KeyEvent.KEYCODE_PASTE, 0);
+                    } else if (pasteNow && hasImg && helperClient == null) {
+                        inputAndCall.injectKeyTap(targetDisp, KeyEvent.KEYCODE_PASTE, 0);
+                    }
                 }
                 break;
-            case "notification_reply":
-            case "notification_trigger_action":
+            }
+            case "notification_reply": {
+                String key = msg.optString("key", "");
+                String replyText = msg.optString("reply_text", "");
+                if (!notificationEngine.handleInlineReply(key, replyText) && helperClient != null) {
+                    helperClient.sendJson(msg);
+                }
+                break;
+            }
+            case "notification_trigger_action": {
+                String key = msg.optString("key", "");
+                int idx = msg.optInt("action_index", -1);
+                if (!notificationEngine.handleTriggerAction(key, idx) && helperClient != null) {
+                    helperClient.sendJson(msg);
+                }
+                break;
+            }
+            case "bind_widget":
+                WireProtocol.execShellCapture(
+                        "cmd appwidget grantbind --package " + ShellAttributionContext.HELPER_PACKAGE + " --user 0 >/dev/null 2>&1 || true");
+                if (helperClient != null) {
+                    helperClient.sendJson(msg);
+                }
+                break;
             case "camera_control":
             case "list_widgets_request":
-            case "bind_widget":
             case "unbind_widget":
             case "widget_tap":
+            case "open_url_result":
                 if (helperClient != null) {
                     helperClient.sendJson(msg);
                 }
@@ -426,12 +687,13 @@ public final class OpenMeldServer {
                 inputAndCall.executeCallCommand(
                         msg.optString("action", ""),
                         optNullable(msg, "argument"),
+                        pstnCallEngine,
                         helperClient);
                 break;
             case "list_apps_request":
                 fileEngine.handleListApps(msg.optBoolean("include_icons", false), writer);
                 break;
-            case "launch_app":
+            case "launch_app": {
                 String pkg = msg.getString("package_name");
                 if (msg.optBoolean("in_meld_window", false)) {
                     displayManager.openMeldAppDisplay(
@@ -441,11 +703,13 @@ public final class OpenMeldServer {
                             msg.optInt("width", 960),
                             msg.optInt("height", 1280),
                             msg.optInt("dpi", 220),
-                            6_000_000);
+                            6_000_000,
+                            false);
                 } else {
                     displayManager.launchAppOnDisplay(pkg, null, 0);
                 }
                 break;
+            }
             case "fs_list_dir_request":
                 fileEngine.handleListDir(msg.getLong("req_id"), msg.getString("path"), writer);
                 break;
@@ -501,6 +765,43 @@ public final class OpenMeldServer {
         }
     }
 
+    private void executeFallbackEditorKeyCommand(int displayId, int command) {
+        switch (command) {
+            case 1: // Copy
+                inputAndCall.injectKeyTap(displayId, KeyEvent.KEYCODE_COPY, 0);
+                break;
+            case 2: // Paste
+                inputAndCall.injectKeyTap(displayId, KeyEvent.KEYCODE_PASTE, 0);
+                break;
+            case 3: // SelectAll
+                inputAndCall.injectKeyTap(displayId, KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON);
+                break;
+            case 4: // SelectLeft
+                inputAndCall.injectKeyTap(displayId, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.META_SHIFT_ON);
+                break;
+            case 5: // SelectRight
+                inputAndCall.injectKeyTap(displayId, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.META_SHIFT_ON);
+                break;
+            case 6: // SelectUp
+                inputAndCall.injectKeyTap(displayId, KeyEvent.KEYCODE_DPAD_UP, KeyEvent.META_SHIFT_ON);
+                break;
+            case 7: // SelectDown
+                inputAndCall.injectKeyTap(displayId, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.META_SHIFT_ON);
+                break;
+            case 8: // Cut
+                inputAndCall.injectKeyTap(displayId, KeyEvent.KEYCODE_CUT, 0);
+                break;
+            case 9: // Undo
+                inputAndCall.injectKeyTap(displayId, KeyEvent.KEYCODE_Z, KeyEvent.META_CTRL_ON);
+                break;
+            case 10: // Redo
+                inputAndCall.injectKeyTap(displayId, KeyEvent.KEYCODE_Z, KeyEvent.META_CTRL_ON | KeyEvent.META_SHIFT_ON);
+                break;
+            default:
+                break;
+        }
+    }
+
     private void rotateMainDisplay() {
         new Thread(() -> {
             try {
@@ -509,8 +810,8 @@ public final class OpenMeldServer {
                 try { cur = Integer.parseInt(curStr.trim()); } catch (Exception ignored) {}
                 int next = (cur + 1) % 4;
                 WireProtocol.execShellCapture(
-                        "cmd window user-rotation lock " + next + " >/dev/null 2>&1 || " +
-                        "(settings put system accelerometer_rotation 0; settings put system user_rotation " + next + ") >/dev/null 2>&1");
+                        "cmd window user-rotation lock " + next + " >/dev/null 2>&1 || "
+                                + "(settings put system accelerometer_rotation 0; settings put system user_rotation " + next + ") >/dev/null 2>&1");
             } catch (Throwable ignored) {
             }
         }, "OpenMeld-RotateMain").start();
@@ -535,20 +836,24 @@ public final class OpenMeldServer {
                 setDeviceClipboardText(text);
             }
             try { Thread.sleep(35); } catch (InterruptedException ignored) {}
-            inputAndCall.injectKeyTap(targetDisp, android.view.KeyEvent.KEYCODE_PASTE, 0);
+            inputAndCall.injectKeyTap(targetDisp, KeyEvent.KEYCODE_PASTE, 0);
         }
     }
 
     private synchronized void activateCollaborativeImeIfAvailable() {
         new Thread(() -> {
             try {
-                String current = WireProtocol.execShellCapture("settings get secure default_input_method");
-                if (!current.isEmpty() && !MELD_IME_ID.equals(current) && !"null".equals(current)) {
+                String current = WireProtocol.execShellCapture("settings get secure default_input_method").trim();
+                if (!current.isEmpty() && !MELD_IME_ID.equals(current) && !"null".equalsIgnoreCase(current)) {
                     savedUserIme = current;
                 }
-                String checkPkg = WireProtocol.execShellCapture("pm path org.openmeld.helper");
+                if (savedUserIme != null && !savedUserIme.isEmpty()) {
+                    ImeWatchdogMain.acquireOrRefreshLease(savedUserIme);
+                }
+                String checkPkg = WireProtocol.execShellCapture("pm path " + ShellAttributionContext.HELPER_PACKAGE);
                 if (checkPkg.contains("package:")) {
-                    WireProtocol.execShellCapture("ime enable " + MELD_IME_ID + " >/dev/null 2>&1; ime set " + MELD_IME_ID + " >/dev/null 2>&1");
+                    WireProtocol.execShellCapture(
+                            "ime enable " + MELD_IME_ID + " >/dev/null 2>&1; ime set " + MELD_IME_ID + " >/dev/null 2>&1");
                 }
             } catch (Throwable ignored) {
             }
@@ -557,15 +862,26 @@ public final class OpenMeldServer {
 
     private synchronized void restoreUserIme() {
         final String prev = savedUserIme;
-        if (prev != null && !prev.isEmpty() && !MELD_IME_ID.equals(prev)) {
-            helperImeBound = false;
-            new Thread(() -> {
-                try {
-                    WireProtocol.execShellCapture("ime set " + prev + " >/dev/null 2>&1");
-                } catch (Throwable ignored) {
-                }
-            }, "OpenMeld-ImeRestore").start();
-        }
+        helperBoundImeDisplays.clear();
+        helperImeAnyBound = false;
+        new Thread(() -> {
+            try {
+                ImeWatchdogMain.releaseLeaseAndRestore(prev);
+            } catch (Throwable ignored) {
+            }
+        }, "OpenMeld-ImeRestore").start();
+    }
+
+    private void setLinkBrowserEnabled(final boolean enabled) {
+        new Thread(() -> {
+            try {
+                String state = enabled ? "enable" : "disable";
+                WireProtocol.execShellCapture(
+                        "pm " + state + " --user 0 " + ShellAttributionContext.HELPER_PACKAGE
+                                + "/.MeldLinkBrowserActivity >/dev/null 2>&1 || true");
+            } catch (Throwable ignored) {
+            }
+        }, "OpenMeld-LinkLease").start();
     }
 
     private void setDeviceClipboardText(String text) {
@@ -584,7 +900,7 @@ public final class OpenMeldServer {
                     boolean assignedPkg = false;
                     for (int i = 1; i < pts.length; i++) {
                         if (pts[i] == String.class) {
-                            args[i] = !assignedPkg ? "com.android.shell" : null;
+                            args[i] = !assignedPkg ? ShellAttributionContext.SHELL_PACKAGE : null;
                             assignedPkg = true;
                         } else if (pts[i] == int.class || pts[i] == Integer.class) {
                             args[i] = 0;
@@ -604,7 +920,6 @@ public final class OpenMeldServer {
         }
     }
 
-    @SuppressWarnings("unused")
     private static String sha256Hex(byte[] data) throws Exception {
         byte[] d = MessageDigest.getInstance("SHA-256").digest(data);
         StringBuilder sb = new StringBuilder(d.length * 2);

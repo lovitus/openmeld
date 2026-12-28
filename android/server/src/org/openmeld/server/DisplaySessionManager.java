@@ -1,51 +1,88 @@
 package org.openmeld.server;
 
 import android.content.Context;
+import android.content.pm.PackageManager;
+import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
+import android.os.Binder;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
-import android.graphics.Rect;
+import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.Display;
+import android.view.RoundedCorner;
 import android.view.Surface;
+import android.view.WindowInsets;
 
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Manages both Display 0 (Main Phone Screen Mirror) and Android 14+ Meld Mode
- * independent per-app VirtualDisplays with dynamic resize and hardware H.264 encoding.
+ * Multi-window display, VirtualDisplay (Fusion), async MediaCodec + FrameAck ABR,
+ * `IWindowManager.setDisplayImePolicy(displayId, 0)`, forwarded titlebar insets, `FLAG_SECURE`
+ * sweep-line coverage watcher, and `display_task_changed` monitor.
  */
 public final class DisplaySessionManager {
-    // Public & hidden VirtualDisplay flags (Android 12 - 16)
-    private static final int VD_FLAG_PUBLIC                     = 1 << 0;  // 1
-    private static final int VD_FLAG_OWN_CONTENT_ONLY           = 1 << 3;  // 8
-    private static final int VD_FLAG_AUTO_MIRROR                = 1 << 4;  // 16
-    private static final int VD_FLAG_SUPPORTS_TOUCH             = 1 << 6;  // 64
-    private static final int VD_FLAG_ROTATES_WITH_CONTENT       = 1 << 7;  // 128
-    private static final int VD_FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 << 8;  // 256
-    private static final int VD_FLAG_TRUSTED                    = 1 << 10; // 1024
-    private static final int VD_FLAG_OWN_DISPLAY_GROUP          = 1 << 11; // 2048
-    private static final int VD_FLAG_ALWAYS_UNLOCKED            = 1 << 12; // 4096
-    private static final int VD_FLAG_TOUCH_FEEDBACK_DISABLED    = 1 << 13; // 8192
-    private static final int VD_FLAG_OWN_FOCUS                  = 1 << 14; // 16384
+    // Public & hidden VirtualDisplay flags for Android 12-16 (0xFECB = 65227)
+    private static final int VD_FLAG_PUBLIC                         = 1 << 0;  // 1
+    private static final int VD_FLAG_PRESENTATION                   = 1 << 1;  // 2
+    private static final int VD_FLAG_SECURE                         = 1 << 2;  // 4
+    private static final int VD_FLAG_OWN_CONTENT_ONLY               = 1 << 3;  // 8
+    private static final int VD_FLAG_AUTO_MIRROR                    = 1 << 4;  // 16
+    private static final int VD_FLAG_SUPPORTS_TOUCH                 = 1 << 6;  // 64
+    private static final int VD_FLAG_ROTATES_WITH_CONTENT           = 1 << 7;  // 128
+    private static final int VD_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS = 1 << 9;  // 512
+    private static final int VD_FLAG_TRUSTED                        = 1 << 10; // 1024
+    private static final int VD_FLAG_OWN_DISPLAY_GROUP              = 1 << 11; // 2048
+    private static final int VD_FLAG_ALWAYS_UNLOCKED                = 1 << 12; // 4096
+    private static final int VD_FLAG_TOUCH_FEEDBACK_DISABLED        = 1 << 13; // 8192
+    private static final int VD_FLAG_OWN_FOCUS                      = 1 << 14; // 16384
+    private static final int VD_FLAG_DEVICE_DISPLAY_GROUP           = 1 << 15; // 32768
+    private static final int FUSION_BASE_FLAGS                      = 0xFECB;  // 65227
+
+    private static final int DISPLAY_IME_POLICY_LOCAL = 0;
+    private static final int SCALED_MAX_CAP = 1600;
+    private static final int PINNED_COMPAT_MAX_CAP = 2400;
+    private static final int MIN_DIMENSION = 240;
+    private static final long MAX_UNACKED_BYTES = 3L * 1024L * 1024L; // 3 MB congestion gate
+
+    public interface EventSink {
+        void onControlEvent(JSONObject event);
+        void onDisplayResetInput(int displayId);
+    }
 
     private final Context systemContext;
     private final Map<Integer, ActiveStream> activeStreams = new ConcurrentHashMap<>();
+    private volatile EventSink eventSink;
     private DisplayManager.DisplayListener rotationListener;
-    private int lastMainMaxSize = 1600;
+    private int lastMainMaxSize = SCALED_MAX_CAP;
     private int lastMainBitrate = 8_000_000;
     private int lastMainFps = 60;
     private volatile WireProtocol.Writer mainMirrorWriter;
@@ -55,6 +92,69 @@ public final class DisplaySessionManager {
     public DisplaySessionManager(Context systemContext) {
         this.systemContext = systemContext;
         registerMainRotationWatcher();
+        startTaskAndSecureMonitor();
+    }
+
+    public void setEventSink(EventSink sink) {
+        this.eventSink = sink;
+    }
+
+    /**
+     * Hardware H.264/HEVC YUV420 requires even-2 dimensions (never distort aspect ratio with align8!).
+     */
+    public static int alignEven2(int v) {
+        int clamped = Math.max(MIN_DIMENSION, v);
+        return clamped & ~1;
+    }
+
+    /**
+     * Fusion VirtualDisplay geometry calculation:
+     * - `pinsDensity == false`: caps max side to 1600 and scales DPI proportionally so layout size stays constant.
+     * - `pinsDensity == true`: Compatibility Resolution mode — caps max side to 2400 and preserves requested DPI verbatim.
+     */
+    public static int[] computeFusionGeometry(int reqW, int reqH, int reqDpi, boolean pinsDensity) {
+        int w = reqW > 0 ? reqW : 960;
+        int h = reqH > 0 ? reqH : 1280;
+        int dpi = reqDpi > 0 ? reqDpi : 220;
+        int maxCap = pinsDensity ? PINNED_COMPAT_MAX_CAP : SCALED_MAX_CAP;
+        int maxSide = Math.max(w, h);
+        float scale = maxSide > maxCap ? ((float) maxCap / (float) maxSide) : 1.0f;
+        int outW = alignEven2(Math.round(w * scale));
+        int outH = alignEven2(Math.round(h * scale));
+        int outDpi = pinsDensity ? dpi : Math.max(72, Math.round(dpi * scale));
+        return new int[]{outW, outH, outDpi};
+    }
+
+    public float mapStreamToDisplayX(int displayId, float x) {
+        ActiveStream s = activeStreams.get(displayId);
+        if (s == null || s.width <= 0 || s.srcWidth <= 0 || s.width == s.srcWidth) {
+            return x;
+        }
+        return Math.max(0f, Math.min((x / (float) s.width) * (float) s.srcWidth, s.srcWidth - 1));
+    }
+
+    public float mapStreamToDisplayY(int displayId, float y) {
+        ActiveStream s = activeStreams.get(displayId);
+        if (s == null || s.height <= 0 || s.srcHeight <= 0 || s.height == s.srcHeight) {
+            return y;
+        }
+        return Math.max(0f, Math.min((y / (float) s.height) * (float) s.srcHeight, s.srcHeight - 1));
+    }
+
+    public float mapDisplayToStreamX(int displayId, float x) {
+        ActiveStream s = activeStreams.get(displayId);
+        if (s == null || s.srcWidth <= 0 || s.width <= 0 || s.width == s.srcWidth) {
+            return x;
+        }
+        return x * ((float) s.width / (float) s.srcWidth);
+    }
+
+    public float mapDisplayToStreamY(int displayId, float y) {
+        ActiveStream s = activeStreams.get(displayId);
+        if (s == null || s.srcHeight <= 0 || s.height <= 0 || s.height == s.srcHeight) {
+            return y;
+        }
+        return y * ((float) s.height / (float) s.srcHeight);
     }
 
     private void registerMainRotationWatcher() {
@@ -88,12 +188,23 @@ public final class DisplaySessionManager {
         }
     }
 
-    private static int align8(int v) {
-        int a = (v / 8) * 8;
-        return Math.max(256, a);
-    }
-
     public static int[] queryRotatedDisplayMetrics(Context ctx) {
+        // Prefer DisplayManagerGlobal.getDisplayInfo(0) for raw logicalWidth/Height/DensityDpi
+        try {
+            Class<?> dmgCls = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            Object dmg = dmgCls.getMethod("getInstance").invoke(null);
+            Object info = dmgCls.getMethod("getDisplayInfo", int.class).invoke(dmg, 0);
+            if (info != null) {
+                Class<?> ic = info.getClass();
+                int lw = ic.getDeclaredField("logicalWidth").getInt(info);
+                int lh = ic.getDeclaredField("logicalHeight").getInt(info);
+                int ldpi = ic.getDeclaredField("logicalDensityDpi").getInt(info);
+                if (lw > 0 && lh > 0) {
+                    return new int[]{lw, lh, ldpi > 0 ? ldpi : 420};
+                }
+            }
+        } catch (Throwable ignored) {
+        }
         if (ctx != null) {
             try {
                 DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
@@ -114,7 +225,7 @@ public final class DisplaySessionManager {
     }
 
     public static int[] queryPhysicalDisplayMetrics() {
-        int w = 1200, h = 1920, dpi = 240;
+        int w = 1080, h = 2400, dpi = 420;
         try {
             String wmSize = WireProtocol.execShellCapture("wm size");
             for (String line : wmSize.split("\n")) {
@@ -127,43 +238,117 @@ public final class DisplaySessionManager {
                     }
                 }
             }
-            String wmDensity = WireProtocol.execShellCapture("wm density");
-            for (String line : wmDensity.split("\n")) {
-                if (line.contains("density:")) {
-                    dpi = Integer.parseInt(line.substring(line.indexOf("density:") + 8).trim());
-                }
-            }
+            dpi = queryPhoneDensityDpi(dpi);
         } catch (Exception ignored) {
         }
         return new int[]{w, h, dpi};
     }
 
+    /**
+     * Queries `wm density`, preferring `Override density:` over `Physical density:`, falling back to fallbackDpi.
+     */
+    public static int queryPhoneDensityDpi(int fallbackDpi) {
+        int physical = fallbackDpi;
+        int override = -1;
+        try {
+            String wmDensity = WireProtocol.execShellCapture("wm density");
+            for (String raw : wmDensity.split("\n")) {
+                String line = raw.trim();
+                if (line.startsWith("Override density:")) {
+                    override = Integer.parseInt(line.substring("Override density:".length()).trim());
+                } else if (line.startsWith("Physical density:")) {
+                    physical = Integer.parseInt(line.substring("Physical density:".length()).trim());
+                } else if (line.contains("density:")) {
+                    physical = Integer.parseInt(line.substring(line.indexOf("density:") + 8).trim());
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return override > 0 ? override : (physical > 0 ? physical : fallbackDpi);
+    }
+
+    /**
+     * Queries Display 0 physical corner radius in pixels (API 31+ RoundedCorner, fallback SystemUI resource).
+     */
+    public static int queryDisplayCornerRadiusPx(Context ctx) {
+        if (ctx != null && Build.VERSION.SDK_INT >= 31) {
+            try {
+                DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+                if (dm != null) {
+                    Display d = dm.getDisplay(Display.DEFAULT_DISPLAY);
+                    if (d != null) {
+                        RoundedCorner rc = d.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT);
+                        if (rc != null && rc.getRadius() > 0) {
+                            return rc.getRadius();
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (ctx != null) {
+            try {
+                android.content.res.Resources sysUiRes =
+                        ctx.getPackageManager().getResourcesForApplication("com.android.systemui");
+                int id = sysUiRes.getIdentifier("rounded_corner_radius", "dimen", "com.android.systemui");
+                if (id != 0) {
+                    return Math.max(0, sysUiRes.getDimensionPixelSize(id));
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Forces `DISPLAY_IME_POLICY_LOCAL (0)` on secondary VirtualDisplays (`displayId > 0`)
+     * via `IWindowManager.setDisplayImePolicy` so `MeldInputMethodService` attaches directly
+     * to the Fusion VirtualDisplay instead of falling back to Display 0!
+     */
+    public static void enforceLocalDisplayImePolicy(int displayId) {
+        if (displayId <= 0) {
+            return;
+        }
+        try {
+            Class<?> smCls = Class.forName("android.os.ServiceManager");
+            IBinder wmBinder = (IBinder) smCls.getMethod("getService", String.class).invoke(null, "window");
+            if (wmBinder == null) return;
+            Class<?> stubCls = Class.forName("android.view.IWindowManager$Stub");
+            Object wm = stubCls.getMethod("asInterface", IBinder.class).invoke(null, wmBinder);
+            if (wm == null) return;
+            Method setPolicy = wm.getClass().getMethod("setDisplayImePolicy", int.class, int.class);
+            setPolicy.setAccessible(true);
+            setPolicy.invoke(wm, displayId, DISPLAY_IME_POLICY_LOCAL);
+        } catch (Throwable t) {
+            System.err.println("[OpenMeld] setDisplayImePolicy(" + displayId + ", 0) notice: " + t);
+        }
+    }
+
     public synchronized void openMainDisplay(WireProtocol.Writer writer, int maxSize, int bitrate, int maxFps) throws Exception {
         closeDisplay(0, writer, false);
         this.mainMirrorWriter = writer;
-        this.lastMainMaxSize = maxSize;
-        this.lastMainBitrate = bitrate;
-        this.lastMainFps = maxFps;
+        this.lastMainMaxSize = maxSize > 0 ? maxSize : SCALED_MAX_CAP;
+        this.lastMainBitrate = bitrate > 0 ? bitrate : 8_000_000;
+        this.lastMainFps = maxFps > 0 ? maxFps : 60;
 
         int[] phys = queryRotatedDisplayMetrics(systemContext);
         int srcW = phys[0], srcH = phys[1], dpi = phys[2];
         this.lastPhysicalW = srcW;
         this.lastPhysicalH = srcH;
-        int outW = srcW, outH = srcH;
-        if (maxSize > 0 && Math.max(srcW, srcH) > maxSize) {
-            if (srcW >= srcH) {
-                outW = maxSize;
-                outH = (int) ((long) srcH * maxSize / srcW);
-            } else {
-                outH = maxSize;
-                outW = (int) ((long) srcW * maxSize / srcH);
-            }
-        }
-        outW = align8(outW);
-        outH = align8(outH);
 
-        ActiveStream stream = new ActiveStream(0, null, outW, outH, dpi, bitrate > 0 ? bitrate : 8_000_000, maxFps > 0 ? maxFps : 60, false);
-        stream.startMainMirror(systemContext, srcW, srcH, writer);
+        int cap = this.lastMainMaxSize;
+        int outW = srcW, outH = srcH;
+        if (cap > 0 && Math.max(srcW, srcH) > cap) {
+            float scale = (float) cap / (float) Math.max(srcW, srcH);
+            outW = Math.round(srcW * scale);
+            outH = Math.round(srcH * scale);
+        }
+        outW = alignEven2(outW);
+        outH = alignEven2(outH);
+
+        ActiveStream stream = new ActiveStream(
+                0, null, srcW, srcH, outW, outH, dpi, this.lastMainBitrate, this.lastMainFps, false, false);
+        stream.startMainMirror(systemContext, writer);
         activeStreams.put(0, stream);
 
         JSONObject opened = new JSONObject();
@@ -183,14 +368,28 @@ public final class DisplaySessionManager {
             int width,
             int height,
             int dpi,
-            int bitrate) throws Exception {
-        int outW = align8(width > 0 ? width : 960);
-        int outH = align8(height > 0 ? height : 1280);
-        int outDpi = dpi > 0 ? dpi : 220;
+            int bitrate,
+            boolean pinsDensity) throws Exception {
+        int[] geom = computeFusionGeometry(width, height, dpi, pinsDensity);
+        int outW = geom[0], outH = geom[1], outDpi = geom[2];
 
-        ActiveStream stream = new ActiveStream(-1, packageName, outW, outH, outDpi, bitrate > 0 ? bitrate : 6_000_000, 60, true);
+        ActiveStream stream = new ActiveStream(
+                -1,
+                packageName,
+                outW,
+                outH,
+                outW,
+                outH,
+                outDpi,
+                bitrate > 0 ? bitrate : 6_000_000,
+                60,
+                true,
+                pinsDensity);
         int vdId = stream.startIndependentVirtualDisplay(systemContext, writer);
         activeStreams.put(vdId, stream);
+
+        // Immediately bind IME policy to LOCAL (0) on this secondary VirtualDisplay!
+        enforceLocalDisplayImePolicy(vdId);
 
         // Launch requested Android application onto this dedicated VirtualDisplay
         launchAppOnDisplay(packageName, activityOpt, vdId);
@@ -216,25 +415,42 @@ public final class DisplaySessionManager {
                 resolvedComponent = resolved.trim();
             }
         }
+        // Include Xiaomi Dual Apps (`auth_to_call_xspace`) extra so cloned apps launch cleanly without prompts
         if (resolvedComponent != null && resolvedComponent.contains("/")) {
             WireProtocol.execShellCapture(
-                    "am start --display " + displayId + " -W -n " + resolvedComponent + " >/dev/null 2>&1 &");
+                    "am start --display " + displayId
+                            + " --ez android.intent.extra.auth_to_call_xspace true"
+                            + " -W -n " + resolvedComponent + " >/dev/null 2>&1 &");
         } else {
             WireProtocol.execShellCapture(
                     "monkey --pct-syskeys 0 -p " + packageName + " -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 &");
         }
     }
 
-    public synchronized void resizeVirtualDisplay(int displayId, int width, int height, int dpi, WireProtocol.Writer writer) {
+    public synchronized void resizeVirtualDisplay(
+            int displayId,
+            int width,
+            int height,
+            int dpi,
+            boolean pinsDensity,
+            WireProtocol.Writer writer) {
         ActiveStream stream = activeStreams.get(displayId);
         if (stream == null || !stream.isVirtual) {
             return;
         }
         try {
-            int newW = align8(width);
-            int newH = align8(height);
-            int newDpi = dpi > 0 ? dpi : stream.dpi;
-            stream.resize(newW, newH, newDpi, writer);
+            int reqDpi = dpi > 0 ? dpi : stream.dpi;
+            int[] geom = computeFusionGeometry(width, height, reqDpi, pinsDensity);
+            int newW = geom[0], newH = geom[1], newDpi = geom[2];
+            EventSink sink = this.eventSink;
+            if (sink != null) {
+                sink.onDisplayResetInput(displayId);
+            }
+            stream.resize(newW, newH, newDpi, pinsDensity, writer);
+            enforceLocalDisplayImePolicy(displayId);
+            if (stream.forwardedTopInsetPx > 0) {
+                stream.applyForwardedTopInset(stream.forwardedTopInsetPx);
+            }
             if (writer != null) {
                 JSONObject resized = new JSONObject();
                 resized.put("type", "display_opened");
@@ -250,9 +466,34 @@ public final class DisplaySessionManager {
         }
     }
 
+    public void requestSyncFrame(int displayId) {
+        ActiveStream stream = activeStreams.get(displayId);
+        if (stream != null) {
+            stream.requestSyncFrame();
+        }
+    }
+
+    public void handleFrameAck(int displayId, long cumulativeBytes) {
+        ActiveStream stream = activeStreams.get(displayId);
+        if (stream != null) {
+            stream.onFrameAck(cumulativeBytes);
+        }
+    }
+
+    public void setForwardedInsets(int displayId, int topPx) {
+        ActiveStream stream = activeStreams.get(displayId);
+        if (stream != null && stream.isVirtual) {
+            stream.applyForwardedTopInset(Math.max(0, topPx));
+        }
+    }
+
     public synchronized void closeDisplay(int displayId, WireProtocol.Writer writer, boolean notify) {
         ActiveStream old = activeStreams.remove(displayId);
         if (old != null) {
+            EventSink sink = this.eventSink;
+            if (sink != null) {
+                sink.onDisplayResetInput(displayId);
+            }
             old.stop();
             if (notify && writer != null) {
                 try {
@@ -267,172 +508,794 @@ public final class DisplaySessionManager {
     }
 
     public synchronized void closeAll() {
-        for (ActiveStream s : activeStreams.values()) {
-            s.stop();
+        for (Map.Entry<Integer, ActiveStream> e : activeStreams.entrySet()) {
+            EventSink sink = this.eventSink;
+            if (sink != null) {
+                sink.onDisplayResetInput(e.getKey());
+            }
+            e.getValue().stop();
         }
         activeStreams.clear();
+    }
+
+    /**
+     * Background monitor for:
+     * 1) `display_task_changed` on Fusion VirtualDisplays (`"app" | "home" | "empty"` for FusionLaunchRecovery)
+     * 2) `secure_window_changed` (`>= 70%` `FLAG_SECURE` window union coverage on open displays)
+     */
+    private void startTaskAndSecureMonitor() {
+        Thread monitor = new Thread(() -> {
+            while (true) {
+                try {
+                    Thread.sleep(1200L);
+                    if (activeStreams.isEmpty()) {
+                        continue;
+                    }
+                    pollFusionDisplayTasks();
+                    pollSecureWindowCoverage();
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "OpenMeld-DisplayMonitor");
+        monitor.setDaemon(true);
+        monitor.start();
+    }
+
+    private void pollFusionDisplayTasks() {
+        EventSink sink = this.eventSink;
+        if (sink == null) return;
+        boolean hasVirtual = false;
+        for (ActiveStream s : activeStreams.values()) {
+            if (s.isVirtual && s.displayId > 0) {
+                hasVirtual = true;
+                break;
+            }
+        }
+        if (!hasVirtual) return;
+
+        Map<Integer, TaskSnapshot> topByDisplay = new HashMap<>();
+        try {
+            Class<?> atmCls = Class.forName("android.app.ActivityTaskManager");
+            Object atm = atmCls.getMethod("getInstance").invoke(null);
+            Object listObj = atmCls.getMethod("getTasks", int.class).invoke(atm, 50);
+            if (listObj instanceof List) {
+                Field dispField = null;
+                Field taskIdField = null;
+                Field topActField = null;
+                Field actTypeField = null;
+                Field visibleField = null;
+                for (Object task : (List<?>) listObj) {
+                    if (task == null) continue;
+                    if (dispField == null) {
+                        Class<?> tc = task.getClass();
+                        dispField = findField(tc, "displayId");
+                        taskIdField = findField(tc, "taskId");
+                        topActField = findField(tc, "topActivity");
+                        actTypeField = findField(tc, "topActivityType");
+                        visibleField = findField(tc, "isVisible");
+                    }
+                    if (dispField == null) break;
+                    int dId = dispField.getInt(task);
+                    if (dId <= 0 || topByDisplay.containsKey(dId)) continue;
+                    boolean vis = visibleField == null || visibleField.getBoolean(task);
+                    if (!vis) continue;
+                    int tId = taskIdField != null ? taskIdField.getInt(task) : -1;
+                    int actType = actTypeField != null ? actTypeField.getInt(task) : 1;
+                    String pkg = "";
+                    if (topActField != null) {
+                        Object cn = topActField.get(task);
+                        if (cn instanceof android.content.ComponentName) {
+                            pkg = ((android.content.ComponentName) cn).getPackageName();
+                        }
+                    }
+                    // ACTIVITY_TYPE_HOME == 2, ACTIVITY_TYPE_RECENTS == 3
+                    String state = (actType == 2 || actType == 3) ? "home" : (pkg.isEmpty() ? "empty" : "app");
+                    topByDisplay.put(dId, new TaskSnapshot(state, pkg, tId));
+                }
+            }
+        } catch (Throwable ignored) {
+            return;
+        }
+
+        for (ActiveStream s : activeStreams.values()) {
+            if (!s.isVirtual || s.displayId <= 0) continue;
+            TaskSnapshot snap = topByDisplay.get(s.displayId);
+            if (snap == null) {
+                // Grace period of 2.5s right after display creation before reporting "empty"
+                if (SystemClock.uptimeMillis() - s.createdAtUptimeMs < 2500L) {
+                    continue;
+                }
+                snap = new TaskSnapshot("empty", "", -1);
+            } else if (s.pendingInsetRetry && s.forwardedTopInsetPx > 0) {
+                s.applyForwardedTopInset(s.forwardedTopInsetPx);
+            }
+            String sig = snap.state + "|" + snap.packageName + "|" + snap.taskId;
+            if (!sig.equals(s.lastTaskSignature)) {
+                s.lastTaskSignature = sig;
+                try {
+                    JSONObject ev = new JSONObject();
+                    ev.put("type", "display_task_changed");
+                    ev.put("display_id", s.displayId);
+                    ev.put("state", snap.state);
+                    ev.put("package_name", snap.packageName);
+                    ev.put("task_id", snap.taskId);
+                    sink.onControlEvent(ev);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void pollSecureWindowCoverage() {
+        EventSink sink = this.eventSink;
+        if (sink == null) return;
+        Map<Integer, List<Rect>> secureRectsByDisplay = dumpVisibleSecureWindowsInProcess();
+        if (secureRectsByDisplay == null) return;
+
+        for (ActiveStream s : activeStreams.values()) {
+            if (s.displayId < 0) continue;
+            // If CAPTURE_SECURE_VIDEO_OUTPUT is granted on a Fusion display, secure content is already captured
+            if (s.isVirtual && s.capturesSecureOutput) {
+                continue;
+            }
+            List<Rect> rects = secureRectsByDisplay.get(s.displayId);
+            int dispW = Math.max(1, s.srcWidth);
+            int dispH = Math.max(1, s.srcHeight);
+            boolean isSecure = rects != null && !rects.isEmpty()
+                    && computeUnionCoverageRatio(rects, dispW, dispH) >= 0.70d;
+            if (s.lastSecureCovered == null || s.lastSecureCovered.booleanValue() != isSecure) {
+                s.lastSecureCovered = Boolean.valueOf(isSecure);
+                try {
+                    JSONObject ev = new JSONObject();
+                    ev.put("type", "secure_window_changed");
+                    ev.put("display_id", s.displayId);
+                    ev.put("is_secure", isSecure);
+                    sink.onControlEvent(ev);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    /**
+     * Zero-subprocess in-process `window` service pipe dump extracting visible `FLAG_SECURE` (`0x2000`) window frames.
+     */
+    private static Map<Integer, List<Rect>> dumpVisibleSecureWindowsInProcess() {
+        try {
+            Class<?> smCls = Class.forName("android.os.ServiceManager");
+            final IBinder wmBinder = (IBinder) smCls.getMethod("getService", String.class).invoke(null, "window");
+            if (wmBinder == null) return null;
+
+            ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
+            final ParcelFileDescriptor readSide = pipe[0];
+            final ParcelFileDescriptor writeSide = pipe[1];
+
+            Thread writerThread = new Thread(() -> {
+                try {
+                    wmBinder.dump(writeSide.getFileDescriptor(), new String[]{"visible-apps"});
+                } catch (Throwable ignored) {
+                } finally {
+                    try { writeSide.close(); } catch (Throwable ignored) {}
+                }
+            }, "OpenMeld-WmDump");
+            writerThread.setDaemon(true);
+            writerThread.start();
+
+            Map<Integer, List<Rect>> result = new HashMap<>();
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(new ParcelFileDescriptor.AutoCloseInputStream(readSide), StandardCharsets.UTF_8))) {
+                int curDisplay = 0;
+                boolean curSecure = false;
+                boolean curVisible = true;
+                Rect curFrame = null;
+                String line;
+                while ((line = br.readLine()) != null) {
+                    String t = line.trim();
+                    if (t.startsWith("Window #")) {
+                        if (curSecure && curVisible && curFrame != null && !curFrame.isEmpty()) {
+                            List<Rect> list = result.get(curDisplay);
+                            if (list == null) {
+                                list = new ArrayList<>();
+                                result.put(curDisplay, list);
+                            }
+                            list.add(curFrame);
+                        }
+                        curDisplay = 0;
+                        curSecure = false;
+                        curVisible = true;
+                        curFrame = null;
+                    } else {
+                        int dIdx = t.indexOf("mDisplayId=");
+                        if (dIdx >= 0) {
+                            curDisplay = parseLeadingInt(t, dIdx + 11, 0);
+                        }
+                        if (t.contains("FLAG_SECURE") || (t.contains("fl=") && hasHexFlag(t, "fl=", 0x2000))) {
+                            curSecure = true;
+                        }
+                        if (t.contains("mViewVisibility=0x4") || t.contains("mViewVisibility=0x8") || t.contains("isOnScreen=false")) {
+                            curVisible = false;
+                        }
+                        int fIdx = t.indexOf("frame=[");
+                        if (fIdx < 0) fIdx = t.indexOf("mFrame=[");
+                        if (fIdx >= 0) {
+                            Rect parsed = parseBracketRect(t.substring(t.indexOf('[', fIdx)));
+                            if (parsed != null) {
+                                curFrame = parsed;
+                            }
+                        }
+                    }
+                }
+                if (curSecure && curVisible && curFrame != null && !curFrame.isEmpty()) {
+                    List<Rect> list = result.get(curDisplay);
+                    if (list == null) {
+                        list = new ArrayList<>();
+                        result.put(curDisplay, list);
+                    }
+                    list.add(curFrame);
+                }
+            }
+            return result;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * 2D sweep-line rectangle union area ratio clipped to `[0, 0, displayW, displayH]`.
+     */
+    private static double computeUnionCoverageRatio(List<Rect> rawRects, int displayW, int displayH) {
+        Rect bounds = new Rect(0, 0, displayW, displayH);
+        List<Rect> clipped = new ArrayList<>(rawRects.size());
+        for (Rect r : rawRects) {
+            Rect c = new Rect(r);
+            if (c.intersect(bounds) && !c.isEmpty()) {
+                clipped.add(c);
+            }
+        }
+        if (clipped.isEmpty()) return 0.0d;
+        double totalArea = Math.max(1.0d, (double) displayW * (double) displayH);
+        if (clipped.size() == 1) {
+            Rect only = clipped.get(0);
+            return ((double) only.width() * (double) only.height()) / totalArea;
+        }
+        int n = clipped.size();
+        int[] ys = new int[n * 2];
+        for (int i = 0; i < n; i++) {
+            ys[i * 2] = clipped.get(i).top;
+            ys[i * 2 + 1] = clipped.get(i).bottom;
+        }
+        Arrays.sort(ys);
+        int[] xs = new int[n * 2];
+        long unionArea = 0L;
+        for (int i = 1; i < ys.length; i++) {
+            int y0 = ys[i - 1];
+            int y1 = ys[i];
+            int dy = y1 - y0;
+            if (dy <= 0) continue;
+            int xCount = 0;
+            for (int j = 0; j < n; j++) {
+                Rect r = clipped.get(j);
+                if (r.top < y1 && r.bottom > y0) {
+                    xs[xCount++] = r.left;
+                    xs[xCount++] = r.right;
+                }
+            }
+            if (xCount == 0) continue;
+            // Sort active horizontal intervals by start X
+            long[][] intervals = new long[xCount / 2][2];
+            for (int k = 0; k < xCount; k += 2) {
+                intervals[k / 2][0] = xs[k];
+                intervals[k / 2][1] = xs[k + 1];
+            }
+            Arrays.sort(intervals, (a, b) -> Long.compare(a[0], b[0]));
+            long curL = intervals[0][0];
+            long curR = intervals[0][1];
+            long coveredX = 0L;
+            for (int k = 1; k < intervals.length; k++) {
+                if (intervals[k][0] <= curR) {
+                    curR = Math.max(curR, intervals[k][1]);
+                } else {
+                    coveredX += (curR - curL);
+                    curL = intervals[k][0];
+                    curR = intervals[k][1];
+                }
+            }
+            coveredX += (curR - curL);
+            unionArea += coveredX * dy;
+        }
+        return (double) unionArea / totalArea;
+    }
+
+    private static int parseLeadingInt(String s, int start, int fallback) {
+        int end = start;
+        while (end < s.length() && (Character.isDigit(s.charAt(end)) || (end == start && s.charAt(end) == '-'))) {
+            end++;
+        }
+        if (end == start) return fallback;
+        try {
+            return Integer.parseInt(s.substring(start, end));
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    private static boolean hasHexFlag(String line, String prefix, int bit) {
+        int idx = line.indexOf(prefix);
+        if (idx < 0) return false;
+        int start = idx + prefix.length();
+        if (line.startsWith("0x", start) || line.startsWith("0X", start)) {
+            start += 2;
+        }
+        int end = start;
+        while (end < line.length() && Character.digit(line.charAt(end), 16) >= 0) {
+            end++;
+        }
+        if (end == start) return false;
+        try {
+            long flags = Long.parseUnsignedLong(line.substring(start, end), 16);
+            return (flags & bit) != 0;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private static Rect parseBracketRect(String s) {
+        // Parses "[l,t][r,b]"
+        try {
+            int c1 = s.indexOf(',');
+            int b1 = s.indexOf(']', c1);
+            int o2 = s.indexOf('[', b1);
+            int c2 = s.indexOf(',', o2);
+            int b2 = s.indexOf(']', c2);
+            if (c1 < 0 || b1 < 0 || o2 < 0 || c2 < 0 || b2 < 0) return null;
+            int l = Integer.parseInt(s.substring(1, c1).trim());
+            int t = Integer.parseInt(s.substring(c1 + 1, b1).trim());
+            int r = Integer.parseInt(s.substring(o2 + 1, c2).trim());
+            int b = Integer.parseInt(s.substring(c2 + 1, b2).trim());
+            return new Rect(l, t, r, b);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Field findField(Class<?> cls, String name) {
+        Class<?> cur = cls;
+        while (cur != null && cur != Object.class) {
+            try {
+                Field f = cur.getDeclaredField(name);
+                f.setAccessible(true);
+                return f;
+            } catch (NoSuchFieldException ignored) {
+                cur = cur.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static final class TaskSnapshot {
+        final String state;
+        final String packageName;
+        final int taskId;
+
+        TaskSnapshot(String state, String packageName, int taskId) {
+            this.state = state;
+            this.packageName = packageName;
+            this.taskId = taskId;
+        }
+    }
+
+    private static final class SentFrameEntry {
+        final long cumulativeEndBytes;
+        final int sizeBytes;
+        final long sentElapsedNs;
+
+        SentFrameEntry(long cumulativeEndBytes, int sizeBytes, long sentElapsedNs) {
+            this.cumulativeEndBytes = cumulativeEndBytes;
+            this.sizeBytes = sizeBytes;
+            this.sentElapsedNs = sentElapsedNs;
+        }
     }
 
     private static final class ActiveStream {
         int displayId;
         final String packageName;
+        int srcWidth;
+        int srcHeight;
         int width;
         int height;
         int dpi;
-        final int bitrate;
+        final int maxBitrate;
+        final int minBitrate;
+        int currentBitrate;
         final int maxFps;
         final boolean isVirtual;
+        boolean pinsDensity;
+        final String uniqueToken = UUID.randomUUID().toString().substring(0, 8);
+        final long createdAtUptimeMs = SystemClock.uptimeMillis();
 
+        boolean capturesSecureOutput = false;
+        String lastTaskSignature = "";
+        Boolean lastSecureCovered = null;
+
+        // Forwarded top titlebar inset state (WindowContainerTransaction)
+        final Binder insetsOwnerBinder = new Binder();
+        Object insetTaskToken = null;
+        int forwardedTopInsetPx = 0;
+        boolean pendingInsetRetry = false;
+
+        // Async MediaCodec & FrameAck congestion control state
         private final AtomicBoolean running = new AtomicBoolean(false);
         private MediaCodec encoder;
         private Surface encoderSurface;
+        private HandlerThread callbackThread;
+        private Handler callbackHandler;
         private VirtualDisplay virtualDisplay;
         private IBinder surfaceControlDisplay;
-        private Thread encodeThread;
 
-        ActiveStream(int displayId, String packageName, int width, int height, int dpi, int bitrate, int maxFps, boolean isVirtual) {
+        private final Object rateLock = new Object();
+        private final ArrayDeque<SentFrameEntry> inFlightFrames = new ArrayDeque<>();
+        private long totalSentBytes = 0L;
+        private long totalAckedBytes = 0L;
+        private boolean droppingInputFrames = false;
+        private long lastBitrateAdjustNs = 0L;
+        private long healthySinceNs = 0L;
+
+        ActiveStream(
+                int displayId,
+                String packageName,
+                int srcWidth,
+                int srcHeight,
+                int width,
+                int height,
+                int dpi,
+                int bitrate,
+                int maxFps,
+                boolean isVirtual,
+                boolean pinsDensity) {
             this.displayId = displayId;
             this.packageName = packageName;
+            this.srcWidth = srcWidth;
+            this.srcHeight = srcHeight;
             this.width = width;
             this.height = height;
             this.dpi = dpi;
-            this.bitrate = bitrate;
+            this.maxBitrate = Math.max(1_000_000, bitrate);
+            this.minBitrate = Math.max(500_000, this.maxBitrate / 4);
+            this.currentBitrate = this.maxBitrate;
             this.maxFps = maxFps;
             this.isVirtual = isVirtual;
+            this.pinsDensity = pinsDensity;
         }
 
-        private Surface configureEncoder() throws Exception {
+        private Surface configureAndStartAsyncEncoder(final WireProtocol.Writer writer) throws Exception {
             MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
             fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+            fmt.setInteger(MediaFormat.KEY_BIT_RATE, currentBitrate);
             fmt.setInteger(MediaFormat.KEY_FRAME_RATE, maxFps);
-            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
-            fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L);
+            // Cap SurfaceFlinger capture rate on 120Hz LTPO panels,
+            // realtime priority = 0, 30s keyframe interval, and NO KEY_REPEAT_PREVIOUS_FRAME_AFTER!
+            fmt.setFloat("max-fps-to-encoder", (float) maxFps);
+            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 30);
+            fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
             if (Build.VERSION.SDK_INT >= 30) {
                 fmt.setInteger("low-latency", 1);
             }
-            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-            encoder.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            encoderSurface = encoder.createInputSurface();
-            encoder.start();
+
+            if (callbackThread == null) {
+                callbackThread = new HandlerThread("OpenMeld-Codec-" + (displayId >= 0 ? displayId : uniqueToken));
+                callbackThread.start();
+                callbackHandler = new Handler(callbackThread.getLooper());
+            }
+
+            final MediaCodec codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            codec.setCallback(new MediaCodec.Callback() {
+                private byte[] scratch = new byte[512 * 1024];
+
+                @Override
+                public void onInputBufferAvailable(MediaCodec mc, int index) {}
+
+                @Override
+                public void onOutputBufferAvailable(MediaCodec mc, int outIdx, MediaCodec.BufferInfo info) {
+                    if (!running.get() || mc != encoder) {
+                        try { mc.releaseOutputBuffer(outIdx, false); } catch (Throwable ignored) {}
+                        return;
+                    }
+                    try {
+                        if (info.size > 0) {
+                            ByteBuffer ob = mc.getOutputBuffer(outIdx);
+                            if (ob != null) {
+                                ob.position(info.offset);
+                                ob.limit(info.offset + info.size);
+                                if (info.size > scratch.length) {
+                                    scratch = new byte[info.size];
+                                }
+                                ob.get(scratch, 0, info.size);
+                                byte flags = 0;
+                                boolean isKey = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+                                boolean isConfig = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+                                if (isKey) flags |= 0x01;
+                                if (isConfig) flags |= 0x02;
+                                writer.sendVideoFrame(displayId, info.presentationTimeUs, flags, width, height, scratch, 0, info.size);
+                                if (!isConfig) {
+                                    recordFrameSent(info.size);
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        try { mc.releaseOutputBuffer(outIdx, false); } catch (Throwable ignored) {}
+                    }
+                }
+
+                @Override
+                public void onError(MediaCodec mc, MediaCodec.CodecException e) {}
+
+                @Override
+                public void onOutputFormatChanged(MediaCodec mc, MediaFormat format) {}
+            }, callbackHandler);
+
+            codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            encoder = codec;
+            encoderSurface = codec.createInputSurface();
+            running.set(true);
+            codec.start();
             return encoderSurface;
         }
 
-        void startMainMirror(Context ctx, int physW, int physH, WireProtocol.Writer writer) throws Exception {
-            Surface surface = configureEncoder();
-            // Tier 1: DisplayManager mirror VirtualDisplay (Android 14+ / One UI 6.0 compatible)
-            virtualDisplay = createVirtualDisplayReflect(ctx, "OpenMeld-Mirror", width, height, dpi, surface,
-                    VD_FLAG_PUBLIC | VD_FLAG_AUTO_MIRROR, true);
+        private void recordFrameSent(int sizeBytes) {
+            boolean shouldDrop = false;
+            synchronized (rateLock) {
+                totalSentBytes += sizeBytes;
+                inFlightFrames.addLast(new SentFrameEntry(totalSentBytes, sizeBytes, SystemClock.elapsedRealtimeNanos()));
+                long unacked = totalSentBytes - totalAckedBytes;
+                // Only engage congestion gate if host is actively sending FrameAck (totalAckedBytes > 0)
+                if (totalAckedBytes > 0 && unacked > MAX_UNACKED_BYTES && !droppingInputFrames) {
+                    droppingInputFrames = true;
+                    shouldDrop = true;
+                }
+            }
+            if (shouldDrop) {
+                setCodecIntParameter("drop-input-frames", 1);
+            }
+        }
+
+        void onFrameAck(long cumulativeBytes) {
+            boolean resumeIngestion = false;
+            int updatedBitrate = -1;
+            long nowNs = SystemClock.elapsedRealtimeNanos();
+
+            synchronized (rateLock) {
+                if (cumulativeBytes <= totalAckedBytes) {
+                    return;
+                }
+                totalAckedBytes = Math.min(cumulativeBytes, totalSentBytes);
+                long maxRttNs = 0L;
+                while (!inFlightFrames.isEmpty() && inFlightFrames.peekFirst().cumulativeEndBytes <= totalAckedBytes) {
+                    SentFrameEntry acked = inFlightFrames.removeFirst();
+                    maxRttNs = Math.max(maxRttNs, nowNs - acked.sentElapsedNs);
+                }
+                long unacked = totalSentBytes - totalAckedBytes;
+                if (droppingInputFrames && unacked <= (MAX_UNACKED_BYTES / 2)) {
+                    droppingInputFrames = false;
+                    resumeIngestion = true;
+                }
+
+                // AIMD dynamic video-bitrate scaling based on frame-ack queue delay
+                if (maxRttNs > 120_000_000L) { // > 120ms queue delay -> multiplicative decrease (* 0.85)
+                    healthySinceNs = 0L;
+                    if (nowNs - lastBitrateAdjustNs >= 250_000_000L) {
+                        int next = Math.max(minBitrate, (int) ((currentBitrate * 85L) / 100L));
+                        if (next != currentBitrate) {
+                            currentBitrate = next;
+                            updatedBitrate = next;
+                            lastBitrateAdjustNs = nowNs;
+                        }
+                    }
+                } else if (maxRttNs > 0L && maxRttNs < 50_000_000L) { // < 50ms healthy for 5s -> additive increase
+                    if (healthySinceNs == 0L) {
+                        healthySinceNs = nowNs;
+                    } else if (nowNs - healthySinceNs >= 5_000_000_000L && currentBitrate < maxBitrate) {
+                        int step = Math.max(50_000, (maxBitrate - minBitrate) / 16);
+                        int next = Math.min(maxBitrate, currentBitrate + step);
+                        if (next != currentBitrate) {
+                            currentBitrate = next;
+                            updatedBitrate = next;
+                            lastBitrateAdjustNs = nowNs;
+                        }
+                        healthySinceNs = nowNs;
+                    }
+                }
+            }
+
+            if (updatedBitrate > 0) {
+                setCodecIntParameter("video-bitrate", updatedBitrate);
+            }
+            if (resumeIngestion) {
+                setCodecIntParameter("drop-input-frames", 0);
+                requestSyncFrame();
+            }
+        }
+
+        void requestSyncFrame() {
+            setCodecIntParameter("request-sync", 0);
+        }
+
+        private void setCodecIntParameter(String key, int value) {
+            MediaCodec mc = encoder;
+            if (mc == null || !running.get()) return;
+            try {
+                Bundle b = new Bundle();
+                b.putInt(key, value);
+                mc.setParameters(b);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        void startMainMirror(Context ctx, WireProtocol.Writer writer) throws Exception {
+            this.displayId = 0;
+            Surface surface = configureAndStartAsyncEncoder(writer);
+            virtualDisplay = createVirtualDisplayReflect(
+                    ctx, "OpenMeld-Mirror", width, height, dpi, surface,
+                    VD_FLAG_PUBLIC | VD_FLAG_AUTO_MIRROR, true, null);
             if (virtualDisplay == null) {
-                // Tier 2: SurfaceControl display mirror fallback (Android 12/13)
-                surfaceControlDisplay = createSurfaceControlMirror(surface, physW, physH, width, height);
+                surfaceControlDisplay = createSurfaceControlMirror(surface, srcWidth, srcHeight, width, height);
             }
             if (virtualDisplay == null && surfaceControlDisplay == null) {
+                releaseEncoderOnly();
                 throw new IllegalStateException("Unable to create main mirror display via DisplayManager or SurfaceControl");
             }
-            running.set(true);
-            startEncodeLoop(writer);
         }
 
         int startIndependentVirtualDisplay(Context ctx, WireProtocol.Writer writer) throws Exception {
-            Surface surface = configureEncoder();
-            // Note: Deliberately exclude SYSTEM_DECORATIONS (512) so Samsung One UI 6.0 opens a clean single-app window rather than DeX desktop.
-            int flags = VD_FLAG_PUBLIC
-                    | VD_FLAG_OWN_CONTENT_ONLY
-                    | VD_FLAG_SUPPORTS_TOUCH
-                    | VD_FLAG_ROTATES_WITH_CONTENT
-                    | VD_FLAG_DESTROY_CONTENT_ON_REMOVAL
-                    | VD_FLAG_TRUSTED;
-            if (Build.VERSION.SDK_INT >= 34) {
-                flags |= VD_FLAG_OWN_DISPLAY_GROUP
-                        | VD_FLAG_ALWAYS_UNLOCKED
-                        | VD_FLAG_TOUCH_FEEDBACK_DISABLED
-                        | VD_FLAG_OWN_FOCUS;
+            Surface surface = configureAndStartAsyncEncoder(writer);
+            int flags = FUSION_BASE_FLAGS;
+            if (ctx != null && ctx.checkSelfPermission("android.permission.CAPTURE_SECURE_VIDEO_OUTPUT") == PackageManager.PERMISSION_GRANTED) {
+                flags |= VD_FLAG_SECURE;
+                capturesSecureOutput = true;
             }
+            String uniqueId = "openmeld-fusion-" + uniqueToken;
+            String vdName = "OpenMeld-" + (packageName != null ? packageName : "App");
+
             virtualDisplay = createVirtualDisplayReflect(
-                    ctx,
-                    "OpenMeld-" + (packageName != null ? packageName : "App"),
-                    width,
-                    height,
-                    dpi,
-                    surface,
-                    flags,
-                    false);
+                    ctx, vdName, width, height, dpi, surface, flags, false, uniqueId);
             if (virtualDisplay == null) {
-                // Fallback with baseline public flags if OEM blocks TRUSTED/OWN_FOCUS
+                // Fallback without SYSTEM_DECORATIONS / DEVICE_DISPLAY_GROUP if OEM restricts full flag set
+                int fallbackFlags = VD_FLAG_PUBLIC | VD_FLAG_PRESENTATION | VD_FLAG_OWN_CONTENT_ONLY
+                        | VD_FLAG_SUPPORTS_TOUCH | VD_FLAG_ROTATES_WITH_CONTENT | VD_FLAG_TRUSTED
+                        | VD_FLAG_OWN_DISPLAY_GROUP | VD_FLAG_ALWAYS_UNLOCKED
+                        | VD_FLAG_TOUCH_FEEDBACK_DISABLED | VD_FLAG_OWN_FOCUS;
                 virtualDisplay = createVirtualDisplayReflect(
-                        ctx,
-                        "OpenMeld-Compat",
-                        width,
-                        height,
-                        dpi,
-                        surface,
-                        VD_FLAG_PUBLIC | VD_FLAG_OWN_CONTENT_ONLY | VD_FLAG_DESTROY_CONTENT_ON_REMOVAL,
-                        false);
+                        ctx, vdName, width, height, dpi, surface, fallbackFlags, false, uniqueId);
             }
             if (virtualDisplay == null) {
+                virtualDisplay = createVirtualDisplayReflect(
+                        ctx, "OpenMeld-Compat", width, height, dpi, surface,
+                        VD_FLAG_PUBLIC | VD_FLAG_OWN_CONTENT_ONLY, false, uniqueId);
+            }
+            if (virtualDisplay == null) {
+                releaseEncoderOnly();
                 throw new IllegalStateException("DisplayManager rejected independent VirtualDisplay creation");
             }
-            Display d = virtualDisplay.getDisplay();
-            this.displayId = d.getDisplayId();
-            running.set(true);
-            startEncodeLoop(writer);
+
+            // Wait up to 1000ms for ready displayId > 0 (matching MirrorServerMain.a2())
+            long deadline = SystemClock.uptimeMillis() + 1000L;
+            int resolvedId = -1;
+            while (SystemClock.uptimeMillis() < deadline) {
+                Display d = virtualDisplay.getDisplay();
+                if (d != null && d.getDisplayId() > 0) {
+                    resolvedId = d.getDisplayId();
+                    break;
+                }
+                SystemClock.sleep(25L);
+            }
+            if (resolvedId <= 0 && virtualDisplay.getDisplay() != null) {
+                resolvedId = virtualDisplay.getDisplay().getDisplayId();
+            }
+            this.displayId = resolvedId;
+            requestSyncFrame();
             return this.displayId;
         }
 
-        synchronized void resize(int newW, int newH, int newDpi, WireProtocol.Writer writer) throws Exception {
+        synchronized void resize(int newW, int newH, int newDpi, boolean newPinsDensity, WireProtocol.Writer writer) throws Exception {
+            this.pinsDensity = newPinsDensity;
             if (virtualDisplay == null || (newW == width && newH == height && newDpi == dpi)) {
                 return;
             }
-            running.set(false);
-            if (encodeThread != null) {
-                encodeThread.join(400);
-            }
+            // Keep VirtualDisplay & running Activity alive; recreate only MediaCodec + InputSurface!
+            virtualDisplay.resize(newW, newH, newDpi);
             releaseEncoderOnly();
 
+            this.srcWidth = newW;
+            this.srcHeight = newH;
             this.width = newW;
             this.height = newH;
             this.dpi = newDpi;
-            Surface newSurface = configureEncoder();
-            virtualDisplay.resize(newW, newH, newDpi);
+            Surface newSurface = configureAndStartAsyncEncoder(writer);
             virtualDisplay.setSurface(newSurface);
-
-            running.set(true);
-            startEncodeLoop(writer);
         }
 
-        private void startEncodeLoop(final WireProtocol.Writer writer) {
-            encodeThread = new Thread(() -> {
-                MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-                byte[] scratch = new byte[512 * 1024];
-                while (running.get()) {
-                    try {
-                        int outIdx = encoder.dequeueOutputBuffer(info, 25_000);
-                        if (outIdx >= 0) {
-                            if (info.size > 0) {
-                                ByteBuffer ob = encoder.getOutputBuffer(outIdx);
-                                if (ob != null) {
-                                    ob.position(info.offset);
-                                    ob.limit(info.offset + info.size);
-                                    if (info.size > scratch.length) {
-                                        scratch = new byte[info.size];
-                                    }
-                                    ob.get(scratch, 0, info.size);
-                                    byte flags = 0;
-                                    if ((info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) flags |= 0x01;
-                                    if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) flags |= 0x02;
-                                    writer.sendVideoFrame(displayId, info.presentationTimeUs, flags, width, height, scratch, 0, info.size);
-                                }
-                            }
-                            encoder.releaseOutputBuffer(outIdx, false);
-                        }
-                    } catch (Exception e) {
-                        break;
-                    }
+        synchronized void applyForwardedTopInset(int topPx) {
+            this.forwardedTopInsetPx = topPx;
+            if (displayId <= 0) return;
+            try {
+                // Remove any existing inset source first
+                if (insetTaskToken != null) {
+                    removeInsetsSourceReflect(insetTaskToken, insetsOwnerBinder);
+                    insetTaskToken = null;
                 }
-            }, "OpenMeld-Enc-" + displayId);
-            encodeThread.setDaemon(true);
-            encodeThread.start();
+                if (topPx <= 0) {
+                    pendingInsetRetry = false;
+                    return;
+                }
+                Object taskToken = findTopTaskTokenOnDisplay(displayId);
+                if (taskToken == null) {
+                    pendingInsetRetry = true;
+                    return;
+                }
+                addInsetsSourceReflect(taskToken, insetsOwnerBinder, new Rect(0, 0, width, topPx));
+                insetTaskToken = taskToken;
+                pendingInsetRetry = false;
+            } catch (Throwable t) {
+                System.err.println("[OpenMeld] set_forwarded_insets(" + displayId + ", " + topPx + ") notice: " + t);
+            }
+        }
+
+        private static Object findTopTaskTokenOnDisplay(int targetDisplayId) throws Exception {
+            Class<?> atmCls = Class.forName("android.app.ActivityTaskManager");
+            Object atm = atmCls.getMethod("getInstance").invoke(null);
+            Object listObj = atmCls.getMethod("getTasks", int.class).invoke(atm, 50);
+            if (!(listObj instanceof List)) return null;
+            Field dispField = null;
+            Field tokenField = null;
+            for (Object task : (List<?>) listObj) {
+                if (task == null) continue;
+                if (dispField == null) {
+                    dispField = findField(task.getClass(), "displayId");
+                    tokenField = findField(task.getClass(), "token");
+                }
+                if (dispField != null && tokenField != null && dispField.getInt(task) == targetDisplayId) {
+                    Object tok = tokenField.get(task);
+                    if (tok != null) return tok;
+                }
+            }
+            return null;
+        }
+
+        private static void addInsetsSourceReflect(Object taskToken, IBinder owner, Rect frame) throws Exception {
+            Class<?> wctCls = Class.forName("android.window.WindowContainerTransaction");
+            Class<?> tokenCls = Class.forName("android.window.WindowContainerToken");
+            Object wct = wctCls.getConstructor().newInstance();
+            int statusBarsType = WindowInsets.Type.statusBars();
+            try {
+                wctCls.getMethod("addInsetsSource", tokenCls, IBinder.class, int.class, int.class, Rect.class, Rect[].class, int.class)
+                        .invoke(wct, taskToken, owner, 0, statusBarsType, frame, null, 0);
+            } catch (NoSuchMethodException e1) {
+                try {
+                    wctCls.getMethod("addInsetsSource", tokenCls, IBinder.class, int.class, int.class, Rect.class, Rect[].class)
+                            .invoke(wct, taskToken, owner, 0, statusBarsType, frame, null);
+                } catch (NoSuchMethodException e2) {
+                    wctCls.getMethod("addInsetsSource", tokenCls, IBinder.class, int.class, int.class, Rect.class)
+                            .invoke(wct, taskToken, owner, 0, statusBarsType, frame);
+                }
+            }
+            Class<?> orgCls = Class.forName("android.window.WindowOrganizer");
+            Object org = orgCls.getConstructor().newInstance();
+            orgCls.getMethod("applyTransaction", wctCls).invoke(org, wct);
+        }
+
+        private static void removeInsetsSourceReflect(Object taskToken, IBinder owner) {
+            try {
+                Class<?> wctCls = Class.forName("android.window.WindowContainerTransaction");
+                Class<?> tokenCls = Class.forName("android.window.WindowContainerToken");
+                Object wct = wctCls.getConstructor().newInstance();
+                int statusBarsType = WindowInsets.Type.statusBars();
+                wctCls.getMethod("removeInsetsSource", tokenCls, IBinder.class, int.class, int.class)
+                        .invoke(wct, taskToken, owner, 0, statusBarsType);
+                Class<?> orgCls = Class.forName("android.window.WindowOrganizer");
+                Object org = orgCls.getConstructor().newInstance();
+                orgCls.getMethod("applyTransaction", wctCls).invoke(org, wct);
+            } catch (Throwable ignored) {
+            }
         }
 
         private static VirtualDisplay createVirtualDisplayReflect(
@@ -443,8 +1306,9 @@ public final class DisplaySessionManager {
                 int dpi,
                 Surface surface,
                 int flags,
-                boolean mirrorDefaultDisplay) {
-            // Strategy A (Mirroring Main Screen on Android 14+): AOSP hidden static DisplayManager.createVirtualDisplay(name, w, h, displayIdToMirror=0, surface)
+                boolean mirrorDefaultDisplay,
+                String uniqueId) {
+            // Tier 1 (Mirroring Display 0 on Android 14-16): hidden static DisplayManager.createVirtualDisplay
             if (mirrorDefaultDisplay) {
                 try {
                     Method hiddenStatic = DisplayManager.class.getDeclaredMethod(
@@ -456,42 +1320,75 @@ public final class DisplaySessionManager {
                 }
             }
 
-            // Strategy B: Android 14+ VirtualDisplayConfig.Builder via DisplayManager (using com.android.shell context)
+            // Tier 2: Android 14-16 VirtualDisplayConfig.Builder with uniqueId & setIgnoreActivitySizeRestrictions(true)
             try {
                 Class<?> builderCls = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
                 Constructor<?> ctor = builderCls.getConstructor(String.class, int.class, int.class, int.class);
                 Object builder = ctor.newInstance(name, w, h, dpi);
                 builderCls.getMethod("setFlags", int.class).invoke(builder, flags);
                 builderCls.getMethod("setSurface", Surface.class).invoke(builder, surface);
-                if (mirrorDefaultDisplay) {
+                if (uniqueId != null && !uniqueId.isEmpty()) {
+                    try {
+                        builderCls.getMethod("setUniqueId", String.class).invoke(builder, uniqueId);
+                    } catch (NoSuchMethodException ignored) {
+                    }
+                }
+                if (!mirrorDefaultDisplay) {
+                    // Android 16+ (API 36+): force unresizable portrait-only apps to fill arbitrary desktop Fusion windows!
+                    try {
+                        builderCls.getMethod("setIgnoreActivitySizeRestrictions", boolean.class).invoke(builder, true);
+                    } catch (NoSuchMethodException ignored) {
+                    }
+                } else {
                     try {
                         builderCls.getMethod("setDisplayIdToMirror", int.class).invoke(builder, 0);
                     } catch (NoSuchMethodException ignored) {
                     }
                 }
                 Object config = builderCls.getMethod("build").invoke(builder);
-
                 Class<?> vcCls = Class.forName("android.hardware.display.VirtualDisplayConfig");
+
+                // Prefer DisplayManager constructed directly with ShellAttributionContext (like X0.C0188u0.c())
+                DisplayManager dm = null;
                 if (ctx != null) {
-                    DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
-                    if (dm != null) {
-                        for (Method m : DisplayManager.class.getMethods()) {
-                            if (m.getName().equals("createVirtualDisplay")
-                                    && m.getParameterCount() >= 1
-                                    && m.getParameterTypes()[0].equals(vcCls)) {
-                                Object[] args = new Object[m.getParameterCount()];
-                                args[0] = config;
-                                VirtualDisplay vd = (VirtualDisplay) m.invoke(dm, args);
-                                if (vd != null) return vd;
-                            }
+                    try {
+                        Constructor<DisplayManager> dmCtor = DisplayManager.class.getDeclaredConstructor(Context.class);
+                        dmCtor.setAccessible(true);
+                        dm = dmCtor.newInstance(ctx);
+                    } catch (Throwable ignored) {
+                        dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+                    }
+                }
+                if (dm != null) {
+                    for (Method m : DisplayManager.class.getMethods()) {
+                        if ("createVirtualDisplay".equals(m.getName())
+                                && m.getParameterCount() >= 1
+                                && m.getParameterTypes()[0].equals(vcCls)) {
+                            Object[] args = new Object[m.getParameterCount()];
+                            args[0] = config;
+                            VirtualDisplay vd = (VirtualDisplay) m.invoke(dm, args);
+                            if (vd != null) return vd;
+                        }
+                    }
+                }
+
+                // Fallback 2b: DisplayManagerGlobal.createVirtualDisplay(ctx, null, config, null, null)
+                if (ctx != null) {
+                    Class<?> dmgCls = Class.forName("android.hardware.display.DisplayManagerGlobal");
+                    Object dmg = dmgCls.getMethod("getInstance").invoke(null);
+                    for (Method m : dmgCls.getDeclaredMethods()) {
+                        if ("createVirtualDisplay".equals(m.getName()) && m.getParameterCount() == 5) {
+                            m.setAccessible(true);
+                            VirtualDisplay vd = (VirtualDisplay) m.invoke(dmg, ctx, null, config, null, null);
+                            if (vd != null) return vd;
                         }
                     }
                 }
             } catch (Throwable t) {
-                System.err.println("VirtualDisplayConfig strategy notice (" + flags + "): " + t);
+                System.err.println("[OpenMeld] VirtualDisplayConfig notice (" + flags + "): " + t);
             }
 
-            // Strategy C: Standard DisplayManager.createVirtualDisplay (works cleanly once Context package is com.android.shell)
+            // Tier 3: Public DisplayManager.createVirtualDisplay
             try {
                 if (ctx != null) {
                     DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
@@ -500,7 +1397,7 @@ public final class DisplaySessionManager {
                     }
                 }
             } catch (Throwable t) {
-                System.err.println("DisplayManager.createVirtualDisplay notice (" + flags + "): " + t);
+                System.err.println("[OpenMeld] DisplayManager.createVirtualDisplay notice (" + flags + "): " + t);
             }
             return null;
         }
@@ -526,24 +1423,26 @@ public final class DisplaySessionManager {
         }
 
         private void releaseEncoderOnly() {
+            running.set(false);
             if (encoder != null) {
-                try { encoder.stop(); } catch (Exception ignored) {}
-                try { encoder.release(); } catch (Exception ignored) {}
+                try { encoder.stop(); } catch (Throwable ignored) {}
+                try { encoder.release(); } catch (Throwable ignored) {}
                 encoder = null;
             }
             if (encoderSurface != null) {
-                try { encoderSurface.release(); } catch (Exception ignored) {}
+                try { encoderSurface.release(); } catch (Throwable ignored) {}
                 encoderSurface = null;
             }
         }
 
         void stop() {
             running.set(false);
-            if (encodeThread != null) {
-                encodeThread.interrupt();
+            if (insetTaskToken != null) {
+                removeInsetsSourceReflect(insetTaskToken, insetsOwnerBinder);
+                insetTaskToken = null;
             }
             if (virtualDisplay != null) {
-                try { virtualDisplay.release(); } catch (Exception ignored) {}
+                try { virtualDisplay.release(); } catch (Throwable ignored) {}
                 virtualDisplay = null;
             }
             if (surfaceControlDisplay != null) {
@@ -554,6 +1453,11 @@ public final class DisplaySessionManager {
                 surfaceControlDisplay = null;
             }
             releaseEncoderOnly();
+            if (callbackThread != null) {
+                callbackThread.quitSafely();
+                callbackThread = null;
+                callbackHandler = null;
+            }
         }
     }
 }
