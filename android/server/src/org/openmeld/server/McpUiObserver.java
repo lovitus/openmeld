@@ -1,6 +1,7 @@
 package org.openmeld.server;
 
 import android.app.UiAutomation;
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.os.HandlerThread;
@@ -30,6 +31,7 @@ import java.util.concurrent.TimeUnit;
 public final class McpUiObserver {
     private static final long IDLE_DISCONNECT_SECONDS = 60L;
 
+    private final Context systemContext;
     private HandlerThread handlerThread;
     private UiAutomation uiAutomation;
     private final List<String> recentToasts = new ArrayList<>();
@@ -37,6 +39,10 @@ public final class McpUiObserver {
     private String currentForegroundPkg = "";
     private final ScheduledExecutorService idleTimer = Executors.newSingleThreadScheduledExecutor();
     private ScheduledFuture<?> disconnectFuture;
+
+    public McpUiObserver(Context systemContext) {
+        this.systemContext = systemContext;
+    }
 
     private synchronized UiAutomation ensureConnected() {
         resetIdleShutdownTimer();
@@ -112,7 +118,7 @@ public final class McpUiObserver {
     }
 
     public void handleObserve(long reqId, boolean includeScreenshot, WireProtocol.Writer writer) throws Exception {
-        int[] phys = DisplaySessionManager.queryPhysicalDisplayMetrics();
+        int[] phys = DisplaySessionManager.queryRotatedDisplayMetrics(systemContext);
         UiAutomation ua = ensureConnected();
         JSONArray elements = new JSONArray();
         String fgPkg = "";

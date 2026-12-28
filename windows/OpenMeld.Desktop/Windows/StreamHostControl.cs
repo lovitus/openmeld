@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -42,6 +43,14 @@ public sealed class StreamHostControl : HwndHost
         _hwnd = IntPtr.Zero;
         _pinnedEventCb = null;
     }
+
+    protected override bool TabIntoCore(TraversalRequest request)
+    {
+        FocusNativeSurface();
+        return true;
+    }
+
+    public bool IsNativeSurfaceFocused => _hwnd != IntPtr.Zero && NativeMethods.GetFocus() == _hwnd;
 
     public void FocusNativeSurface()
     {

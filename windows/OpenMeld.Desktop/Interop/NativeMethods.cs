@@ -275,6 +275,9 @@ public static class NativeMethods
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr SetFocus(IntPtr hwnd);
 
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetFocus();
+
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool AddClipboardFormatListener(IntPtr hwnd);
 

@@ -72,11 +72,23 @@ public final class MeldInputMethodService extends InputMethodService implements 
         emitCaret(false, 0f, 0f, 0f);
     }
 
+    private int currentImeDisplayId() {
+        try {
+            if (getWindow() != null && getWindow().getWindow() != null
+                    && getWindow().getWindow().getDecorView().getDisplay() != null) {
+                return getWindow().getWindow().getDecorView().getDisplay().getDisplayId();
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
     private void notifyBindingState(boolean bound) {
         try {
             JSONObject st = new JSONObject();
             st.put("type", "helper_ime_state");
             st.put("bound", bound);
+            st.put("display_id", currentImeDisplayId());
             HelperWire.sendJson(st);
         } catch (Exception ignored) {
         }

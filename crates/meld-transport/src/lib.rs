@@ -165,13 +165,20 @@ impl AdbBridge {
 
         if let Some(apk) = apk_local_path {
             if apk.exists() {
-                let pkg_check = self
-                    .run_adb(Some(serial), &["shell", "pm path org.openmeld.helper || true"])
+                let ver_check = self
+                    .run_adb(
+                        Some(serial),
+                        &["shell", "dumpsys package org.openmeld.helper 2>/dev/null | grep versionName || true"],
+                    )
                     .await
                     .unwrap_or_default();
-                if !pkg_check.contains("package:") {
+                if !ver_check.contains("versionName=0.2.1") {
                     if let Some(apk_str) = apk.to_str() {
-                        let _ = self.run_adb(Some(serial), &["install", "-r", "-g", apk_str]).await;
+                        if self.run_adb(Some(serial), &["install", "-r", "-g", apk_str]).await.is_err() {
+                            // Handle signature rotation from older ephemeral CI debug keystores cleanly
+                            let _ = self.run_adb(Some(serial), &["uninstall", "org.openmeld.helper"]).await;
+                            let _ = self.run_adb(Some(serial), &["install", "-r", "-g", apk_str]).await;
+                        }
                     }
                 }
             }
@@ -791,6 +798,16 @@ fn pick_session(
     } else {
         map.values().find(|sess| sess.is_connected()).cloned()
     }
+}
+
+pub async fn execute_ipc_on_single_session(
+    sess: Arc<MeldSession>,
+    req: DaemonIpcRequest,
+) -> serde_json::Value {
+    let mut map = HashMap::new();
+    map.insert(sess.serial.clone(), sess);
+    let rw = RwLock::new(map);
+    handle_daemon_ipc_request(&rw, req).await
 }
 
 async fn handle_daemon_ipc_request(

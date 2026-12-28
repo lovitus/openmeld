@@ -725,6 +725,8 @@ public sealed class MeldClientController : IDisposable
         var tcsOpened = new TaskCompletionSource<int>();
         var tcsResized = new TaskCompletionSource<(int W, int H)>();
         var tcsApps = new TaskCompletionSource<int>();
+        var tcsTypedEcho = new TaskCompletionSource<string>();
+        string latestInputEcho = "";
         int portraitFrames = 0;
         int landscapeFrames = 0;
         int currentMode = 0; // 0 = portrait, 1 = landscape
@@ -746,6 +748,15 @@ public sealed class MeldClientController : IDisposable
                 int h = node["height"]?.GetValue<int>() ?? 0;
                 if (!tcsOpened.Task.IsCompleted) tcsOpened.TrySetResult(id);
                 else if (w == 1280 && h == 720) tcsResized.TrySetResult((w, h));
+            }
+            else if (t == "input_test_echo")
+            {
+                string echo = node["text"]?.GetValue<string>() ?? "";
+                latestInputEcho = echo;
+                if (echo.Contains("OpenMeld123") && echo.Contains("中文输入OK"))
+                {
+                    tcsTypedEcho.TrySetResult(echo);
+                }
             }
         };
 
@@ -777,8 +788,8 @@ public sealed class MeldClientController : IDisposable
         SendControl(serial, new { type = "fs_mutate_request", req_id = 777UL, op = "delete", path = remoteTestFile });
         if (!hydratedText.Contains("Hydration OK")) return 4;
 
-        // Verify Meld independent window + dynamic Portrait -> Landscape resize + Keyboard Text Input
-        SendControl(serial, new { type = "open_meld_app_display", package_name = "com.android.settings", width = 960, height = 1280, dpi = 240, bitrate_bps = 4_000_000 });
+        // Verify Meld independent window + real Android EditText typing (English ASCII + Chinese Unicode) + dynamic Portrait -> Landscape resize
+        SendControl(serial, new { type = "open_meld_app_display", package_name = "org.openmeld.helper", width = 720, height = 1080, dpi = 260, bitrate_bps = 4_000_000 });
         int vdId = await Task.WhenAny(tcsOpened.Task, Task.Delay(8000)) == tcsOpened.Task ? await tcsOpened.Task : -1;
         if (vdId <= 0) return 5;
 
@@ -789,13 +800,21 @@ public sealed class MeldClientController : IDisposable
         });
 
         for (int i = 0; i < 15 && Volatile.Read(ref portraitFrames) < 3; i++) await Task.Delay(200);
-        Console.WriteLine($"[VERIFY-V2] Meld Display {vdId} Portrait (960x1280) frames={portraitFrames}");
+        Console.WriteLine($"[VERIFY-V2] Meld Display {vdId} Portrait (720x1080) frames={portraitFrames}");
         if (portraitFrames <= 0) return 6;
 
-        // Test English + Chinese text injection on Meld VirtualDisplay
-        SendControl(serial, new { type = "ime_commit_text", display_id = vdId, text = "wifi" });
-        SendControl(serial, new { type = "ime_commit_text", display_id = vdId, text = "蓝牙显示" });
-        Console.WriteLine("[VERIFY-V2] Dispatched direct ASCII ('wifi') + Chinese ('蓝牙显示') input to Meld Display.");
+        // Wait briefly for MainActivity.onResume(), tap testInputBox on vdId to activate multi-display window focus, then inject English ASCII + Chinese Unicode!
+        await Task.Delay(700);
+        SendFastInput(serial, 0, vdId, 0, 1, 360f, 125f, 0f, 0f, 0f, 0f, 0, 0);
+        await Task.Delay(40);
+        SendFastInput(serial, 0, vdId, 1, 1, 360f, 125f, 0f, 0f, 0f, 0f, 0, 0);
+        await Task.Delay(350);
+        SendControl(serial, new { type = "ime_commit_text", display_id = vdId, text = "OpenMeld123" });
+        await Task.Delay(250);
+        SendControl(serial, new { type = "ime_commit_text", display_id = vdId, text = "中文输入OK" });
+        bool echoOk = await Task.WhenAny(tcsTypedEcho.Task, Task.Delay(4500)) == tcsTypedEcho.Task;
+        Console.WriteLine($"[VERIFY-V2] Real Android EditText Received Text: '{latestInputEcho}' (verified={echoOk})");
+        if (!echoOk) return 8;
 
         // Dynamically resize Meld VirtualDisplay to Landscape 1280x720!
         Interlocked.Exchange(ref currentMode, 1);

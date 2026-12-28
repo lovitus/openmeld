@@ -257,17 +257,44 @@ async fn dispatch_or_fallback(
         }
         DaemonIpcRequest::GetMountedFilesPath { serial } => {
             let sess = ensure_headless_session(serial, fallback_sessions).await?;
-            let default_dir = std::env::temp_dir().join("OpenMeldMounts").join(&sess.serial);
+            let default_dir = dirs_mount_path(&sess.serial);
             Ok(json!({
                 "ok": true,
                 "serial": sess.serial,
                 "mounted_path": default_dir,
             }))
         }
-        other => Err(anyhow!(
-            "OpenMeld desktop daemon is not running on port {ipc_port} for action {other:?}; call phone_connect first"
-        )),
+        other => {
+            let serial_opt = match &other {
+                DaemonIpcRequest::Tap { serial, .. }
+                | DaemonIpcRequest::Swipe { serial, .. }
+                | DaemonIpcRequest::TypeText { serial, .. }
+                | DaemonIpcRequest::PressKey { serial, .. }
+                | DaemonIpcRequest::LaunchApp { serial, .. }
+                | DaemonIpcRequest::ListApps { serial } => serial.clone(),
+                _ => None,
+            };
+            let sess = ensure_headless_session(serial_opt, fallback_sessions).await?;
+            let val = meld_transport::execute_ipc_on_single_session(sess, other).await;
+            if val.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
+                Ok(val)
+            } else {
+                let err_msg = val
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("headless session action failed");
+                Err(anyhow!("{err_msg}"))
+            }
+        }
     }
+}
+
+fn dirs_mount_path(serial: &str) -> PathBuf {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    home.join("OpenMeld").join(serial)
 }
 
 async fn execute_mcp_tool(

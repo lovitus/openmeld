@@ -63,8 +63,8 @@ public sealed class AndroidStreamWindow : Window
         Title = title;
         if (appIcon != null) Icon = appIcon;
 
-        Width = isMeldVirtualApp ? 500 : 520;
-        Height = isMeldVirtualApp ? 840 : 860;
+        Width = isMeldVirtualApp ? 496 : 520;
+        Height = isMeldVirtualApp ? 808 : 860;
         MinWidth = 280;
         MinHeight = 340;
         AllowDrop = true;
@@ -102,6 +102,7 @@ public sealed class AndroidStreamWindow : Window
         var audioCheck = new CheckBox
         {
             Content = "🔊 2%",
+            Focusable = false,
             Foreground = Brushes.White,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 4, 0),
@@ -109,18 +110,20 @@ public sealed class AndroidStreamWindow : Window
         };
         var volSlider = new Slider
         {
+            Focusable = false,
             Minimum = 0.01,
             Maximum = 1.0,
             Value = 0.02,
             Width = 72,
             VerticalAlignment = VerticalAlignment.Center
         };
-        audioCheck.Checked += (_, _) => MeldClientController.Instance.SetAudioForwarding(_serial, true, (float)volSlider.Value);
-        audioCheck.Unchecked += (_, _) => MeldClientController.Instance.SetAudioForwarding(_serial, false);
+        audioCheck.Checked += (_, _) => { MeldClientController.Instance.SetAudioForwarding(_serial, true, (float)volSlider.Value); _streamHost?.FocusNativeSurface(); };
+        audioCheck.Unchecked += (_, _) => { MeldClientController.Instance.SetAudioForwarding(_serial, false); _streamHost?.FocusNativeSurface(); };
         volSlider.ValueChanged += (_, args) =>
         {
             audioCheck.Content = $"🔊 {(int)(args.NewValue * 100)}%";
             MeldClientController.Instance.UpdateAudioVolume((float)args.NewValue);
+            _streamHost?.FocusNativeSurface();
         };
         rightControls.Children.Add(audioCheck);
         rightControls.Children.Add(volSlider);
@@ -249,8 +252,10 @@ public sealed class AndroidStreamWindow : Window
             }
         };
 
-        Loaded += (_, _) => _streamHost.FocusNativeSurface();
-        Activated += (_, _) => _streamHost.FocusNativeSurface();
+        Loaded += (_, _) => Dispatcher.BeginInvoke(DispatcherPriority.Input, () => _streamHost.FocusNativeSurface());
+        Activated += (_, _) => Dispatcher.BeginInvoke(DispatcherPriority.Input, () => _streamHost.FocusNativeSurface());
+        PreviewTextInput += OnWindowFallbackTextInput;
+        PreviewKeyDown += OnWindowFallbackKeyDown;
         Drop += OnFileDroppedIntoWindow;
 
         SourceInitialized += (_, _) =>
@@ -293,13 +298,13 @@ public sealed class AndroidStreamWindow : Window
     private void OnDecodedResolutionUpdated(int vw, int vh)
     {
         if (vw <= 0 || vh <= 0) return;
-        bool orientationFlipped = (_remoteWidth < _remoteHeight) != (vw < vh);
+        bool resolutionChanged = (vw != _remoteWidth || vh != _remoteHeight);
         _remoteWidth = vw;
         _remoteHeight = vh;
         _resBadge.Text = $"{vw}×{vh}";
 
-        // Auto-adapt window proportions to exact video aspect ratio on Phone Screen (initial connect or physical device rotation)
-        if (!_isMeldVirtualApp && (!_hasInitialAspectSnap || orientationFlipped))
+        // Auto-adapt window proportions to exact video aspect ratio on Phone Screen (initial connect, foldable state change, or device rotation)
+        if (!_isMeldVirtualApp && (!_hasInitialAspectSnap || resolutionChanged))
         {
             _hasInitialAspectSnap = true;
             SnapWindowToVideoAspectRatio(vw, vh);
@@ -311,11 +316,12 @@ public sealed class AndroidStreamWindow : Window
         if (videoW <= 0 || videoH <= 0 || WindowState == WindowState.Maximized) return;
         double chromeW = Math.Max(0, ActualWidth - _streamHost.ActualWidth);
         double chromeH = Math.Max(0, ActualHeight - _streamHost.ActualHeight);
-        if (chromeH < 40) chromeH = 88; // fallback before first layout pass
+        if (chromeW < 4 || chromeW > 60) chromeW = 16;
+        if (chromeH < 40 || chromeH > 160) chromeH = 88;
 
         Rect work = SystemParameters.WorkArea;
         double maxSurfW = work.Width * 0.80;
-        double maxSurfH = work.Height * 0.82;
+        double maxSurfH = work.Height * 0.80;
 
         double aspect = (double)videoW / videoH;
         double targetSurfH = maxSurfH;
@@ -326,11 +332,16 @@ public sealed class AndroidStreamWindow : Window
             targetSurfH = targetSurfW / aspect;
         }
 
+        double newWinW = Math.Round(targetSurfW + chromeW);
+        double newWinH = Math.Round(targetSurfH + chromeH);
+
         _programmaticSizing = true;
         try
         {
-            Width = Math.Round(targetSurfW + chromeW);
-            Height = Math.Round(targetSurfH + chromeH);
+            Width = newWinW;
+            Height = newWinH;
+            if (Left + newWinW > work.Right) Left = Math.Max(work.Left + 12, work.Right - newWinW - 16);
+            if (Top + newWinH > work.Bottom) Top = Math.Max(work.Top + 12, work.Bottom - newWinH - 16);
         }
         finally
         {
@@ -417,8 +428,54 @@ public sealed class AndroidStreamWindow : Window
         }
         else
         {
-            // Trigger orientation toggle on main screen or swap aspect preview
-            SnapWindowToVideoAspectRatio(_remoteHeight, _remoteWidth);
+            // Rotate the real Android physical screen; DisplayListener will auto-reopen stream & snap desktop window!
+            MeldClientController.Instance.SendControl(_serial, new { type = "rotate_main_display" });
+        }
+        _streamHost.FocusNativeSurface();
+    }
+
+    private void OnWindowFallbackTextInput(object sender, TextCompositionEventArgs e)
+    {
+        if (_streamHost.IsNativeSurfaceFocused) return;
+        if (_displayId >= 0 && !string.IsNullOrEmpty(e.Text))
+        {
+            MeldClientController.Instance.SendControl(_serial, new { type = "ime_commit_text", display_id = _displayId, text = e.Text });
+            e.Handled = true;
+        }
+        _streamHost.FocusNativeSurface();
+    }
+
+    private void OnWindowFallbackKeyDown(object sender, KeyEventArgs e)
+    {
+        if (_streamHost.IsNativeSurfaceFocused || _displayId < 0) return;
+        if ((Keyboard.Modifiers & ModifierKeys.Control) != 0 && e.Key == Key.V)
+        {
+            MeldClientController.Instance.PushDesktopClipboardToDevice(_serial);
+            SendAndroidKey(279);
+            e.Handled = true;
+            return;
+        }
+        int ak = e.Key switch
+        {
+            Key.Back => 67,
+            Key.Delete => 112,
+            Key.Return => 66,
+            Key.Escape => 4,
+            Key.Tab => 61,
+            Key.Up => 19,
+            Key.Down => 20,
+            Key.Left => 21,
+            Key.Right => 22,
+            _ => 0
+        };
+        if (ak > 0)
+        {
+            SendAndroidKey(ak);
+            e.Handled = true;
+        }
+        else
+        {
+            _streamHost.FocusNativeSurface();
         }
     }
 
@@ -587,12 +644,13 @@ public sealed class AndroidStreamWindow : Window
         _dragOutBanner.Visibility = Visibility.Collapsed;
     }
 
-    private static Button AddToolbarBtn(Panel parent, string text, string tooltip, Action onClick)
+    private Button AddToolbarBtn(Panel parent, string text, string tooltip, Action onClick)
     {
         var btn = new Button
         {
             Content = text,
             ToolTip = tooltip,
+            Focusable = false,
             FontSize = 12,
             Foreground = Brushes.White,
             Background = new SolidColorBrush(Color.FromArgb(45, 255, 255, 255)),
@@ -601,16 +659,21 @@ public sealed class AndroidStreamWindow : Window
             Margin = new Thickness(0, 0, 5, 0),
             Cursor = Cursors.Hand
         };
-        btn.Click += (_, _) => onClick();
+        btn.Click += (_, _) =>
+        {
+            onClick();
+            _streamHost?.FocusNativeSurface();
+        };
         parent.Children.Add(btn);
         return btn;
     }
 
-    private static void AddNavBtn(Panel parent, string text, Action onClick)
+    private void AddNavBtn(Panel parent, string text, Action onClick)
     {
         var btn = new Button
         {
             Content = text,
+            Focusable = false,
             FontSize = 12.5,
             Foreground = new SolidColorBrush(Color.FromRgb(226, 232, 240)),
             Background = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)),
@@ -619,7 +682,11 @@ public sealed class AndroidStreamWindow : Window
             Margin = new Thickness(4, 0, 4, 0),
             Cursor = Cursors.Hand
         };
-        btn.Click += (_, _) => onClick();
+        btn.Click += (_, _) =>
+        {
+            onClick();
+            _streamHost?.FocusNativeSurface();
+        };
         parent.Children.Add(btn);
     }
 

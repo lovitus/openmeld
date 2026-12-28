@@ -206,7 +206,7 @@ void CALLBACK OnCfFetchPlaceholders(
         ci.FileIdentity = e.identity.c_str();
         ci.FileIdentityLength = static_cast<DWORD>((e.identity.size() + 1) * sizeof(wchar_t));
         // For subdirectories, leave DISABLE_ON_DEMAND_POPULATION unset so opening child folders recursively invokes OnCfFetchPlaceholders!
-        ci.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
+        ci.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC | CF_PLACEHOLDER_CREATE_FLAG_SUPERSEDE;
         ci.FsMetadata.BasicInfo.CreationTime = ft;
         ci.FsMetadata.BasicInfo.LastAccessTime = ft;
         ci.FsMetadata.BasicInfo.LastWriteTime = ft;
@@ -315,12 +315,15 @@ OM_API void* om_cf_mount_device_v2(
     CF_SYNC_POLICIES policies{};
     policies.StructSize = sizeof(policies);
     policies.Hydration.Primary = CF_HYDRATION_POLICY_FULL;
-    // CF_POPULATION_POLICY_PARTIAL instructs Windows Explorer to invoke OnCfFetchPlaceholders recursively for every directory!
-    policies.Population.Primary = CF_POPULATION_POLICY_PARTIAL;
+    // CF_POPULATION_POLICY_FULL (2) invokes OnCfFetchPlaceholders recursively on every unpopulated directory placeholder!
+    policies.Population.Primary = CF_POPULATION_POLICY_FULL;
     policies.InSync = CF_INSYNC_POLICY_NONE;
     policies.HardLink = CF_HARDLINK_POLICY_NONE;
 
-    HRESULT hr = CfRegisterSyncRoot(local_root_path, &reg, &policies, CF_REGISTER_FLAG_UPDATE);
+    HRESULT hr = CfRegisterSyncRoot(local_root_path, &reg, &policies, CF_REGISTER_FLAG_NONE);
+    if (FAILED(hr)) {
+        hr = CfRegisterSyncRoot(local_root_path, &reg, &policies, CF_REGISTER_FLAG_UPDATE);
+    }
     if (SUCCEEDED(hr)) {
         hr = CfConnectSyncRoot(
             local_root_path,
@@ -353,7 +356,7 @@ OM_API int om_cf_create_placeholder(
     info.RelativeFileName = relative_name;
     info.FileIdentity = relative_name;
     info.FileIdentityLength = static_cast<DWORD>((wcslen(relative_name) + 1) * sizeof(wchar_t));
-    info.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
+    info.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC | CF_PLACEHOLDER_CREATE_FLAG_SUPERSEDE;
     info.FsMetadata.BasicInfo.CreationTime = ft;
     info.FsMetadata.BasicInfo.LastAccessTime = ft;
     info.FsMetadata.BasicInfo.LastWriteTime = ft;

@@ -29,6 +29,7 @@ public final class MeldBridgeService extends Service implements HelperWire.Messa
     private MeldCameraController cameraController;
     private MeldWidgetController widgetController;
     private ClipboardManager clipboardManager;
+    private final android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     private volatile String lastClipboardSha = "";
 
     private final ClipboardManager.OnPrimaryClipChangedListener clipListener = () -> {
@@ -146,11 +147,27 @@ public final class MeldBridgeService extends Service implements HelperWire.Messa
         }
     }
 
-    private void handleIncomingImageClipboard(JSONObject msg) {
+    private void handleIncomingImageClipboard(final JSONObject msg) {
+        final String sha = msg.optString("sha256", "");
+        if (!sha.isEmpty()) lastClipboardSha = sha;
+
+        if (msg.has("text") && !msg.isNull("text")) {
+            final String txt = msg.optString("text", "");
+            if (!txt.isEmpty()) {
+                mainHandler.post(() -> {
+                    try {
+                        if (clipboardManager != null) {
+                            clipboardManager.setPrimaryClip(ClipData.newPlainText("OpenMeld", txt));
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                });
+            }
+            return;
+        }
+
         if (!msg.has("image_png_b64") || msg.isNull("image_png_b64")) return;
         try {
-            String sha = msg.optString("sha256", "");
-            if (!sha.isEmpty()) lastClipboardSha = sha;
             byte[] png = Base64.decode(msg.getString("image_png_b64"), Base64.DEFAULT);
             Bitmap bmp = BitmapFactory.decodeByteArray(png, 0, png.length);
             if (bmp == null) return;

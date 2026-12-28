@@ -324,6 +324,7 @@ pub enum ControlMessage {
         bitrate_bps: i32,
         max_fps: i32,
     },
+    RotateMainDisplay,
     OpenMeldAppDisplay {
         package_name: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -381,6 +382,9 @@ pub enum ControlMessage {
     ImeKeyAction {
         display_id: i32,
         editor_action: i32,
+    },
+    InputTestEcho {
+        text: String,
     },
     // Universal Clipboard (Text + Image)
     ClipboardUpdate {

@@ -39,6 +39,7 @@ public final class OpenMeldServer {
     private final List<WireProtocol.Writer> desktopClients = new CopyOnWriteArrayList<>();
     private volatile WireProtocol.Writer helperClient = null;
     private volatile boolean helperImeBound = false;
+    private volatile int helperImeDisplayId = 0;
     private volatile String savedUserIme = null;
     private volatile String lastClipboardSha = "";
     private static final String MELD_IME_ID = "org.openmeld.helper/.MeldInputMethodService";
@@ -89,7 +90,7 @@ public final class OpenMeldServer {
         this.inputAndCall = new InputAndCallBridge();
         this.audioEngine = new AudioCaptureEngine();
         this.fileEngine = new FileAndPackageEngine(systemContext);
-        this.mcpObserver = new McpUiObserver();
+        this.mcpObserver = new McpUiObserver(systemContext);
     }
 
     public void start(final int tcpPort) {
@@ -221,6 +222,7 @@ public final class OpenMeldServer {
                         String hType = hObj.optString("type");
                         if ("helper_ime_state".equals(hType)) {
                             helperImeBound = hObj.optBoolean("bound", false);
+                            helperImeDisplayId = hObj.optInt("display_id", 0);
                             continue;
                         } else if ("ime_fallback_inject".equals(hType)) {
                             int fbDisp = hObj.optInt("display_id", 0);
@@ -343,6 +345,9 @@ public final class OpenMeldServer {
                         msg.optInt("bitrate_bps", 8_000_000),
                         msg.optInt("max_fps", 60));
                 break;
+            case "rotate_main_display":
+                rotateMainDisplay();
+                break;
             case "open_meld_app_display":
                 displayManager.openMeldAppDisplay(
                         writer,
@@ -367,29 +372,33 @@ public final class OpenMeldServer {
             case "set_audio_enabled":
                 audioEngine.setEnabled(msg.optBoolean("enabled", false), writer);
                 break;
-            case "ime_set_composing":
-                if (helperClient != null && helperImeBound) {
+            case "ime_set_composing": {
+                int compDisp = msg.optInt("display_id", 0);
+                if (helperClient != null && helperImeBound && (compDisp == 0 || helperImeDisplayId == compDisp)) {
                     helperClient.sendJson(msg);
                 }
                 break;
+            }
             case "ime_commit_text": {
                 int targetDisp = msg.optInt("display_id", 0);
                 String text = msg.optString("text", "");
                 if (text.isEmpty()) break;
-                if (helperClient != null && helperImeBound) {
+                if (helperClient != null && helperImeBound && (targetDisp == 0 || helperImeDisplayId == targetDisp)) {
                     helperClient.sendJson(msg);
                 } else {
                     injectTextDirectFallback(targetDisp, text);
                 }
                 break;
             }
-            case "ime_key_action":
-                if (helperClient != null && helperImeBound) {
+            case "ime_key_action": {
+                int keyDisp = msg.optInt("display_id", 0);
+                if (helperClient != null && helperImeBound && (keyDisp == 0 || helperImeDisplayId == keyDisp)) {
                     helperClient.sendJson(msg);
                 } else {
-                    inputAndCall.injectKeyTap(msg.optInt("display_id", 0), android.view.KeyEvent.KEYCODE_ENTER, 0);
+                    inputAndCall.injectKeyTap(keyDisp, android.view.KeyEvent.KEYCODE_ENTER, 0);
                 }
                 break;
+            }
             case "clipboard_update":
                 String sha = msg.optString("sha256", "");
                 if (!sha.isEmpty() && !sha.equals(lastClipboardSha)) {
@@ -492,11 +501,40 @@ public final class OpenMeldServer {
         }
     }
 
+    private void rotateMainDisplay() {
+        new Thread(() -> {
+            try {
+                String curStr = WireProtocol.execShellCapture("settings get system user_rotation");
+                int cur = 0;
+                try { cur = Integer.parseInt(curStr.trim()); } catch (Exception ignored) {}
+                int next = (cur + 1) % 4;
+                WireProtocol.execShellCapture(
+                        "cmd window user-rotation lock " + next + " >/dev/null 2>&1 || " +
+                        "(settings put system accelerometer_rotation 0; settings put system user_rotation " + next + ") >/dev/null 2>&1");
+            } catch (Throwable ignored) {
+            }
+        }, "OpenMeld-RotateMain").start();
+    }
+
     private void injectTextDirectFallback(int targetDisp, String text) {
         if (text == null || text.isEmpty()) return;
         if (!inputAndCall.tryInjectAsciiKeyEvents(targetDisp, text)) {
-            setDeviceClipboardText(text);
-            try { Thread.sleep(15); } catch (InterruptedException ignored) {}
+            try {
+                String sha = sha256Hex(text.getBytes(StandardCharsets.UTF_8));
+                lastClipboardSha = sha;
+                setDeviceClipboardText(text);
+                if (helperClient != null) {
+                    JSONObject cMsg = new JSONObject();
+                    cMsg.put("type", "clipboard_update");
+                    cMsg.put("mime", "text/plain");
+                    cMsg.put("text", text);
+                    cMsg.put("sha256", sha);
+                    helperClient.sendJson(cMsg);
+                }
+            } catch (Exception ignored) {
+                setDeviceClipboardText(text);
+            }
+            try { Thread.sleep(35); } catch (InterruptedException ignored) {}
             inputAndCall.injectKeyTap(targetDisp, android.view.KeyEvent.KEYCODE_PASTE, 0);
         }
     }
@@ -539,11 +577,26 @@ public final class OpenMeldServer {
             ClipData clip = ClipData.newPlainText("OpenMeld", text);
             for (Method m : clipboard.getClass().getMethods()) {
                 if ("setPrimaryClip".equals(m.getName())) {
-                    int n = m.getParameterCount();
-                    if (n == 2) m.invoke(clipboard, clip, "com.android.shell");
-                    else if (n == 3) m.invoke(clipboard, clip, "com.android.shell", 0);
-                    else if (n == 4) m.invoke(clipboard, clip, "com.android.shell", null, 0);
-                    else if (n == 5) m.invoke(clipboard, clip, "com.android.shell", null, 0, 0);
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts.length == 0 || !ClipData.class.isAssignableFrom(pts[0])) continue;
+                    Object[] args = new Object[pts.length];
+                    args[0] = clip;
+                    boolean assignedPkg = false;
+                    for (int i = 1; i < pts.length; i++) {
+                        if (pts[i] == String.class) {
+                            args[i] = !assignedPkg ? "com.android.shell" : null;
+                            assignedPkg = true;
+                        } else if (pts[i] == int.class || pts[i] == Integer.class) {
+                            args[i] = 0;
+                        } else if (pts[i] == long.class || pts[i] == Long.class) {
+                            args[i] = 0L;
+                        } else if (pts[i] == boolean.class || pts[i] == Boolean.class) {
+                            args[i] = true;
+                        } else {
+                            args[i] = null;
+                        }
+                    }
+                    m.invoke(clipboard, args);
                     break;
                 }
             }

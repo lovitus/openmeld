@@ -140,6 +140,7 @@ struct OmStreamSurface {
     int32_t nv12Stride = 960;
     uint32_t lastReportedW = 0;
     uint32_t lastReportedH = 0;
+    bool hasReceivedBitstream = false;
 
     // Input & IME tracking
     bool pointerDown = false;
@@ -338,7 +339,7 @@ struct OmStreamSurface {
                     outSampleSize = std::max<DWORD>(osi.cbSize, absStride * planeH * 3 / 2);
                     EnsureFrameTexture(visibleW, visibleH);
 
-                    if ((visibleW != lastReportedW || visibleH != lastReportedH) && visibleW > 0 && visibleH > 0) {
+                    if (hasReceivedBitstream && (visibleW != lastReportedW || visibleH != lastReportedH) && visibleW > 0 && visibleH > 0) {
                         lastReportedW = visibleW;
                         lastReportedH = visibleH;
                         if (eventCb) {
@@ -381,6 +382,7 @@ struct OmStreamSurface {
     int SubmitNal(const uint8_t* data, uint32_t len, int64_t ptsUs) {
         std::lock_guard<std::mutex> lk(mtx);
         if (!decoder || !data || len == 0) return -1;
+        hasReceivedBitstream = true;
 
         ComPtr<IMFMediaBuffer> inBuf;
         if (FAILED(MFCreateMemoryBuffer(len, &inBuf))) return -1;

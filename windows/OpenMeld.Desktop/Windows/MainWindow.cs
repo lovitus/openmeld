@@ -688,9 +688,9 @@ public sealed class MainWindow : Window
         {
             type = "open_meld_app_display",
             package_name = packageName,
-            width = 960,
-            height = 1440,
-            dpi = 240,
+            width = 720,
+            height = 1080,
+            dpi = 260,
             bitrate_bps = 8_000_000
         });
     }

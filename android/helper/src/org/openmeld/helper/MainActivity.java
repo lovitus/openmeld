@@ -8,12 +8,17 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.Settings;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+
+import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -24,6 +29,7 @@ import java.util.List;
  */
 public final class MainActivity extends Activity {
     private TextView statusLabel;
+    private EditText testInputBox;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -42,8 +48,35 @@ public final class MainActivity extends Activity {
         title.setTextSize(22f);
         root.addView(title);
 
+        testInputBox = new EditText(this);
+        testInputBox.setHint("Desktop Keyboard & Chinese IME Live Test Box...");
+        testInputBox.setSingleLine(true);
+        LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        editLp.topMargin = pad / 3;
+        editLp.bottomMargin = pad / 2;
+        root.addView(testInputBox, editLp);
+        testInputBox.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                try {
+                    JSONObject echo = new JSONObject();
+                    echo.put("type", "input_test_echo");
+                    echo.put("text", s != null ? s.toString() : "");
+                    HelperWire.sendJson(echo);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+
         statusLabel = new TextView(this);
-        statusLabel.setPadding(0, pad / 2, 0, pad);
+        statusLabel.setPadding(0, 0, 0, pad / 2);
         root.addView(statusLabel);
 
         addActionButton(root, "1. Grant Call, Contacts, Camera & Bluetooth Permissions", () -> requestRuntimePermissions());
@@ -83,6 +116,9 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refreshStatus();
+        if (testInputBox != null) {
+            testInputBox.post(() -> testInputBox.requestFocus());
+        }
     }
 
     private void refreshStatus() {

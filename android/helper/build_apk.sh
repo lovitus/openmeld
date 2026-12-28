@@ -40,19 +40,23 @@ javac --release 11 -encoding UTF-8 -cp "$ANDROID_JAR" -d "$BUILD_DIR/classes" @"
 "$D8" --min-api 31 --lib "$ANDROID_JAR" --output "$BUILD_DIR/dex" "$BUILD_DIR/helper.jar"
 (cd "$BUILD_DIR/dex" && zip -q -j "$BUILD_DIR/unaligned.apk" classes.dex)
 
-# 4. Zipalign & sign with deterministic OpenMeld dev keystore
+# 4. Zipalign & sign with committed deterministic OpenMeld keystore (preserves upgrades across CI runs!)
 "$ZIPALIGN" -f 4 "$BUILD_DIR/unaligned.apk" "$BUILD_DIR/aligned.apk"
 
-KEYSTORE="$BUILD_DIR/dev.keystore"
-keytool -genkeypair \
-  -keystore "$KEYSTORE" \
-  -storepass openmeld123 \
-  -keypass openmeld123 \
-  -alias openmeld \
-  -keyalg RSA \
-  -keysize 2048 \
-  -validity 10000 \
-  -dname "CN=OpenMeld,O=OpenMeld,C=US" >/dev/null 2>&1
+KEYSTORE="$SCRIPT_DIR/openmeld-dev.p12"
+if [[ ! -f "$KEYSTORE" ]]; then
+  KEYSTORE="$BUILD_DIR/dev.p12"
+  keytool -genkeypair \
+    -storetype PKCS12 \
+    -keystore "$KEYSTORE" \
+    -storepass openmeld123 \
+    -keypass openmeld123 \
+    -alias openmeld \
+    -keyalg RSA \
+    -keysize 2048 \
+    -validity 10000 \
+    -dname "CN=OpenMeld,O=OpenMeld,C=US" >/dev/null 2>&1
+fi
 
 "$APKSIGNER" sign \
   --ks "$KEYSTORE" \
