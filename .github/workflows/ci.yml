@@ -60,7 +60,7 @@ jobs:
 
   build-macos-core:
     name: macOS Rust Core & MCP Server Verification
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -118,9 +118,12 @@ jobs:
       - name: Build Native C++ Shell & Virtual Camera DLL (openmeld_shell.dll)
         shell: pwsh
         run: |
-          cmake -S windows/OpenMeld.Native.Shell -B windows/OpenMeld.Native.Shell/build -G "Visual Studio 17 2022" -A x64
+          cmake -S windows/OpenMeld.Native.Shell -B windows/OpenMeld.Native.Shell/build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build windows/OpenMeld.Native.Shell/build --config Release
-          Copy-Item windows/OpenMeld.Native.Shell/build/Release/openmeld_shell.dll dist/openmeld-win-x64/
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dll = Get-ChildItem -Recurse windows/OpenMeld.Native.Shell/build -Filter "openmeld_shell.dll" | Select-Object -First 1
+          Copy-Item $dll.FullName dist/openmeld-win-x64/openmeld_shell.dll
 
       - name: Setup .NET 9 SDK
         uses: actions/setup-dotnet@v4
