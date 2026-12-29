@@ -1565,7 +1565,8 @@ public final class DisplaySessionManager {
                 final boolean enableLowLatencyKey,
                 final boolean enforceBaselineProfile,
                 final String explicitCodecName) throws Exception {
-            final MediaCodec codec = (explicitCodecName != null && !explicitCodecName.isEmpty())
+            final boolean isExplicitSoftwareCodec = (explicitCodecName != null && !explicitCodecName.isEmpty());
+            final MediaCodec codec = isExplicitSoftwareCodec
                     ? MediaCodec.createByCodecName(explicitCodecName)
                     : MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
 
@@ -1573,21 +1574,23 @@ public final class DisplaySessionManager {
             fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             fmt.setInteger(MediaFormat.KEY_BIT_RATE, encBitrate);
             fmt.setInteger(MediaFormat.KEY_FRAME_RATE, encFps);
-            fmt.setFloat("max-fps-to-encoder", (float) encFps);
             fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10);
-            // Enforce ZERO B-frames & realtime priority across all encoder tiers (`MirrorServerMain.B()` parity),
-            // WITHOUT setting inflated KEY_LEVEL / KEY_OPERATING_RATE / vendor single-session VPU locks!
-            fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
-            fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
             // 25ms static settle flush: ensures the final settled UI frame after a button click
-            // exits GraphicBufferSource/MediaCodec immediately instead of stranding in the VPU!
+            // exits GraphicBufferSource/MediaCodec immediately instead of stranding in the encoder!
             fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 25_000L);
-            fmt.setInteger("prepend-sps-pps-to-idr-frames", 1);
+            if (!isExplicitSoftwareCodec) {
+                fmt.setFloat("max-fps-to-encoder", (float) encFps);
+                // Enforce ZERO B-frames & realtime priority across hardware tiers (`MirrorServerMain.B()` parity),
+                // WITHOUT setting inflated KEY_LEVEL / KEY_OPERATING_RATE / vendor single-session VPU locks!
+                fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+                fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                fmt.setInteger("prepend-sps-pps-to-idr-frames", 1);
+            }
 
-            if (enforceBaselineProfile) {
+            if (enforceBaselineProfile && !isExplicitSoftwareCodec) {
                 applyZeroReorderAvcProfileIfSupported(codec, fmt);
             }
-            if (enableLowLatencyKey && Build.VERSION.SDK_INT >= 30) {
+            if (enableLowLatencyKey && !isExplicitSoftwareCodec && Build.VERSION.SDK_INT >= 30) {
                 fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
             }
 
@@ -1773,8 +1776,10 @@ public final class DisplaySessionManager {
                     {dim1600[0], dim1600[1], 30, Math.min(currentBitrate, 6_000_000), 0, 0, 0},
                     {dim1280[0], dim1280[1], 30, Math.min(currentBitrate, 5_000_000), 0, 0, 0},
                     {dim960[0], dim960[1], 30, Math.min(currentBitrate, 4_000_000), 0, 0, 0},
-                    {dim1280[0], dim1280[1], 30, Math.min(currentBitrate, 4_000_000), 0, 1, 1},
-                    {dim1280[0], dim1280[1], 30, Math.min(currentBitrate, 4_000_000), 0, 1, 2}
+                    {dim1280[0], dim1280[1], 30, Math.min(currentBitrate, 3_500_000), 0, 0, 1},
+                    {dim960[0], dim960[1], 30, Math.min(currentBitrate, 2_500_000), 0, 0, 1},
+                    {dim1280[0], dim1280[1], 30, Math.min(currentBitrate, 3_500_000), 0, 0, 2},
+                    {dim960[0], dim960[1], 30, Math.min(currentBitrate, 2_500_000), 0, 0, 2}
             };
 
             if (startTier >= attempts.length) {
