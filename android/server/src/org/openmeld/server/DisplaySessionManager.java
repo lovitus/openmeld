@@ -543,7 +543,7 @@ public final class DisplaySessionManager {
         final long[] delaysMs = new long[]{120L, 400L};
         for (final long delayMs : delaysMs) {
             insetHandler.postDelayed(() -> {
-                if (activeStreams.get(displayId) != expectedStream) {
+                if (activeStreams.get(displayId) != expectedStream || !expectedStream.running.get()) {
                     return;
                 }
                 if (!keepAwakeController.isDisplayInteractive(displayId)) {
@@ -552,6 +552,99 @@ public final class DisplaySessionManager {
                 expectedStream.requestSyncFrame();
             }, delayMs);
         }
+    }
+
+    /**
+     * Defeats Samsung One UI / Android 14-16 asynchronous `WindowManager.onDisplayAdded -> startHomeActivity`
+     * race where `SecondaryLauncher` (`SECONDARY_HOME`, `topActivityType=2`) opens ~200-300ms after
+     * `createVirtualDisplay()` and covers an already-warm target task (`START_DELIVERED_TO_TOP` / `result code=3`).
+     * Schedules two demand-only one-shot checks at +320ms and +750ms (0.0% steady-state idle CPU) that bring
+     * `(packageName, userId)` back to the front of the existing `displayId` ONLY if covered by Home/Empty.
+     */
+    private void schedulePostDisplayAddedHomeDefeat(
+            final int displayId,
+            final ActiveStream expectedStream,
+            final String packageName,
+            final String activityOpt,
+            final int userId) {
+        if (insetHandler == null || expectedStream == null || displayId <= 0
+                || packageName == null || packageName.isEmpty()) {
+            return;
+        }
+        final long[] checkDelaysMs = new long[]{320L, 750L};
+        for (final long delayMs : checkDelaysMs) {
+            insetHandler.postDelayed(() -> {
+                if (activeStreams.get(displayId) != expectedStream || !expectedStream.running.get()) {
+                    return;
+                }
+                if (!isTargetAppVisibleTopOnDisplay(displayId, packageName, userId)) {
+                    launchAppOnDisplay(packageName, activityOpt, displayId, userId);
+                    expectedStream.requestSyncFrame();
+                }
+            }, delayMs);
+        }
+    }
+
+    private boolean isTargetAppVisibleTopOnDisplay(int targetDisplayId, String expectedPkg, int expectedUserId) {
+        if (targetDisplayId <= 0 || expectedPkg == null || expectedPkg.isEmpty()) {
+            return false;
+        }
+        try {
+            Class<?> atmCls = Class.forName("android.app.ActivityTaskManager");
+            Object atm = atmCls.getMethod("getInstance").invoke(null);
+            Object listObj = atmCls.getMethod("getTasks", int.class).invoke(atm, 32);
+            if (!(listObj instanceof List)) {
+                return false;
+            }
+            Field dispField = null;
+            Field topActField = null;
+            Field actTypeField = null;
+            Field visibleField = null;
+            Field userIdField = null;
+            Field effectiveUidField = null;
+            for (Object task : (List<?>) listObj) {
+                if (task == null) continue;
+                if (dispField == null) {
+                    Class<?> tc = task.getClass();
+                    dispField = findField(tc, "displayId");
+                    topActField = findField(tc, "topActivity");
+                    actTypeField = findField(tc, "topActivityType");
+                    visibleField = findField(tc, "isVisible");
+                    userIdField = findField(tc, "userId");
+                    effectiveUidField = findField(tc, "effectiveUid");
+                }
+                if (dispField == null) return false;
+                if (dispField.getInt(task) != targetDisplayId) continue;
+                boolean vis = visibleField == null || visibleField.getBoolean(task);
+                if (!vis) continue;
+                int actType = actTypeField != null ? actTypeField.getInt(task) : 1;
+                if (actType == 2 || actType == 3) {
+                    return false;
+                }
+                String pkg = "";
+                String clsName = "";
+                if (topActField != null) {
+                    Object cn = topActField.get(task);
+                    if (cn instanceof ComponentName) {
+                        pkg = ((ComponentName) cn).getPackageName();
+                        clsName = ((ComponentName) cn).getClassName();
+                    }
+                }
+                if (ShellAttributionContext.HELPER_PACKAGE.equals(pkg)
+                        && clsName.endsWith("FusionSecondaryHomeActivity")) {
+                    return false;
+                }
+                int taskUserId = 0;
+                if (userIdField != null) {
+                    taskUserId = Math.max(0, userIdField.getInt(task));
+                } else if (effectiveUidField != null) {
+                    taskUserId = Math.max(0, effectiveUidField.getInt(task) / 100000);
+                }
+                return expectedPkg.equals(pkg) && taskUserId == Math.max(0, expectedUserId);
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private void cleanupFailedStream(int displayId, ActiveStream stream) {
@@ -800,6 +893,7 @@ public final class DisplaySessionManager {
 
             stream.requestSyncFrame();
             scheduleStartupSyncFrameNudges(vdId, stream);
+            schedulePostDisplayAddedHomeDefeat(vdId, stream, packageName, activityOpt, safeUserId);
             Log.i(LOG_TAG, "Opened Fusion VirtualDisplay " + vdId + " for " + packageName
                     + " (user=" + safeUserId + ", " + stream.width + "x" + stream.height + "@" + stream.dpi + "dpi)");
             return vdId;
@@ -885,6 +979,12 @@ public final class DisplaySessionManager {
         if (displayId > 0) {
             ActivityOptions ao = ActivityOptions.makeBasic();
             ao.setLaunchDisplayId(displayId);
+            try {
+                // Force WINDOWING_MODE_FULLSCREEN (1) so freeform DeX tasks migrated from Display 0 fill the Fusion VirtualDisplay
+                Method setWinMode = ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class);
+                setWinMode.invoke(ao, Integer.valueOf(1));
+            } catch (Throwable ignored) {
+            }
             opts = ao.toBundle();
         }
 
@@ -984,6 +1084,12 @@ public final class DisplaySessionManager {
         if (displayId > 0) {
             ActivityOptions ao = ActivityOptions.makeBasic();
             ao.setLaunchDisplayId(displayId);
+            try {
+                // Force WINDOWING_MODE_FULLSCREEN (1) so freeform DeX tasks migrated from Display 0 fill the Fusion VirtualDisplay
+                Method setWinMode = ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class);
+                setWinMode.invoke(ao, Integer.valueOf(1));
+            } catch (Throwable ignored) {
+            }
             opts = ao.toBundle();
         }
         if (tryStartActivityAsUserInProcess(systemContext, infoIntent, opts, 0)) {
@@ -1392,11 +1498,15 @@ public final class DisplaySessionManager {
         for (ActiveStream s : activeStreams.values()) {
             if (!s.isVirtual || s.displayId <= 0) continue;
             TaskSnapshot snap = topByDisplay.get(s.displayId);
+            long ageMs = SystemClock.uptimeMillis() - s.createdAtUptimeMs;
             if (snap == null) {
-                if (SystemClock.uptimeMillis() - s.createdAtUptimeMs < 2500L) {
+                if (ageMs < 2500L) {
                     continue;
                 }
                 snap = new TaskSnapshot("empty", "", -1, s.userId);
+            } else if ("home".equals(snap.state) && ageMs < 1200L) {
+                // Suppress transient asynchronous `onDisplayAdded -> startHomeActivity` SecondaryLauncher blip during initial 1.2s settle
+                continue;
             } else if (s.pendingInsetRetry && s.forwardedTopInsetPx > 0 && "app".equals(snap.state)) {
                 s.scheduleForwardedTopInset(s.forwardedTopInsetPx);
             }

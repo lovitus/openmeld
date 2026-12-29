@@ -4151,6 +4151,7 @@ pub async fn handle_daemon_ipc_request(
                     .send_control(&ControlMessage::LaunchApp {
                         package_name: resolved_pkg.clone(),
                         in_meld_window: false,
+                        display_id: 0,
                         width: 0,
                         height: 0,
                         dpi: 0,

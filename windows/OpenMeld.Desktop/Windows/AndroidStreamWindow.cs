@@ -1181,6 +1181,7 @@ public sealed class AndroidStreamWindow : Window
         _zoom = MeldPreferences.Instance.GetFusionZoom(AppKey);
         _gameProfile = MeldPreferences.Instance.GetGameControlsProfile(AppKey);
         ApplyGameControlsLiveMode();
+        _launchRecovery.ResetSession();
         _stageOverlay?.HideRelaunchVeil();
 
         OpenOrRebindFusionVirtualDisplay(newPkg, showLaunchingVeil: true);
@@ -1757,6 +1758,7 @@ public sealed class AndroidStreamWindow : Window
     private void ReconnectAndReopenStream()
     {
         MeldClientController.Instance.ResetReconnectCooldown(_serial);
+        _launchRecovery.ResetSession();
         if (_isMeldVirtualApp && !string.IsNullOrEmpty(_packageName))
         {
             OpenOrRebindFusionVirtualDisplay(_packageName, showLaunchingVeil: true);
@@ -2701,8 +2703,25 @@ public sealed class AndroidStreamWindow : Window
     private void RelaunchCurrentFusionApp()
     {
         if (!_isMeldVirtualApp || string.IsNullOrEmpty(_packageName)) return;
+        _launchRecovery.ResetSession();
         _stageOverlay?.HideRelaunchVeil();
-        OpenOrRebindFusionVirtualDisplay(_packageName, showLaunchingVeil: false);
+        if (_displayId > 0 && !_sessionDisconnectedNeedsReopen)
+        {
+            _launchRecovery.BeginLaunch(_displayId, _packageName, _userId);
+            MeldClientController.Instance.SendControl(_serial, new
+            {
+                type = "launch_app",
+                package_name = _packageName,
+                user_id = _userId,
+                display_id = _displayId,
+                in_meld_window = false
+            });
+            MeldClientController.Instance.SendControl(_serial, new { type = "request_sync_frame", display_id = _displayId });
+        }
+        else
+        {
+            OpenOrRebindFusionVirtualDisplay(_packageName, showLaunchingVeil: false);
+        }
         _streamHost.FocusNativeSurface();
     }
 
@@ -2861,7 +2880,23 @@ public sealed class AndroidStreamWindow : Window
                     MeldClientController.Instance.Log($"FusionLaunchRecovery: 检测到 {_packageName} 启动首屏回退，自动重拉起一次");
                     if (!string.IsNullOrEmpty(_packageName))
                     {
-                        OpenOrRebindFusionVirtualDisplay(_packageName, showLaunchingVeil: false);
+                        if (_displayId > 0 && !_sessionDisconnectedNeedsReopen)
+                        {
+                            _launchRecovery.BeginLaunch(_displayId, _packageName, _userId);
+                            MeldClientController.Instance.SendControl(_serial, new
+                            {
+                                type = "launch_app",
+                                package_name = _packageName,
+                                user_id = _userId,
+                                display_id = _displayId,
+                                in_meld_window = false
+                            });
+                            MeldClientController.Instance.SendControl(_serial, new { type = "request_sync_frame", display_id = _displayId });
+                        }
+                        else
+                        {
+                            OpenOrRebindFusionVirtualDisplay(_packageName, showLaunchingVeil: false);
+                        }
                     }
                 });
             }

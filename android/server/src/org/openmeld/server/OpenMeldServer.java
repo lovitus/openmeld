@@ -1178,7 +1178,8 @@ public final class OpenMeldServer {
                             msg.optBoolean("pins_density", false),
                             userId);
                 } else {
-                    displayManager.launchAppOnDisplay(pkg, activityOpt, 0, userId);
+                    int targetDisplayId = Math.max(0, msg.optInt("display_id", 0));
+                    displayManager.launchAppOnDisplay(pkg, activityOpt, targetDisplayId, userId);
                 }
                 break;
             }

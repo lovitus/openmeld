@@ -665,6 +665,28 @@ public class CoreTests
         Assert.Equal(
             FusionLaunchEvent.Confirmed,
             recovery.OnDisplayTaskState(5, MirrorDisplayTask.App, "com.tencent.mm", t0.AddMilliseconds(350), userId: 10));
+
+        // Regression: AutoRelaunch fires at most ONCE per (packageName, userId) even across new displayIds (never loops 170 -> 172 -> 173)
+        Assert.Equal(
+            FusionLaunchEvent.AutoRelaunch,
+            recovery.OnDisplayTaskState(5, MirrorDisplayTask.Home, "com.sec.android.app.launcher", t0.AddMilliseconds(600), userId: 0));
+        recovery.BeginLaunch(displayId: 6, packageName: "com.tencent.mm", userId: 10);
+        Assert.Equal(
+            FusionLaunchEvent.Confirmed,
+            recovery.OnDisplayTaskState(6, MirrorDisplayTask.App, "com.tencent.mm", t0.AddMilliseconds(900), userId: 10));
+        Assert.Equal(
+            FusionLaunchEvent.None,
+            recovery.OnDisplayTaskState(6, MirrorDisplayTask.Home, "com.sec.android.app.launcher", t0.AddMilliseconds(1100), userId: 0));
+
+        // Explicit user relaunch (ResetSession) re-enables one-shot recovery
+        recovery.ResetSession();
+        recovery.BeginLaunch(displayId: 6, packageName: "com.tencent.mm", userId: 10);
+        Assert.Equal(
+            FusionLaunchEvent.Confirmed,
+            recovery.OnDisplayTaskState(6, MirrorDisplayTask.App, "com.tencent.mm", t0.AddMilliseconds(1400), userId: 10));
+        Assert.Equal(
+            FusionLaunchEvent.AutoRelaunch,
+            recovery.OnDisplayTaskState(6, MirrorDisplayTask.Home, "com.sec.android.app.launcher", t0.AddMilliseconds(1600), userId: 0));
     }
 
     [Fact]

@@ -931,6 +931,8 @@ pub enum ControlMessage {
         #[serde(default)]
         in_meld_window: bool,
         #[serde(default)]
+        display_id: i32,
+        #[serde(default)]
         width: i32,
         #[serde(default)]
         height: i32,
@@ -1641,6 +1643,7 @@ mod tests {
         assert!(ControlMessage::LaunchApp {
             package_name: "com.android.calendar".into(),
             in_meld_window: false,
+            display_id: 0,
             width: 0,
             height: 0,
             dpi: 0,
@@ -1684,6 +1687,7 @@ mod tests {
             ControlMessage::LaunchApp {
                 package_name: "com.android.chrome".into(),
                 in_meld_window: true,
+                display_id: 0,
                 width: 960,
                 height: 1280,
                 dpi: 240,

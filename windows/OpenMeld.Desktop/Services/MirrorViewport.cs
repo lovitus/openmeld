@@ -230,7 +230,7 @@ public sealed class FusionLaunchRecovery
     private bool _activeObservedHome;
     private FusionLaunchTarget? _lastCompleted;
     private DateTimeOffset? _lastCompletedAt;
-    private FusionLaunchTarget? _autoRelaunched;
+    private (string PackageName, int UserId)? _autoRelaunchedSlot;
 
     public bool IsLaunchInFlight => _active.HasValue;
 
@@ -240,7 +240,7 @@ public sealed class FusionLaunchRecovery
         _activeObservedHome = false;
         _lastCompleted = null;
         _lastCompletedAt = null;
-        _autoRelaunched = null;
+        _autoRelaunchedSlot = null;
     }
 
     public void BeginLaunch(int displayId, string packageName, int userId = 0)
@@ -338,8 +338,9 @@ public sealed class FusionLaunchRecovery
 
     private bool TryConsumeAutoRelaunch(FusionLaunchTarget target)
     {
-        if (_autoRelaunched == target) return false;
-        _autoRelaunched = target;
+        var slot = (target.PackageName, target.UserId);
+        if (_autoRelaunchedSlot == slot) return false;
+        _autoRelaunchedSlot = slot;
         return true;
     }
 }
