@@ -1,11 +1,13 @@
 using System.Buffers.Binary;
 using System.IO;
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using OpenMeld.Desktop.Interop;
 using OpenMeld.Desktop.Services;
+using OpenMeld.Desktop.Windows;
 using Xunit;
 
 namespace OpenMeld.Tests;
@@ -597,5 +599,191 @@ public class CoreTests
         Assert.Equal(686, vpStep.Width);
         Assert.Equal(1082, vpStep.Height);
         Assert.Equal(192, vpStep.DensityDpi);
+    }
+
+    [Fact]
+    public void WorkProfileAppIdentity_CompositeSlotShortcutAndFusionRecovery_NeverCollapsesWorkAndPersonal()
+    {
+        // Composite slot keys keep Personal (user 0) and Work Profile (user 10) distinct
+        Assert.Equal("com.tencent.mm", WorkProfileAppIdentity.AppSlotKey("com.tencent.mm", 0));
+        Assert.Equal("com.tencent.mm@u10", WorkProfileAppIdentity.AppSlotKey("com.tencent.mm", 10));
+        Assert.NotEqual(
+            WorkProfileAppIdentity.AppSlotKey("com.tencent.mm", 0),
+            WorkProfileAppIdentity.AppSlotKey("com.tencent.mm", 10));
+
+        Assert.Equal(("com.tencent.mm", 0), WorkProfileAppIdentity.ParseSlotKey("com.tencent.mm"));
+        Assert.Equal(("com.tencent.mm", 10), WorkProfileAppIdentity.ParseSlotKey("com.tencent.mm@u10"));
+
+        // Independent Fusion window geometry/zoom AppKeys & in-memory icon cache keys
+        Assert.Equal("R9TX405TZDP/com.tencent.mm", WorkProfileAppIdentity.FusionAppKey("R9TX405TZDP", "com.tencent.mm", 0));
+        Assert.Equal("R9TX405TZDP/com.tencent.mm@u10", WorkProfileAppIdentity.FusionAppKey("R9TX405TZDP", "com.tencent.mm", 10));
+        Assert.Equal("R9TX405TZDP:com.tencent.mm#0", WorkProfileAppIdentity.IconCacheKey("R9TX405TZDP", "com.tencent.mm", 0));
+        Assert.Equal("R9TX405TZDP:com.tencent.mm#10", WorkProfileAppIdentity.IconCacheKey("R9TX405TZDP", "com.tencent.mm", 10));
+
+        // JSON list_apps_response Work Profile metadata parsing
+        var workNode = JsonNode.Parse("""{"package_name":"com.tencent.mm","user_id":10,"is_work_profile":true,"profile_name":"壶中界"}""");
+        var (workUid, isWork, profName) = WorkProfileAppIdentity.ReadFromJson(workNode);
+        Assert.Equal(10, workUid);
+        Assert.True(isWork);
+        Assert.Equal("壶中界", profName);
+
+        var personalNode = JsonNode.Parse("""{"package_name":"com.tencent.mm"}""");
+        var (pUid, pIsWork, pProfName) = WorkProfileAppIdentity.ReadFromJson(personalNode);
+        Assert.Equal(0, pUid);
+        Assert.False(pIsWork);
+        Assert.Equal("", pProfName);
+
+        // Desktop & Start Menu .lnk CLI shortcut arguments round-trip (--launch-app <serial> <pkg> --user <userId>)
+        string workArgs = WorkProfileAppIdentity.FormatShortcutArguments("R9TX405TZDP", "com.tencent.mm", 10);
+        Assert.Equal("--launch-app R9TX405TZDP com.tencent.mm --user 10", workArgs);
+        Assert.True(WorkProfileAppIdentity.TryParseLaunchArguments(
+            workArgs.Split(' '),
+            out string? parsedSerial,
+            out string? parsedPkg,
+            out int parsedUid));
+        Assert.Equal("R9TX405TZDP", parsedSerial);
+        Assert.Equal("com.tencent.mm", parsedPkg);
+        Assert.Equal(10, parsedUid);
+
+        // Legacy --launch-meld fallback also parses --user cleanly
+        Assert.True(WorkProfileAppIdentity.TryParseLaunchArguments(
+            new[] { "--launch-meld", "com.tencent.wework", "--user", "10" },
+            out string? legacySerial,
+            out string? legacyPkg,
+            out int legacyUid));
+        Assert.Null(legacySerial);
+        Assert.Equal("com.tencent.wework", legacyPkg);
+        Assert.Equal(10, legacyUid);
+
+        // FusionLaunchRecovery distinguishes user_id on target confirmation
+        var recovery = new FusionLaunchRecovery();
+        var t0 = DateTimeOffset.UtcNow;
+        recovery.BeginLaunch(displayId: 5, packageName: "com.tencent.mm", userId: 10);
+        Assert.Equal(
+            FusionLaunchEvent.None,
+            recovery.OnDisplayTaskState(5, MirrorDisplayTask.App, "com.tencent.mm", t0.AddMilliseconds(200), userId: 0));
+        Assert.Equal(
+            FusionLaunchEvent.Confirmed,
+            recovery.OnDisplayTaskState(5, MirrorDisplayTask.App, "com.tencent.mm", t0.AddMilliseconds(350), userId: 10));
+    }
+
+    [Fact]
+    public void AppSearchMatcher_MatchesWorkProfileKeywordsChineseProfileNameAndPinyin()
+    {
+        // Work Profile app matches "工作", "work", "壶中界", full Pinyin "huzhongjie", and initials "hzj"
+        Assert.True(AppSearchMatcher.Matches("微信", "com.tencent.mm", "工作", isWorkProfile: true, profileName: "壶中界"));
+        Assert.True(AppSearchMatcher.Matches("微信", "com.tencent.mm", "work", isWorkProfile: true, profileName: "壶中界"));
+        Assert.True(AppSearchMatcher.Matches("微信", "com.tencent.mm", "壶中界", isWorkProfile: true, profileName: "壶中界"));
+        Assert.True(AppSearchMatcher.Matches("微信", "com.tencent.mm", "huzhongjie", isWorkProfile: true, profileName: "壶中界"));
+        Assert.True(AppSearchMatcher.Matches("微信", "com.tencent.mm", "hzj", isWorkProfile: true, profileName: "壶中界"));
+
+        // Personal counterpart of the same app does NOT falsely match Work Profile queries
+        Assert.False(AppSearchMatcher.Matches("微信", "com.tencent.mm", "工作", isWorkProfile: false, profileName: ""));
+        Assert.False(AppSearchMatcher.Matches("微信", "com.tencent.mm", "壶中界", isWorkProfile: false, profileName: ""));
+        Assert.False(AppSearchMatcher.Matches("微信", "com.tencent.mm", "hzj", isWorkProfile: false, profileName: ""));
+    }
+
+    [Fact]
+    public void MeldPreferences_DirtyCheckedDebouncedSave_EliminatesRedundantDiskWritesAndIsolatesPinnedProfiles()
+    {
+        string tempPref = Path.Combine(Path.GetTempPath(), $"openmeld_dirty_{Guid.NewGuid():N}.json");
+        try
+        {
+            using var prefs = new MeldPreferences(tempPref, debounceMs: 5000);
+
+            // 1. Untouched defaults and no-op writes to identical values perform ZERO disk writes
+            Assert.Equal(0, prefs.DiskWriteCount);
+            Assert.False(File.Exists(tempPref));
+            prefs.RightClickMode = 0; // Already 0 by default
+            prefs.FusionModeEnabled = true; // Already true by default
+            Assert.False(prefs.HasPendingChanges);
+            Assert.False(prefs.FlushIfDirty());
+            Assert.Equal(0, prefs.DiskWriteCount);
+            Assert.False(File.Exists(tempPref));
+
+            // 2. Mutating then reverting back to original value cancels pending dirty flag -> ZERO disk writes
+            prefs.RightClickMode = 1;
+            Assert.True(prefs.HasPendingChanges);
+            prefs.RightClickMode = 0;
+            Assert.False(prefs.HasPendingChanges);
+            Assert.False(prefs.FlushIfDirty());
+            Assert.Equal(0, prefs.DiskWriteCount);
+
+            // 3. Burst of multiple distinct mutations coalesces into ONE single disk write on flush
+            prefs.SetFusionSize("SER/com.tencent.mm", 380, 740);
+            prefs.SetFusionSize("SER/com.tencent.mm@u10", 460, 820);
+            prefs.SetFusionZoom("SER/com.tencent.mm@u10", 1.1);
+            prefs.TogglePinned("com.tencent.mm", userId: 10);
+            Assert.Equal(0, prefs.DiskWriteCount); // Still debounced in memory!
+
+            Assert.True(prefs.FlushIfDirty());
+            Assert.Equal(1, prefs.DiskWriteCount);
+            Assert.False(prefs.FlushIfDirty()); // Calling FlushIfDirty again when clean performs 0 writes
+            Assert.Equal(1, prefs.DiskWriteCount);
+
+            // 4. Setting identical values after save performs 0 additional disk writes
+            prefs.SetFusionZoom("SER/com.tencent.mm@u10", 1.1);
+            Assert.False(prefs.FlushIfDirty());
+            Assert.Equal(1, prefs.DiskWriteCount);
+
+            // 5. Personal vs Work Profile pinned state and Fusion sizes stay completely isolated
+            using var reloaded = new MeldPreferences(tempPref, debounceMs: 5000);
+            Assert.False(reloaded.IsPinned("com.tencent.mm", userId: 0));
+            Assert.True(reloaded.IsPinned("com.tencent.mm", userId: 10));
+            Assert.Equal((380.0, 740.0), reloaded.GetFusionSize("SER/com.tencent.mm"));
+            Assert.Equal((460.0, 820.0), reloaded.GetFusionSize("SER/com.tencent.mm@u10"));
+            Assert.Equal(1.1, reloaded.GetFusionZoom("SER/com.tencent.mm@u10"));
+        }
+        finally
+        {
+            if (File.Exists(tempPref)) File.Delete(tempPref);
+        }
+    }
+
+    [Fact]
+    public void InMemoryAppIconCache_And_BrandAppIcon_StayFrozenWithZeroIconCacheDiskWrites()
+    {
+        // Create two 96x96 test PNGs (Personal vs Work Profile) and verify DecodePixelWidth = 72 + 0 IconCache disk writes
+        static string MakeSolidPngBase64(byte b, byte g, byte r)
+        {
+            byte[] px = new byte[96 * 96 * 4];
+            for (int i = 0; i < px.Length; i += 4)
+            {
+                px[i] = b;
+                px[i + 1] = g;
+                px[i + 2] = r;
+                px[i + 3] = 255;
+            }
+            var src = BitmapSource.Create(96, 96, 96, 96, PixelFormats.Bgra32, null, px, 96 * 4);
+            using var ms = new MemoryStream();
+            var enc = new PngBitmapEncoder();
+            enc.Frames.Add(BitmapFrame.Create(src));
+            enc.Save(ms);
+            return Convert.ToBase64String(ms.ToArray());
+        }
+
+        string testPkg = $"org.openmeld.unit_{Guid.NewGuid():N}";
+        string b64Personal = MakeSolidPngBase64(240, 130, 59);
+        string b64Work = MakeSolidPngBase64(105, 180, 16);
+
+        var iconPersonal = MeldClientController.Instance.GetOrDecodeAppIcon("TEST_SER", testPkg, b64Personal, userId: 0);
+        var iconWork = MeldClientController.Instance.GetOrDecodeAppIcon("TEST_SER", testPkg, b64Work, userId: 10);
+
+        Assert.NotNull(iconPersonal);
+        Assert.NotNull(iconWork);
+        Assert.True(iconPersonal!.IsFrozen);
+        Assert.True(iconWork!.IsFrozen);
+        Assert.Equal(72, iconPersonal.PixelWidth);
+        Assert.Equal(72, iconWork.PixelWidth);
+        Assert.NotSame(iconPersonal, iconWork);
+
+        // No .png file written into IconCacheDir
+        string legacyDiskFile = Path.Combine(MeldClientController.Instance.IconCacheDir, testPkg + ".png");
+        Assert.False(File.Exists(legacyDiskFile));
+
+        // Cached BrandAppIconImageSource is non-null and frozen
+        var brandIcon = FluentTheme.BrandAppIconImageSource;
+        Assert.NotNull(brandIcon);
+        Assert.True(brandIcon.IsFrozen);
     }
 }

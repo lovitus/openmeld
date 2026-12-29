@@ -350,13 +350,42 @@ struct VfsCacheInner {
     current_block_bytes: usize,
 }
 
+impl VfsCacheInner {
+    fn shrink_if_oversized(&mut self) {
+        if self.dirs.is_empty() {
+            if self.dirs.capacity() > 0 {
+                self.dirs.shrink_to(0);
+            }
+        } else if self.dirs.capacity() > 64 && self.dirs.len() * 4 < self.dirs.capacity() {
+            self.dirs.shrink_to(self.dirs.len().max(16));
+        }
+
+        if self.blocks.is_empty() {
+            if self.blocks.capacity() > 0 {
+                self.blocks.shrink_to(0);
+            }
+        } else if self.blocks.capacity() > 64 && self.blocks.len() * 4 < self.blocks.capacity() {
+            self.blocks.shrink_to(self.blocks.len().max(16));
+        }
+    }
+}
+
 impl BoundedVfsCache {
+    /// Creates an empty bounded VFS cache with zero eager heap allocation at idle.
     pub fn new(max_block_bytes: usize, dir_ttl: Duration) -> Self {
         Self {
             max_block_bytes,
             dir_ttl,
             inner: Mutex::new(VfsCacheInner::default()),
         }
+    }
+
+    pub fn clear(&self) {
+        let mut g = self.inner.lock();
+        g.dirs.clear();
+        g.blocks.clear();
+        g.current_block_bytes = 0;
+        g.shrink_if_oversized();
     }
 
     pub fn put_dir(&self, path: String, entries: Vec<FsEntry>) {
@@ -392,6 +421,7 @@ impl BoundedVfsCache {
             }
         }
         g.dirs.remove(path);
+        g.shrink_if_oversized();
         None
     }
 
@@ -412,6 +442,7 @@ impl BoundedVfsCache {
             }
         });
         g.current_block_bytes = g.current_block_bytes.saturating_sub(freed);
+        g.shrink_if_oversized();
     }
 
     pub fn put_block(&self, path: String, offset: u64, data: Bytes) {
@@ -442,6 +473,7 @@ impl BoundedVfsCache {
             key: (path, offset),
             data,
         });
+        g.shrink_if_oversized();
     }
 
     pub fn get_block(&self, path: &str, offset: u64) -> Option<Bytes> {
@@ -525,9 +557,12 @@ mod tests {
     #[test]
     fn vfs_cache_strictly_enforces_memory_cap() {
         let cache = BoundedVfsCache::new(1024, Duration::from_secs(10));
+        assert_eq!(cache.current_memory_bytes(), 0);
         for i in 0..10 {
             cache.put_block("/sdcard/DCIM/a.mp4".into(), i * 256, Bytes::from(vec![1u8; 256]));
         }
         assert!(cache.current_memory_bytes() <= 1024);
+        cache.clear();
+        assert_eq!(cache.current_memory_bytes(), 0);
     }
 }

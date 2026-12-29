@@ -5,6 +5,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Media;
@@ -745,7 +746,12 @@ public static class AppSearchMatcher
     [DllImport("icu.dll", EntryPoint = "utrans_close", ExactSpelling = true)]
     private static extern void utrans_close(IntPtr trans);
 
-    public static bool Matches(string? displayName, string? packageName, string? rawQuery)
+    public static bool Matches(
+        string? displayName,
+        string? packageName,
+        string? rawQuery,
+        bool isWorkProfile = false,
+        string? profileName = null)
     {
         string query = (rawQuery ?? "").Trim();
         if (query.Length == 0) return true;
@@ -756,6 +762,11 @@ public static class AppSearchMatcher
             return true;
         }
         if (!string.IsNullOrEmpty(packageName) && packageName.Contains(query, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (isWorkProfile && MatchesWorkProfileQuery(query, profileName))
         {
             return true;
         }
@@ -772,7 +783,46 @@ public static class AppSearchMatcher
                 return true;
             }
         }
+
+        if (isWorkProfile)
+        {
+            foreach (string tag in GetWorkProfileSearchTokens(profileName))
+            {
+                var tagKeys = Cache.GetOrAdd(tag, static n => FoldToLatinKeys(TransliterateToLatin(n)));
+                if (tagKeys.Compact.Contains(queryCompact, StringComparison.Ordinal)
+                    || tagKeys.Initials.Contains(queryCompact, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
         return false;
+    }
+
+    private static bool MatchesWorkProfileQuery(string query, string? profileName)
+    {
+        if ("工作资料".Contains(query, StringComparison.OrdinalIgnoreCase)
+            || "work profile".Contains(query, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (!string.IsNullOrWhiteSpace(profileName)
+            && CultureInfo.CurrentCulture.CompareInfo.IndexOf(profileName, query, LooseOptions) >= 0)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    private static IEnumerable<string> GetWorkProfileSearchTokens(string? profileName)
+    {
+        yield return "工作";
+        yield return "工作资料";
+        yield return "work profile";
+        if (!string.IsNullOrWhiteSpace(profileName))
+        {
+            yield return profileName.Trim();
+        }
     }
 
     public static (string Folded, string Compact, string Initials) FoldToLatinKeys(string latin)
@@ -811,10 +861,34 @@ public static class AppSearchMatcher
         return (folded, compactSb.ToString(), initialsSb.ToString());
     }
 
+    private static readonly (string Cjk, string Pinyin)[] BuiltinPinyinFallbacks =
+    {
+        ("壶中界", "hu zhong jie"),
+        ("工作资料", "gong zuo zi liao"),
+        ("工作", "gong zuo"),
+        ("个人", "ge ren"),
+        ("微信", "wei xin"),
+        ("企业微信", "qi ye wei xin")
+    };
+
+    private static string ApplyFallbackPinyinIfNeeded(string original, string candidate)
+    {
+        if (!string.Equals(original, candidate, StringComparison.Ordinal)) return candidate;
+        string replaced = original;
+        foreach (var (cjk, py) in BuiltinPinyinFallbacks)
+        {
+            if (replaced.Contains(cjk, StringComparison.Ordinal))
+            {
+                replaced = replaced.Replace(cjk, $" {py} ", StringComparison.Ordinal);
+            }
+        }
+        return replaced;
+    }
+
     public static unsafe string TransliterateToLatin(string value)
     {
         if (string.IsNullOrEmpty(value)) return "";
-        if (!_icuAvailable) return value;
+        if (!_icuAvailable) return ApplyFallbackPinyinIfNeeded(value, value);
 
         // Fast path for pure ASCII strings: skip ICU P/Invoke completely
         bool allAscii = true;
@@ -828,7 +902,7 @@ public static class AppSearchMatcher
         {
             int err = 0;
             IntPtr handle = utrans_openU(TranslitRuleId, TranslitRuleId.Length, 0, null, 0, IntPtr.Zero, ref err);
-            if (err > 0 || handle == IntPtr.Zero) return value;
+            if (err > 0 || handle == IntPtr.Zero) return ApplyFallbackPinyinIfNeeded(value, value);
             try
             {
                 int cap = Math.Max(128, value.Length * 8);
@@ -848,8 +922,8 @@ public static class AppSearchMatcher
                         cap = Math.Max(cap * 2, textLen + 4);
                         continue;
                     }
-                    if (err > 0 || textLen < 0 || textLen > buf.Length) return value;
-                    return new string(buf, 0, textLen);
+                    if (err > 0 || textLen < 0 || textLen > buf.Length) return ApplyFallbackPinyinIfNeeded(value, value);
+                    return ApplyFallbackPinyinIfNeeded(value, new string(buf, 0, textLen));
                 }
             }
             finally
@@ -861,8 +935,112 @@ public static class AppSearchMatcher
         {
             _icuAvailable = false;
         }
-        return value;
+        return ApplyFallbackPinyinIfNeeded(value, value);
     }
+}
+
+// ==================== 7b. WorkProfileAppIdentity (Composite (packageName, userId) Slot, Cache & Shortcut Helpers) ====================
+public static class WorkProfileAppIdentity
+{
+    public static string AppSlotKey(string? packageName, int userId = 0)
+    {
+        string pkg = (packageName ?? "").Trim();
+        return userId > 0 ? $"{pkg}@u{userId}" : pkg;
+    }
+
+    public static (string PackageName, int UserId) ParseSlotKey(string? slotKey)
+    {
+        string raw = (slotKey ?? "").Trim();
+        int at = raw.LastIndexOf("@u", StringComparison.Ordinal);
+        if (at > 0 && int.TryParse(raw[(at + 2)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int uid) && uid >= 0)
+        {
+            return (raw[..at], uid);
+        }
+        return (raw, 0);
+    }
+
+    public static string FusionAppKey(string serial, string? packageName, int userId = 0)
+    {
+        string pkg = string.IsNullOrWhiteSpace(packageName) ? "main" : packageName.Trim();
+        return (userId > 0 && !string.IsNullOrWhiteSpace(packageName))
+            ? $"{serial}/{pkg}@u{userId}"
+            : $"{serial}/{pkg}";
+    }
+
+    public static string IconCacheKey(string serial, string packageName, int userId = 0) =>
+        $"{serial ?? ""}:{(packageName ?? "").Trim()}#{Math.Max(0, userId)}";
+
+    public static string SafeShortcutFileStem(string packageName, int userId = 0)
+    {
+        string safePkg = string.Concat((packageName ?? "").Where(c => char.IsLetterOrDigit(c) || c == '.' || c == '_'));
+        return userId > 0 ? $"{safePkg}_u{userId}" : safePkg;
+    }
+
+    public static (int UserId, bool IsWorkProfile, string ProfileName) ReadFromJson(JsonNode? appNode)
+    {
+        int userId = 0;
+        try { userId = Math.Max(0, appNode?["user_id"]?.GetValue<int>() ?? 0); } catch { }
+
+        bool jsonWork = false;
+        try { jsonWork = appNode?["is_work_profile"]?.GetValue<bool>() ?? false; } catch { }
+
+        bool isWork = userId > 0 || jsonWork;
+        string rawProfile = "";
+        try { rawProfile = (appNode?["profile_name"]?.GetValue<string>() ?? "").Trim(); } catch { }
+
+        string profileName = isWork && string.IsNullOrEmpty(rawProfile) ? "工作资料" : rawProfile;
+        return (userId, isWork, profileName);
+    }
+
+    public static string FormatShortcutArguments(string? serial, string packageName, int userId = 0)
+    {
+        string cleanPkg = QuoteIfNeeded((packageName ?? "").Trim());
+        int uid = Math.Max(0, userId);
+        if (!string.IsNullOrWhiteSpace(serial))
+        {
+            return $"--launch-app {QuoteIfNeeded(serial.Trim())} {cleanPkg} --user {uid}";
+        }
+        return $"--launch-meld {cleanPkg} --user {uid}";
+    }
+
+    public static bool TryParseLaunchArguments(
+        IReadOnlyList<string> args,
+        out string? serial,
+        out string? packageName,
+        out int userId)
+    {
+        serial = null;
+        packageName = null;
+        userId = 0;
+        if (args == null || args.Count == 0) return false;
+
+        for (int i = 0; i < args.Count; i++)
+        {
+            string arg = args[i];
+            if (arg == "--launch-app" && i + 2 < args.Count)
+            {
+                serial = args[++i];
+                var (parsedPkg, slotUid) = ParseSlotKey(args[++i]);
+                packageName = parsedPkg;
+                userId = slotUid;
+            }
+            else if (arg == "--launch-meld" && i + 1 < args.Count)
+            {
+                var (parsedPkg, slotUid) = ParseSlotKey(args[++i]);
+                packageName = parsedPkg;
+                userId = slotUid;
+            }
+            else if (arg == "--user" && i + 1 < args.Count
+                     && int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out int explicitUid))
+            {
+                userId = Math.Max(0, explicitUid);
+            }
+        }
+        return !string.IsNullOrWhiteSpace(packageName);
+    }
+
+    private static string QuoteIfNeeded(string token) =>
+        token.Any(char.IsWhiteSpace) ? $"\"{token}\"" : token;
 }
 
 // ==================== 8. PNG-Embedded Windows .ICO Writer & Notification Relative Time ====================

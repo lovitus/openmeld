@@ -406,6 +406,12 @@ pub struct AppEntry {
     pub is_game: bool,
     #[serde(default)]
     pub icon_png_b64: Option<String>,
+    #[serde(default)]
+    pub user_id: i32,
+    #[serde(default)]
+    pub is_work_profile: bool,
+    #[serde(default)]
+    pub profile_name: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -595,6 +601,8 @@ pub enum ControlMessage {
         bitrate_bps: i32,
         #[serde(default)]
         pins_density: bool,
+        #[serde(default)]
+        user_id: i32,
     },
     ResizeVirtualDisplay {
         #[serde(default)]
@@ -625,6 +633,8 @@ pub enum ControlMessage {
         dpi: i32,
         #[serde(default)]
         is_virtual: bool,
+        #[serde(default)]
+        user_id: i32,
     },
     DisplayClosed {
         #[serde(default)]
@@ -637,6 +647,8 @@ pub enum ControlMessage {
         package_name: String,
         #[serde(default)]
         label: String,
+        #[serde(default)]
+        user_id: i32,
     },
     FrameAck {
         #[serde(default)]
@@ -693,6 +705,8 @@ pub enum ControlMessage {
         package_name: String,
         #[serde(default)]
         task_id: i32,
+        #[serde(default)]
+        user_id: i32,
     },
     OpenUrlOnHost {
         #[serde(default)]
@@ -819,6 +833,8 @@ pub enum ControlMessage {
         media_playing: bool,
         #[serde(default)]
         media_artist: Option<String>,
+        #[serde(default)]
+        user_id: i32,
     },
     NotificationRemoved {
         #[serde(default)]
@@ -901,6 +917,8 @@ pub enum ControlMessage {
         height: i32,
         #[serde(default)]
         dpi: i32,
+        #[serde(default)]
+        user_id: i32,
     },
     // File System RPC (for Cloud Files / FileProvider & Drag-and-Drop)
     FsListDirRequest {
@@ -1166,6 +1184,7 @@ impl ControlMessage {
                 | ControlMessage::ResizeVirtualDisplay { .. }
                 | ControlMessage::OpenMainDisplay { .. }
                 | ControlMessage::OpenMeldAppDisplay { .. }
+                | ControlMessage::LaunchApp { .. }
                 | ControlMessage::CloseDisplay { .. }
                 | ControlMessage::RotateMainDisplay
         )
@@ -1459,6 +1478,7 @@ mod tests {
                 state: "app".into(),
                 package_name: "org.openmeld.helper".into(),
                 task_id: 42,
+                user_id: 0,
             },
             ControlMessage::OpenUrlOnHost {
                 request_id: 7,
@@ -1531,10 +1551,13 @@ mod tests {
             assert_eq!(txt, txt2);
         }
 
-        // Legacy AppEntry without is_game and StorageAnalyzeResponse without app_stats must deserialize cleanly
+        // Legacy AppEntry without is_game/user_id and StorageAnalyzeResponse without app_stats must deserialize cleanly
         let legacy_app: AppEntry =
             serde_json::from_str(r#"{"package_name":"com.game.test","label":"Test"}"#).unwrap();
         assert!(!legacy_app.is_game);
+        assert_eq!(legacy_app.user_id, 0);
+        assert!(!legacy_app.is_work_profile);
+        assert!(legacy_app.profile_name.is_empty());
         let game_app: AppEntry =
             serde_json::from_str(r#"{"package_name":"com.game.test","label":"Test","is_game":true}"#)
                 .unwrap();
@@ -1549,6 +1572,116 @@ mod tests {
                 assert!(app_stats.is_empty());
             }
             other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn work_profile_user_id_roundtrip_and_legacy_backwards_compat() {
+        let work_app = AppEntry {
+            package_name: "com.android.chrome".into(),
+            label: "Chrome".into(),
+            launch_activity: "com.google.android.apps.chrome.Main".into(),
+            version_name: "131.0".into(),
+            is_system: false,
+            is_game: false,
+            icon_png_b64: None,
+            user_id: 10,
+            is_work_profile: true,
+            profile_name: "壶中界".into(),
+        };
+        let app_json = serde_json::to_string(&work_app).unwrap();
+        let decoded_app: AppEntry = serde_json::from_str(&app_json).unwrap();
+        assert_eq!(decoded_app.user_id, 10);
+        assert!(decoded_app.is_work_profile);
+        assert_eq!(decoded_app.profile_name, "壶中界");
+
+        // All 6 Work-Profile-aware ControlMessage variants round-trip with user_id = 10
+        let work_messages = vec![
+            ControlMessage::OpenMeldAppDisplay {
+                package_name: "com.android.chrome".into(),
+                activity: None,
+                width: 960,
+                height: 1280,
+                dpi: 240,
+                bitrate_bps: 8_000_000,
+                pins_density: false,
+                user_id: 10,
+            },
+            ControlMessage::LaunchApp {
+                package_name: "com.android.chrome".into(),
+                in_meld_window: true,
+                width: 960,
+                height: 1280,
+                dpi: 240,
+                user_id: 10,
+            },
+            ControlMessage::DisplayOpened {
+                display_id: 5,
+                package_name: Some("com.android.chrome".into()),
+                width: 960,
+                height: 1280,
+                dpi: 240,
+                is_virtual: true,
+                user_id: 10,
+            },
+            ControlMessage::DisplayTaskChanged {
+                display_id: 5,
+                state: "app".into(),
+                package_name: "com.android.chrome".into(),
+                task_id: 108,
+                user_id: 10,
+            },
+            ControlMessage::ForegroundAppChanged {
+                display_id: 5,
+                package_name: "com.android.chrome".into(),
+                label: "Chrome".into(),
+                user_id: 10,
+            },
+            ControlMessage::NotificationPosted {
+                key: "10|com.android.chrome|42".into(),
+                package_name: "com.android.chrome".into(),
+                app_name: "Chrome".into(),
+                title: "Work Tab".into(),
+                body: "壶中界通知".into(),
+                otp_code: None,
+                can_reply: false,
+                actions: vec![],
+                timestamp_ms: 1_735_000_000_000,
+                category: "msg".into(),
+                icon_png_b64: None,
+                media_playing: false,
+                media_artist: None,
+                user_id: 10,
+            },
+        ];
+
+        for msg in work_messages {
+            let encoded = serde_json::to_string(&msg).unwrap();
+            assert!(encoded.contains("\"user_id\":10"), "missing user_id in {encoded}");
+            let parsed: ControlMessage = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), encoded);
+        }
+
+        // Legacy v0.5.0 JSON payloads omitting user_id deserialize cleanly with user_id == 0
+        for legacy_json in [
+            r#"{"type":"open_meld_app_display","package_name":"com.test","width":960,"height":1280,"dpi":240,"bitrate_bps":6000000}"#,
+            r#"{"type":"launch_app","package_name":"com.test","in_meld_window":false}"#,
+            r#"{"type":"display_opened","display_id":2,"package_name":"com.test","width":960,"height":1280,"dpi":240,"is_virtual":true}"#,
+            r#"{"type":"display_task_changed","display_id":2,"state":"app","package_name":"com.test","task_id":9}"#,
+            r#"{"type":"foreground_app_changed","display_id":0,"package_name":"com.test","label":"Test"}"#,
+            r#"{"type":"notification_posted","key":"0|com.test|1","package_name":"com.test","title":"Hi","body":"World"}"#,
+        ] {
+            let parsed: ControlMessage = serde_json::from_str(legacy_json).unwrap();
+            let uid = match parsed {
+                ControlMessage::OpenMeldAppDisplay { user_id, .. }
+                | ControlMessage::LaunchApp { user_id, .. }
+                | ControlMessage::DisplayOpened { user_id, .. }
+                | ControlMessage::DisplayTaskChanged { user_id, .. }
+                | ControlMessage::ForegroundAppChanged { user_id, .. }
+                | ControlMessage::NotificationPosted { user_id, .. } => user_id,
+                other => panic!("unexpected variant: {other:?}"),
+            };
+            assert_eq!(uid, 0);
         }
     }
 

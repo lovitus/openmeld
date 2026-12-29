@@ -37,14 +37,21 @@ public sealed class MeldPreferencesData
 
 /// <summary>
 /// Thread-safe JSON preference store persisted at %LOCALAPPDATA%\OpenMeld\preferences.json.
+/// Uses dirty-checked 600ms debounced writes so redundant updates perform ZERO disk I/O,
+/// with synchronous FlushIfDirty() on Application.Exit / Dispose.
 /// </summary>
-public sealed class MeldPreferences
+public sealed class MeldPreferences : IDisposable
 {
+    public const int DefaultSaveDebounceMs = 600;
+
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         WriteIndented = true,
         Converters = { new JsonStringEnumConverter() }
     };
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, WeakReference<MeldPreferences>> ActiveStoresByPath =
+        new(StringComparer.OrdinalIgnoreCase);
 
     public static MeldPreferences Instance { get; } = new(
         Path.Combine(
@@ -54,24 +61,50 @@ public sealed class MeldPreferences
 
     private readonly object _gate = new();
     private readonly string _filePath;
+    private readonly string _normalizedPath;
+    private readonly int _debounceMs;
+    private readonly Timer _saveDebounceTimer;
     private MeldPreferencesData _data = new();
+    private string _lastSavedJson = "";
+    private bool _isDirty;
+    private long _diskWriteCount;
 
     public event Action? Changed;
     public event Action<int>? RightClickModeChanged;
     public event Action? CompatibilityChanged;
 
-    public MeldPreferences(string filePath)
+    public MeldPreferences(string filePath, int debounceMs = DefaultSaveDebounceMs)
     {
         _filePath = filePath;
+        _normalizedPath = Path.GetFullPath(filePath);
+        _debounceMs = Math.Max(0, debounceMs);
+        _saveDebounceTimer = new Timer(_ => FlushIfDirty(), null, Timeout.Infinite, Timeout.Infinite);
+
+        if (ActiveStoresByPath.TryGetValue(_normalizedPath, out var existingRef)
+            && existingRef.TryGetTarget(out var existingStore)
+            && !ReferenceEquals(existingStore, this))
+        {
+            existingStore.FlushIfDirty();
+        }
+
         Load();
+        ActiveStoresByPath[_normalizedPath] = new WeakReference<MeldPreferences>(this);
     }
 
     public string FilePath => _filePath;
+    public long DiskWriteCount => Interlocked.Read(ref _diskWriteCount);
+
+    public bool HasPendingChanges
+    {
+        get { lock (_gate) return _isDirty; }
+    }
 
     public void Load()
     {
         lock (_gate)
         {
+            _isDirty = false;
+            _saveDebounceTimer.Change(Timeout.Infinite, Timeout.Infinite);
             try
             {
                 if (File.Exists(_filePath))
@@ -81,20 +114,71 @@ public sealed class MeldPreferences
                     if (parsed != null)
                     {
                         _data = parsed;
+                        _lastSavedJson = JsonSerializer.Serialize(_data, JsonOpts);
+                        return;
                     }
                 }
             }
             catch
             {
-                _data = new MeldPreferencesData();
             }
+            _data = new MeldPreferencesData();
+            _lastSavedJson = JsonSerializer.Serialize(_data, JsonOpts);
         }
     }
 
     public void Save()
     {
+        bool changedOnMutation;
+        bool flushImmediately = _debounceMs == 0;
         lock (_gate)
         {
+            string currentJson = JsonSerializer.Serialize(_data, JsonOpts);
+            if (string.Equals(currentJson, _lastSavedJson, StringComparison.Ordinal))
+            {
+                _isDirty = false;
+                _saveDebounceTimer.Change(Timeout.Infinite, Timeout.Infinite);
+                changedOnMutation = false;
+            }
+            else
+            {
+                _isDirty = true;
+                if (!flushImmediately)
+                {
+                    _saveDebounceTimer.Change(_debounceMs, Timeout.Infinite);
+                }
+                changedOnMutation = true;
+            }
+        }
+
+        if (flushImmediately && changedOnMutation)
+        {
+            FlushIfDirty();
+        }
+        if (changedOnMutation)
+        {
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>
+    /// Synchronously writes preferences.json to disk ONLY if the current serialized JSON differs from _lastSavedJson.
+    /// Returns true if a disk write actually occurred.
+    /// </summary>
+    public bool FlushIfDirty()
+    {
+        lock (_gate)
+        {
+            _saveDebounceTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            if (!_isDirty) return false;
+
+            string currentJson = JsonSerializer.Serialize(_data, JsonOpts);
+            if (string.Equals(currentJson, _lastSavedJson, StringComparison.Ordinal))
+            {
+                _isDirty = false;
+                return false;
+            }
+
             try
             {
                 string? dir = Path.GetDirectoryName(_filePath);
@@ -103,15 +187,26 @@ public sealed class MeldPreferences
                     Directory.CreateDirectory(dir);
                 }
                 string tmp = _filePath + ".tmp";
-                File.WriteAllText(tmp, JsonSerializer.Serialize(_data, JsonOpts));
+                File.WriteAllText(tmp, currentJson);
                 File.Move(tmp, _filePath, overwrite: true);
+                _lastSavedJson = currentJson;
+                _isDirty = false;
+                Interlocked.Increment(ref _diskWriteCount);
+                return true;
             }
             catch
             {
                 // Best-effort persistence in read-only or sandboxed environments
+                _isDirty = false;
+                return false;
             }
         }
-        Changed?.Invoke();
+    }
+
+    public void Dispose()
+    {
+        FlushIfDirty();
+        _saveDebounceTimer.Dispose();
     }
 
     public static string PhoneHeightKey(string serial, bool landscape) =>
@@ -271,18 +366,20 @@ public sealed class MeldPreferences
         get { lock (_gate) return _data.PinnedApps.ToArray(); }
     }
 
-    public bool IsPinned(string packageName)
+    public bool IsPinned(string packageName, int userId = 0)
     {
-        lock (_gate) return _data.PinnedApps.Contains(packageName, StringComparer.Ordinal);
+        string slotKey = WorkProfileAppIdentity.AppSlotKey(packageName, userId);
+        lock (_gate) return _data.PinnedApps.Contains(slotKey, StringComparer.Ordinal);
     }
 
-    public bool TogglePinned(string packageName)
+    public bool TogglePinned(string packageName, int userId = 0)
     {
-        if (string.IsNullOrWhiteSpace(packageName)) return false;
+        string slotKey = WorkProfileAppIdentity.AppSlotKey(packageName, userId);
+        if (string.IsNullOrWhiteSpace(slotKey)) return false;
         bool nowPinned;
         lock (_gate)
         {
-            int idx = _data.PinnedApps.FindIndex(p => string.Equals(p, packageName, StringComparison.Ordinal));
+            int idx = _data.PinnedApps.FindIndex(p => string.Equals(p, slotKey, StringComparison.Ordinal));
             if (idx >= 0)
             {
                 _data.PinnedApps.RemoveAt(idx);
@@ -290,7 +387,7 @@ public sealed class MeldPreferences
             }
             else
             {
-                _data.PinnedApps.Add(packageName);
+                _data.PinnedApps.Add(slotKey);
                 nowPinned = true;
             }
         }

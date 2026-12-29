@@ -156,6 +156,8 @@ public sealed class MediaCardControl : Border
         };
 
         ApplyPalette(Color.FromRgb(59, 130, 246));
+        IsVisibleChanged += (_, _) => SyncWaveTimerState();
+        Loaded += (_, _) => SyncWaveTimerState();
         Unloaded += (_, _) => _waveTimer.Stop();
     }
 
@@ -203,15 +205,20 @@ public sealed class MediaCardControl : Border
             12.5,
             new SolidColorBrush(Color.FromRgb(12, 16, 24)));
 
+        SyncWaveTimerState();
+        RedrawBezierWave();
+    }
+
+    private void SyncWaveTimerState()
+    {
         if (_isPlaying && IsVisible)
         {
             if (!_waveTimer.IsEnabled) _waveTimer.Start();
         }
-        else
+        else if (_waveTimer.IsEnabled)
         {
             _waveTimer.Stop();
         }
-        RedrawBezierWave();
     }
 
     private void ApplyPalette(Color vibrant)

@@ -101,12 +101,12 @@ public sealed class MeldClientController : IDisposable
     private readonly ConcurrentDictionary<string, ConnectedDeviceInfo> _connectedDevices = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _pendingExplorerWrites = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DeviceClipboardSnapshot> _latestDeviceClipboards = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, (string PackageName, string Label)> _latestForegroundApps = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (string PackageName, string Label, int UserId)> _latestForegroundApps = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, JsonArray> _cachedAppsByDevice = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, List<McpStepRecord>> _mcpStepsByDevice = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, bool> _mcpPausedByDevice = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, bool> _mcpActivelyRunningByDevice = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<Window, (string Serial, bool IsFusion, string? PackageName)> _openMirrorWindows = new();
+    private readonly ConcurrentDictionary<Window, (string Serial, bool IsFusion, string? PackageName, int UserId)> _openMirrorWindows = new();
 
     private readonly ConcurrentDictionary<(string Serial, int DisplayId), Action<VideoPacket>> _videoSinks = new();
     private readonly ConcurrentDictionary<(string Serial, int DisplayId), RawVideoFrameSink> _rawVideoSinks = new();
@@ -129,7 +129,7 @@ public sealed class MeldClientController : IDisposable
     public event Action<string>? DeviceClipboardChanged;
     public event Action<string>? McpActivityChanged;
     public event Action<string, string, long, long, bool>? FileTransferProgressChanged;
-    public event Action<string, string, string, ImageSource?, Window?>? OpenFusionAppRequested;
+    public event Action<string, string, string, ImageSource?, Window?, int>? OpenFusionAppRequested;
 
     public string PayloadDir => Path.Combine(AppContext.BaseDirectory, "Payload");
     public string DexPath => Path.Combine(PayloadDir, "openmeld-server.dex");
@@ -148,9 +148,7 @@ public sealed class MeldClientController : IDisposable
     public void Initialize()
     {
         if (_engine != IntPtr.Zero) return;
-        Directory.CreateDirectory(IconCacheDir);
-        Directory.CreateDirectory(ShortcutIconsDir);
-        Directory.CreateDirectory(ClipboardTempDir);
+        CleanupLegacyDiskCachesOnce();
         _engine = NativeMethods.meld_engine_create(27183);
         _onControlDelegate = OnNativeControlJson;
         _onBinaryDelegate = OnNativeBinaryFrame;
@@ -160,7 +158,28 @@ public sealed class MeldClientController : IDisposable
             CancellationToken.None,
             TaskCreationOptions.LongRunning,
             TaskScheduler.Default).Unwrap();
-        Log("OpenMeld 原生核心引擎已启动 (IPC 端口 27183, 零拷贝渲染 + 异步无锁指令流)");
+        Log("OpenMeld 原生核心引擎已启动 (IPC 端口 27183, 零拷贝渲染 + 零落盘内存图标缓存 + 异步无锁指令流)");
+    }
+
+    private void CleanupLegacyDiskCachesOnce()
+    {
+        try
+        {
+            if (Directory.Exists(IconCacheDir))
+            {
+                Directory.Delete(IconCacheDir, recursive: true);
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (Directory.Exists(ClipboardTempDir))
+            {
+                Directory.Delete(ClipboardTempDir, recursive: true);
+            }
+        }
+        catch { }
     }
 
     private byte[] GetSerialUtf8(string serial) =>
@@ -230,26 +249,26 @@ public sealed class MeldClientController : IDisposable
     public DeviceClipboardSnapshot? GetLatestDeviceClipboard(string serial) =>
         !string.IsNullOrEmpty(serial) && _latestDeviceClipboards.TryGetValue(serial, out var snap) ? snap : null;
 
-    public (string PackageName, string Label)? GetLatestForegroundApp(string serial) =>
+    public (string PackageName, string Label, int UserId)? GetLatestForegroundApp(string serial) =>
         !string.IsNullOrEmpty(serial) && _latestForegroundApps.TryGetValue(serial, out var fg) ? fg : null;
 
     public JsonArray GetCachedApps(string serial) =>
         !string.IsNullOrEmpty(serial) && _cachedAppsByDevice.TryGetValue(serial, out var arr) ? arr : new JsonArray();
 
-    public void RegisterOpenMirrorWindow(Window window, string serial, bool isFusion = false, string? packageName = null)
+    public void RegisterOpenMirrorWindow(Window window, string serial, bool isFusion = false, string? packageName = null, int userId = 0)
     {
         if (!string.IsNullOrEmpty(serial))
         {
-            _openMirrorWindows[window] = (serial, isFusion, packageName);
+            _openMirrorWindows[window] = (serial, isFusion, packageName, Math.Max(0, userId));
             OpenMirrorWindowsChanged?.Invoke();
         }
     }
 
-    public void UpdateOpenMirrorWindowPackage(Window window, string serial, string? packageName)
+    public void UpdateOpenMirrorWindowPackage(Window window, string serial, string? packageName, int userId = 0)
     {
         if (!string.IsNullOrEmpty(serial))
         {
-            _openMirrorWindows[window] = (serial, true, packageName);
+            _openMirrorWindows[window] = (serial, true, packageName, Math.Max(0, userId));
             OpenMirrorWindowsChanged?.Invoke();
         }
     }
@@ -271,18 +290,28 @@ public sealed class MeldClientController : IDisposable
             && !kv.Value.IsFusion
             && kv.Key.IsVisible).Key;
 
-    public Window? FindOpenFusionWindow(string serial, string packageName) =>
-        _openMirrorWindows.FirstOrDefault(kv =>
+    public Window? FindOpenFusionWindow(string serial, string packageName, int userId = 0)
+    {
+        int targetUid = Math.Max(0, userId);
+        return _openMirrorWindows.FirstOrDefault(kv =>
             string.Equals(kv.Value.Serial, serial, StringComparison.Ordinal)
             && kv.Value.IsFusion
             && string.Equals(kv.Value.PackageName, packageName, StringComparison.Ordinal)
+            && kv.Value.UserId == targetUid
             && kv.Key.IsVisible).Key;
+    }
 
-    public bool IsAppOpenInFusion(string serial, string packageName) =>
-        FindOpenFusionWindow(serial, packageName) != null;
+    public bool IsAppOpenInFusion(string serial, string packageName, int userId = 0) =>
+        FindOpenFusionWindow(serial, packageName, userId) != null;
 
-    public void RequestOpenFusionApp(string serial, string packageName, string label, ImageSource? icon = null, Window? besideWindow = null) =>
-        OpenFusionAppRequested?.Invoke(serial, packageName, label, icon, besideWindow);
+    public void RequestOpenFusionApp(
+        string serial,
+        string packageName,
+        string label,
+        ImageSource? icon = null,
+        Window? besideWindow = null,
+        int userId = 0) =>
+        OpenFusionAppRequested?.Invoke(serial, packageName, label, icon, besideWindow, Math.Max(0, userId));
 
     public IReadOnlyList<McpStepRecord> GetMcpSteps(string serial)
     {
@@ -603,7 +632,7 @@ public sealed class MeldClientController : IDisposable
     {
         _videoSinks[(serial, displayId)] = sink;
         if (_cachedSpsPps.TryGetValue((serial, displayId), out var cfg)) sink(cfg);
-        if (_cachedKeyframes.TryGetValue((serial, displayId), out var idr)) sink(idr);
+        if (_cachedKeyframes.TryRemove((serial, displayId), out var idr)) sink(idr);
     }
 
     public unsafe void RegisterRawVideoSink(string serial, int displayId, RawVideoFrameSink sink)
@@ -616,7 +645,7 @@ public sealed class MeldClientController : IDisposable
                 sink((IntPtr)p, cfg.NalBytes.Length, cfg.PtsUs, cfg.Width, cfg.Height, cfg.IsKeyframe, cfg.IsConfig);
             }
         }
-        if (_cachedKeyframes.TryGetValue((serial, displayId), out var idr) && idr.NalBytes.Length > 0)
+        if (_cachedKeyframes.TryRemove((serial, displayId), out var idr) && idr.NalBytes.Length > 0)
         {
             fixed (byte* p = idr.NalBytes)
             {
@@ -636,72 +665,83 @@ public sealed class MeldClientController : IDisposable
     public void RegisterWidgetSink(int widgetId, Action<int, int, byte[]> sink) => _widgetSinks[widgetId] = sink;
     public void UnregisterWidgetSink(int widgetId) => _widgetSinks.TryRemove(widgetId, out _);
 
-    private static string SafePackageFileStem(string packageName) =>
-        string.Concat(packageName.Where(c => char.IsLetterOrDigit(c) || c == '.' || c == '_'));
+    public BitmapSource? GetOrDecodeAppIcon(string packageName, string? iconPngB64, int userId = 0) =>
+        GetOrDecodeAppIcon("", packageName, iconPngB64, userId);
 
-    public BitmapSource? GetOrDecodeAppIcon(string packageName, string? iconPngB64)
+    /// <summary>
+    /// Decodes app icons 100% in-memory at DecodePixelWidth = 72 (frozen BitmapImage, ZERO disk writes!),
+    /// keyed in _iconCache by "{serial}:{pkg}#{userId}".
+    /// </summary>
+    public BitmapSource? GetOrDecodeAppIcon(string serial, string packageName, string? iconPngB64, int userId = 0)
     {
         if (string.IsNullOrEmpty(packageName)) return null;
-        string safePkg = SafePackageFileStem(packageName);
-        string diskPath = Path.Combine(IconCacheDir, safePkg + ".png");
+        int uid = Math.Max(0, userId);
+        string cacheKey = WorkProfileAppIdentity.IconCacheKey(serial, packageName, uid);
 
-        if (_iconCache.TryGetValue(packageName, out var cached))
+        if (_iconCache.TryGetValue(cacheKey, out var cached))
         {
-            if (!string.IsNullOrEmpty(iconPngB64) && !File.Exists(diskPath))
-            {
-                try { File.WriteAllBytes(diskPath, Convert.FromBase64String(iconPngB64)); } catch { }
-            }
             return cached;
         }
 
-        try
+        if (string.IsNullOrEmpty(serial))
         {
-            byte[]? pngBytes = null;
-            if (!string.IsNullOrEmpty(iconPngB64))
+            string suffix = $":{packageName}#{uid}";
+            foreach (var kv in _iconCache)
             {
-                pngBytes = Convert.FromBase64String(iconPngB64);
-                if (!File.Exists(diskPath) || new FileInfo(diskPath).Length != pngBytes.Length)
+                if (kv.Key.EndsWith(suffix, StringComparison.Ordinal))
                 {
-                    File.WriteAllBytes(diskPath, pngBytes);
+                    return kv.Value;
                 }
             }
-            else if (File.Exists(diskPath))
-            {
-                pngBytes = File.ReadAllBytes(diskPath);
-            }
-
-            if (pngBytes != null && pngBytes.Length > 0)
-            {
-                using var ms = new MemoryStream(pngBytes);
-                var bmp = new BitmapImage();
-                bmp.BeginInit();
-                bmp.CacheOption = BitmapCacheOption.OnLoad;
-                bmp.StreamSource = ms;
-                bmp.EndInit();
-                bmp.Freeze();
-                _iconCache[packageName] = bmp;
-                return bmp;
-            }
         }
-        catch { }
-        return null;
-    }
 
-    private string? EnsureShortcutIcoFile(string packageName)
-    {
-        if (string.IsNullOrEmpty(packageName)) return null;
-        string safePkg = SafePackageFileStem(packageName);
-        string pngPath = Path.Combine(IconCacheDir, safePkg + ".png");
-        if (!File.Exists(pngPath)) return null;
+        if (string.IsNullOrEmpty(iconPngB64)) return null;
 
         try
         {
-            Directory.CreateDirectory(ShortcutIconsDir);
-            string icoPath = Path.Combine(ShortcutIconsDir, safePkg + ".ico");
-            byte[] png = File.ReadAllBytes(pngPath);
+            byte[] pngBytes = Convert.FromBase64String(iconPngB64);
+            if (pngBytes.Length == 0) return null;
+
+            using var ms = new MemoryStream(pngBytes, writable: false);
+            var bmp = new BitmapImage();
+            bmp.BeginInit();
+            bmp.DecodePixelWidth = 72;
+            bmp.CacheOption = BitmapCacheOption.OnLoad;
+            bmp.StreamSource = ms;
+            bmp.EndInit();
+            bmp.Freeze();
+            _iconCache[cacheKey] = bmp;
+            return bmp;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private string? EnsureShortcutIcoFile(string serial, string packageName, int userId = 0)
+    {
+        if (string.IsNullOrEmpty(packageName)) return null;
+        var bmp = GetOrDecodeAppIcon(serial, packageName, null, userId);
+        if (bmp == null) return null;
+
+        try
+        {
+            byte[] png;
+            using (var ms = new MemoryStream())
+            {
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(bmp));
+                encoder.Save(ms);
+                png = ms.ToArray();
+            }
+
             byte[]? ico = PngIconConverter.BuildIcoFromPng(png);
             if (ico != null && ico.Length > 0)
             {
+                Directory.CreateDirectory(ShortcutIconsDir);
+                string stem = WorkProfileAppIdentity.SafeShortcutFileStem(packageName, userId);
+                string icoPath = Path.Combine(ShortcutIconsDir, stem + ".ico");
                 if (!File.Exists(icoPath) || new FileInfo(icoPath).Length != ico.Length)
                 {
                     File.WriteAllBytes(icoPath, ico);
@@ -1033,7 +1073,12 @@ public sealed class MeldClientController : IDisposable
 
     public string? GetMountedPath(string serial) => _mountedPaths.GetValueOrDefault(serial);
 
-    public bool CreateDesktopAppShortcut(string serial, string packageName, string label)
+    public bool CreateDesktopAppShortcut(
+        string serial,
+        string packageName,
+        string label,
+        int userId = 0,
+        string? profileName = null)
     {
         if (string.IsNullOrWhiteSpace(packageName)) return false;
         try
@@ -1048,23 +1093,36 @@ public sealed class MeldClientController : IDisposable
             dynamic? shell = Activator.CreateInstance(shellType);
             if (shell == null) return false;
 
-            string safeName = string.Concat((string.IsNullOrWhiteSpace(label) ? packageName : label)
+            int uid = Math.Max(0, userId);
+            string baseTitle = string.IsNullOrWhiteSpace(label) ? packageName : label;
+            if (uid > 0)
+            {
+                string badge = string.IsNullOrWhiteSpace(profileName) ? "工作资料" : profileName.Trim();
+                if (!baseTitle.Contains(badge, StringComparison.OrdinalIgnoreCase))
+                {
+                    baseTitle = $"{baseTitle} ({badge})";
+                }
+            }
+
+            string safeName = string.Concat(baseTitle
                 .Where(c => !Path.GetInvalidFileNameChars().Contains(c))).Trim();
-            if (string.IsNullOrEmpty(safeName)) safeName = packageName;
+            if (string.IsNullOrEmpty(safeName)) safeName = WorkProfileAppIdentity.SafeShortcutFileStem(packageName, uid);
             string lnkPath = Path.Combine(desktopDir, $"{safeName}.lnk");
-            string? icoPath = EnsureShortcutIcoFile(packageName);
+            string? icoPath = EnsureShortcutIcoFile(serial, packageName, uid);
 
             dynamic shortcut = shell.CreateShortcut(lnkPath);
             shortcut.TargetPath = exePath;
-            shortcut.Arguments = $"--launch-meld {packageName}";
+            shortcut.Arguments = WorkProfileAppIdentity.FormatShortcutArguments(serial, packageName, uid);
             shortcut.WorkingDirectory = AppContext.BaseDirectory;
-            shortcut.Description = $"在 OpenMeld 独立融合窗口打开 {label}";
+            shortcut.Description = uid > 0
+                ? $"在 OpenMeld 独立融合窗口打开工作资料应用 {baseTitle}"
+                : $"在 OpenMeld 独立融合窗口打开 {label}";
             if (!string.IsNullOrEmpty(icoPath))
             {
                 shortcut.IconLocation = $"{icoPath},0";
             }
             shortcut.Save();
-            Log($"已在桌面创建应用快捷方式: {lnkPath}");
+            Log($"已在桌面创建应用快捷方式: {lnkPath} ({shortcut.Arguments})");
             return true;
         }
         catch (Exception ex)
@@ -1096,18 +1154,20 @@ public sealed class MeldClientController : IDisposable
             string label = app?["label"]?.GetValue<string>() ?? pkg;
             if (string.IsNullOrWhiteSpace(pkg)) continue;
 
-            string safeName = string.Concat(label.Where(c => !Path.GetInvalidFileNameChars().Contains(c))).Trim();
-            if (string.IsNullOrEmpty(safeName)) safeName = pkg;
+            var (uid, isWork, profName) = WorkProfileAppIdentity.ReadFromJson(app);
+            string displayLabel = isWork ? $"{label} ({profName})" : label;
+            string safeName = string.Concat(displayLabel.Where(c => !Path.GetInvalidFileNameChars().Contains(c))).Trim();
+            if (string.IsNullOrEmpty(safeName)) safeName = WorkProfileAppIdentity.SafeShortcutFileStem(pkg, uid);
             string lnkPath = Path.Combine(startDir, $"{safeName} (Android).lnk");
-            string? icoPath = EnsureShortcutIcoFile(pkg);
+            string? icoPath = EnsureShortcutIcoFile(serial, pkg, uid);
 
             try
             {
                 dynamic shortcut = shell.CreateShortcut(lnkPath);
                 shortcut.TargetPath = exePath;
-                shortcut.Arguments = $"--launch-meld {pkg}";
+                shortcut.Arguments = WorkProfileAppIdentity.FormatShortcutArguments(serial, pkg, uid);
                 shortcut.WorkingDirectory = AppContext.BaseDirectory;
-                shortcut.Description = $"Open {label} in OpenMeld standalone desktop window";
+                shortcut.Description = $"Open {displayLabel} in OpenMeld standalone desktop window";
                 if (!string.IsNullOrEmpty(icoPath))
                 {
                     shortcut.IconLocation = $"{icoPath},0";
@@ -1486,27 +1546,39 @@ public sealed class MeldClientController : IDisposable
             {
                 if (node["apps"] is JsonArray appsArr)
                 {
-                    var cloned = JsonNode.Parse(appsArr.ToJsonString())!.AsArray();
-                    // Pre-decode and cache frozen BitmapImages off the UI thread so RenderAppsGrid hits O(1) RAM cache
-                    foreach (var appItem in cloned)
+                    var strippedApps = new JsonArray();
+                    // Pre-decode frozen 72px BitmapImages purely in RAM (ZERO disk writes) and skip multi-MB base64 strings!
+                    foreach (var appItem in appsArr)
                     {
-                        string? pkg = appItem?["package_name"]?.GetValue<string>();
-                        string? b64 = appItem?["icon_png_b64"]?.GetValue<string>();
+                        if (appItem is not JsonObject srcObj) continue;
+                        string? pkg = srcObj["package_name"]?.GetValue<string>();
+                        string? b64 = srcObj["icon_png_b64"]?.GetValue<string>();
+                        var (uid, _, _) = WorkProfileAppIdentity.ReadFromJson(srcObj);
                         if (!string.IsNullOrEmpty(pkg))
                         {
-                            GetOrDecodeAppIcon(pkg, b64);
+                            GetOrDecodeAppIcon(serial, pkg, b64, uid);
                         }
+                        var copyObj = new JsonObject();
+                        foreach (var kv in srcObj)
+                        {
+                            if (!string.Equals(kv.Key, "icon_png_b64", StringComparison.Ordinal))
+                            {
+                                copyObj[kv.Key] = kv.Value?.DeepClone();
+                            }
+                        }
+                        strippedApps.Add(copyObj);
                     }
-                    _cachedAppsByDevice[serial] = cloned;
+                    _cachedAppsByDevice[serial] = strippedApps;
                 }
             }
             else if (type == "foreground_app_changed")
             {
                 string fgPkg = node["package_name"]?.GetValue<string>() ?? "";
                 string fgLbl = node["label"]?.GetValue<string>() ?? fgPkg;
+                int fgUid = Math.Max(0, node["user_id"]?.GetValue<int>() ?? 0);
                 if (!string.IsNullOrEmpty(fgPkg))
                 {
-                    _latestForegroundApps[serial] = (fgPkg, fgLbl);
+                    _latestForegroundApps[serial] = (fgPkg, fgLbl, fgUid);
                 }
             }
             else if (type == "mcp_activity_step")
@@ -1615,7 +1687,7 @@ public sealed class MeldClientController : IDisposable
             byte[] pngBytes = Convert.FromBase64String(imgB64);
             if (pngBytes.Length == 0 || pngBytes.Length > ClipboardContent.MaxBytes) return;
 
-            using var ms = new MemoryStream(pngBytes);
+            using var ms = new MemoryStream(pngBytes, writable: false);
             var bmp = new BitmapImage();
             bmp.BeginInit();
             bmp.CacheOption = BitmapCacheOption.OnLoad;
@@ -1624,10 +1696,7 @@ public sealed class MeldClientController : IDisposable
             bmp.Freeze();
 
             string pixelSha = ClipboardContent.ComputePixelSha256(bmp);
-            Directory.CreateDirectory(ClipboardTempDir);
-            string pngPath = Path.Combine(ClipboardTempDir, $"Clip_{pixelSha[..16]}.png");
-            File.WriteAllBytes(pngPath, pngBytes);
-
+            // ZERO eager disk writes: keep PNG bytes + frozen BitmapSource 100% in RAM!
             var contentObj = ClipboardContent.FromBitmap(bmp, pngBytes);
             if (contentObj != null)
             {
@@ -1635,7 +1704,7 @@ public sealed class MeldClientController : IDisposable
                 {
                     Content = contentObj,
                     ImageBitmap = bmp,
-                    TempPngPath = pngPath,
+                    TempPngPath = null,
                     ReceivedAt = DateTimeOffset.Now
                 };
                 DeviceClipboardChanged?.Invoke(serial);
@@ -1644,7 +1713,7 @@ public sealed class MeldClientController : IDisposable
             if (!MeldPreferences.Instance.ClipboardAutoSync) return;
             if (!ClipboardLedger.AcceptDevice(serial, "image:" + pixelSha)) return;
 
-            WriteSnapshotToWindowsClipboard(bmp, pngPath, null);
+            WriteSnapshotToWindowsClipboard(bmp, pngBytes, null);
         }
         else if (!string.IsNullOrEmpty(txt))
         {
@@ -1662,18 +1731,31 @@ public sealed class MeldClientController : IDisposable
         }
     }
 
+    public string? MaterializeClipboardTempPngOnDemand(ClipboardContent? content, string prefix = "Clip")
+    {
+        if (content?.PngBytes is not { Length: > 0 }) return null;
+        try
+        {
+            Directory.CreateDirectory(ClipboardTempDir);
+            string hashTag = content.Sha256Hex.Length >= 16 ? content.Sha256Hex[..16] : Guid.NewGuid().ToString("N")[..16];
+            string pngPath = Path.Combine(ClipboardTempDir, $"{prefix}_{hashTag}.png");
+            if (!File.Exists(pngPath) || new FileInfo(pngPath).Length != content.PngBytes.Length)
+            {
+                File.WriteAllBytes(pngPath, content.PngBytes);
+            }
+            return pngPath;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public void CopyDeviceSnapshotToWindowsClipboard(DeviceClipboardSnapshot snapshot)
     {
         if (snapshot.ImageBitmap != null)
         {
-            string? pngPath = snapshot.TempPngPath;
-            if (string.IsNullOrEmpty(pngPath) && snapshot.Content.PngBytes is { Length: > 0 })
-            {
-                Directory.CreateDirectory(ClipboardTempDir);
-                pngPath = Path.Combine(ClipboardTempDir, $"Clip_{snapshot.Content.Sha256Hex[..Math.Min(16, snapshot.Content.Sha256Hex.Length)]}.png");
-                File.WriteAllBytes(pngPath, snapshot.Content.PngBytes);
-            }
-            WriteSnapshotToWindowsClipboard(snapshot.ImageBitmap, pngPath, null);
+            WriteSnapshotToWindowsClipboard(snapshot.ImageBitmap, snapshot.Content.PngBytes, null);
         }
         else if (!string.IsNullOrEmpty(snapshot.Content.Text))
         {
@@ -1681,7 +1763,7 @@ public sealed class MeldClientController : IDisposable
         }
     }
 
-    private void WriteSnapshotToWindowsClipboard(BitmapSource? bmp, string? pngPath, string? text)
+    private void WriteSnapshotToWindowsClipboard(BitmapSource? bmp, byte[]? pngBytes, string? text)
     {
         Application.Current?.Dispatcher.BeginInvoke(() =>
         {
@@ -1691,10 +1773,9 @@ public sealed class MeldClientController : IDisposable
                 {
                     var dataObj = new DataObject();
                     dataObj.SetImage(bmp);
-                    if (!string.IsNullOrEmpty(pngPath) && File.Exists(pngPath))
+                    if (pngBytes is { Length: > 0 })
                     {
-                        var dropList = new StringCollection { pngPath };
-                        dataObj.SetFileDropList(dropList);
+                        dataObj.SetData("PNG", new MemoryStream(pngBytes, writable: false), autoConvert: false);
                     }
                     Clipboard.SetDataObject(dataObj, true);
                     ClipboardLedger.RecordWrite(NativeMethods.GetClipboardSequenceNumber());
@@ -1752,9 +1833,19 @@ public sealed class MeldClientController : IDisposable
 
             bool hasManagedSink = _videoSinks.TryGetValue((serial, displayId), out var managedSink);
             bool hasRawSink = _rawVideoSinks.TryGetValue((serial, displayId), out var rawSink);
+            bool hasAnyActiveSink = hasRawSink || hasManagedSink;
 
-            // Zero-copy fast path: only allocate managed byte[] when caching SPS/PPS/IDR or feeding a managed test sink
-            if (isConfig || isKeyframe || hasManagedSink)
+            if (hasAnyActiveSink && isKeyframe)
+            {
+                // Drop any pre-bind IDR buffer so multi-megabyte keyframes never sit idle in RAM!
+                _cachedKeyframes.TryRemove((serial, displayId), out _);
+            }
+
+            // Cap cached SPS/PPS configs strictly < 4 KB, and only buffer a pre-bind IDR (< 512 KB) when no sink is attached yet.
+            bool shouldCacheConfig = isConfig && nalLen > 0 && nalLen <= 4096;
+            bool shouldCachePreBindKeyframe = isKeyframe && !hasAnyActiveSink && nalLen > 0 && nalLen <= 512 * 1024;
+
+            if (shouldCacheConfig || shouldCachePreBindKeyframe || hasManagedSink)
             {
                 byte[] nal = new byte[nalLen];
                 Marshal.Copy(nalPtr, nal, 0, nalLen);
@@ -1768,8 +1859,8 @@ public sealed class MeldClientController : IDisposable
                     Height = height,
                     NalBytes = nal
                 };
-                if (isConfig) _cachedSpsPps[(serial, displayId)] = pkt;
-                else if (isKeyframe) _cachedKeyframes[(serial, displayId)] = pkt;
+                if (shouldCacheConfig) _cachedSpsPps[(serial, displayId)] = pkt;
+                else if (shouldCachePreBindKeyframe) _cachedKeyframes[(serial, displayId)] = pkt;
 
                 if (hasManagedSink && managedSink != null)
                 {
@@ -2041,6 +2132,7 @@ public sealed class MeldClientController : IDisposable
 
     public void Dispose()
     {
+        MeldPreferences.Instance.FlushIfDirty();
         _controlChannel.Writer.TryComplete();
         try
         {

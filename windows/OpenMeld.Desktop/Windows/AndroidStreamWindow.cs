@@ -47,6 +47,7 @@ public sealed class AndroidStreamWindow : Window
     private int _displayId;
     private readonly bool _isMeldVirtualApp;
     private string? _packageName;
+    private int _userId;
     private string _friendlyAppLabel;
     private ImageSource? _appIcon;
     private readonly int _fusionSlot;
@@ -106,9 +107,10 @@ public sealed class AndroidStreamWindow : Window
     private bool _caretDarkAppearance = true;
     private bool _imeBridgeEnabled = true;
 
-    // Coalesced frame_ack flow control
+    // Coalesced frame_ack flow control (0 timer ticks/sec when screen is static!)
     private ulong _cumulativeVideoBytes;
     private ulong _lastAckedVideoBytes;
+    private int _frameAckArmed;
     private readonly DispatcherTimer _frameAckTimer;
 
     // Fullscreen state (F11)
@@ -151,7 +153,8 @@ public sealed class AndroidStreamWindow : Window
     private Button? _railAudioBtn;
     private Button? _railMoreBtn;
 
-    public string AppKey => $"{_serial}/{_packageName ?? "main"}";
+    public int UserId => _userId;
+    public string AppKey => WorkProfileAppIdentity.FusionAppKey(_serial, _packageName, _userId);
 
     public AndroidStreamWindow(
         string serial,
@@ -162,12 +165,14 @@ public sealed class AndroidStreamWindow : Window
         ImageSource? appIcon = null,
         int? explicitSlot = null,
         bool autoRequestOpenOnLoaded = false,
-        Window? placeBesideWindow = null)
+        Window? placeBesideWindow = null,
+        int userId = 0)
     {
         _serial = serial;
         _displayId = initialDisplayId;
         _isMeldVirtualApp = isMeldVirtualApp;
         _packageName = packageName;
+        _userId = Math.Max(0, userId);
         _friendlyAppLabel = ExtractFriendlyAppTitle(title, packageName);
         _appIcon = appIcon;
         _autoRequestOpenOnLoaded = autoRequestOpenOnLoaded;
@@ -179,7 +184,7 @@ public sealed class AndroidStreamWindow : Window
         _fusionSlot = Math.Max(1, nextSlot);
 
         Title = title;
-        if (appIcon != null) Icon = appIcon;
+        Icon = appIcon ?? FluentTheme.BrandAppIconImageSource;
 
         WindowStyle = WindowStyle.SingleBorderWindow;
         ResizeMode = ResizeMode.CanResize;
@@ -628,9 +633,10 @@ public sealed class AndroidStreamWindow : Window
         _smoothResizeAnimTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(15) };
         _smoothResizeAnimTimer.Tick += OnSmoothResizeAnimTick;
 
+        // Note: Do NOT start _frameAckTimer here! It arms on-demand when OnRawVideoFrame receives packets
+        // and stops automatically in FlushCoalescedFrameAck when the Android screen is static (0 idle CPU wakeups/sec).
         _frameAckTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
         _frameAckTimer.Tick += (_, _) => FlushCoalescedFrameAck();
-        _frameAckTimer.Start();
 
         SizeChanged += (_, _) =>
         {
@@ -656,7 +662,7 @@ public sealed class AndroidStreamWindow : Window
 
         Loaded += (_, _) =>
         {
-            MeldClientController.Instance.RegisterOpenMirrorWindow(this, _serial, _isMeldVirtualApp, _packageName);
+            MeldClientController.Instance.RegisterOpenMirrorWindow(this, _serial, _isMeldVirtualApp, _packageName, _userId);
             PlaceWindowInitially();
             UpdateLayout();
             UpdatePhoneRoundedStageMask();
@@ -745,10 +751,7 @@ public sealed class AndroidStreamWindow : Window
         }
         else
         {
-            _headerIconHost.Child = FluentTheme.Icon(
-                _isMeldVirtualApp ? FluentIconKind.WindowFusion : FluentIconKind.Phone,
-                14.0,
-                FluentTheme.AccentBrush);
+            _headerIconHost.Child = FluentTheme.CreateBrandLogoElement(18.0);
         }
     }
 
@@ -1007,11 +1010,14 @@ public sealed class AndroidStreamWindow : Window
 
         if (_isMeldVirtualApp && !string.IsNullOrEmpty(_packageName))
         {
+            string resolvedProfName = "";
             foreach (var app in MeldClientController.Instance.GetCachedApps(_serial))
             {
                 string? p = app?["package_name"]?.GetValue<string>();
-                if (string.Equals(p, _packageName, StringComparison.Ordinal))
+                var (uid, isWork, profName) = WorkProfileAppIdentity.ReadFromJson(app);
+                if (string.Equals(p, _packageName, StringComparison.Ordinal) && uid == _userId)
                 {
+                    if (isWork) resolvedProfName = profName;
                     string? lbl = app?["label"]?.GetValue<string>();
                     if (!string.IsNullOrWhiteSpace(lbl))
                     {
@@ -1020,7 +1026,7 @@ public sealed class AndroidStreamWindow : Window
                     if (_appIcon == null)
                     {
                         string? b64 = app?["icon_png_b64"]?.GetValue<string>();
-                        _appIcon = MeldClientController.Instance.GetOrDecodeAppIcon(_packageName, b64);
+                        _appIcon = MeldClientController.Instance.GetOrDecodeAppIcon(_serial, _packageName, b64, _userId);
                         if (_appIcon != null)
                         {
                             Icon = _appIcon;
@@ -1030,7 +1036,10 @@ public sealed class AndroidStreamWindow : Window
                     break;
                 }
             }
-            Title = $"{_friendlyAppLabel} — {devName}";
+            string displayTitle = (_userId > 0 && !string.IsNullOrEmpty(resolvedProfName) && !_friendlyAppLabel.Contains(resolvedProfName, StringComparison.Ordinal))
+                ? $"{_friendlyAppLabel} ({resolvedProfName})"
+                : _friendlyAppLabel;
+            Title = $"{displayTitle} — {devName}";
             _titleTextBlock.Text = Title;
         }
         else if (!_isMeldVirtualApp)
@@ -1115,7 +1124,8 @@ public sealed class AndroidStreamWindow : Window
                 fg.Value.PackageName,
                 fg.Value.Label,
                 icon: null,
-                besideWindow: this);
+                besideWindow: this,
+                userId: fg.Value.UserId);
             ShowSurfaceHud($"已剥离「{fg.Value.Label}」至独立融合窗口");
             return;
         }
@@ -1125,15 +1135,15 @@ public sealed class AndroidStreamWindow : Window
 
     private void OpenInWindowAppSwitcher(bool defaultOpenNewWindow)
     {
-        var dlg = new AppListWindow(_serial, defaultOpenNewWindow, (pkg, label, icon, openNew) =>
+        var dlg = new AppListWindow(_serial, defaultOpenNewWindow, (pkg, label, icon, openNew, uid) =>
         {
             if (openNew || !_isMeldVirtualApp)
             {
-                MeldClientController.Instance.RequestOpenFusionApp(_serial, pkg, label, icon, besideWindow: this);
+                MeldClientController.Instance.RequestOpenFusionApp(_serial, pkg, label, icon, besideWindow: this, userId: uid);
             }
             else
             {
-                SwitchCurrentFusionApp(pkg, label, icon);
+                SwitchCurrentFusionApp(pkg, label, icon, uid);
             }
         })
         {
@@ -1143,19 +1153,21 @@ public sealed class AndroidStreamWindow : Window
         _streamHost.FocusNativeSurface();
     }
 
-    private void SwitchCurrentFusionApp(string newPkg, string newLabel, ImageSource? newIcon)
+    private void SwitchCurrentFusionApp(string newPkg, string newLabel, ImageSource? newIcon, int newUserId = 0)
     {
         _packageName = newPkg;
+        _userId = Math.Max(0, newUserId);
         _friendlyAppLabel = newLabel;
         _appIcon = newIcon;
-        if (newIcon != null) Icon = newIcon;
+        Icon = newIcon ?? FluentTheme.BrandAppIconImageSource;
         RefreshHeaderIconVisual();
-        MeldClientController.Instance.UpdateOpenMirrorWindowPackage(this, _serial, newPkg);
+        MeldClientController.Instance.UpdateOpenMirrorWindowPackage(this, _serial, newPkg, _userId);
 
         string fallbackModel = MeldClientController.Instance.GetDeviceInfo(_serial)?.Model ?? _serial;
         string devName = MeldPreferences.Instance.GetDeviceDisplayName(_serial, fallbackModel);
-        Title = $"{newLabel} — {devName}";
+        Title = _userId > 0 ? $"{newLabel} (工作资料) — {devName}" : $"{newLabel} — {devName}";
         _titleTextBlock.Text = Title;
+        RefreshDynamicWindowIdentity();
 
         _zoom = MeldPreferences.Instance.GetFusionZoom(AppKey);
         _gameProfile = MeldPreferences.Instance.GetGameControlsProfile(AppKey);
@@ -1192,6 +1204,7 @@ public sealed class AndroidStreamWindow : Window
         {
             type = "open_meld_app_display",
             package_name = targetPkg,
+            user_id = _userId,
             width = vp.Width,
             height = vp.Height,
             dpi = vp.DensityDpi,
@@ -1377,12 +1390,13 @@ public sealed class AndroidStreamWindow : Window
             {
                 string capturedPkg = _packageName!;
                 string capturedLbl = _friendlyAppLabel;
+                int capturedUid = _userId;
                 var mDesktopLnk = new MenuItem { Header = $"添加「{capturedLbl}」快捷方式到桌面" };
                 mDesktopLnk.Click += (_, _) =>
                 {
                     _ = Task.Run(() =>
                     {
-                        bool ok = MeldClientController.Instance.CreateDesktopAppShortcut(_serial, capturedPkg, capturedLbl);
+                        bool ok = MeldClientController.Instance.CreateDesktopAppShortcut(_serial, capturedPkg, capturedLbl, capturedUid);
                         Dispatcher.BeginInvoke(() => ShowSurfaceHud(ok ? $"已在桌面创建「{capturedLbl}」快捷方式" : "创建桌面快捷方式失败"));
                     });
                 };
@@ -1681,6 +1695,7 @@ public sealed class AndroidStreamWindow : Window
             {
                 type = "open_meld_app_display",
                 package_name = _packageName,
+                user_id = _userId,
                 width = vp.Width,
                 height = vp.Height,
                 dpi = vp.DensityDpi,
@@ -1875,23 +1890,37 @@ public sealed class AndroidStreamWindow : Window
         {
             MeldClientController.Instance.UnregisterVideoSink(_serial, _displayId);
         }
+        _frameAckTimer.Stop();
+        Interlocked.Exchange(ref _frameAckArmed, 0);
         _displayId = displayId;
-        _cumulativeVideoBytes = 0;
-        _lastAckedVideoBytes = 0;
+        Interlocked.Exchange(ref _cumulativeVideoBytes, 0);
+        Interlocked.Exchange(ref _lastAckedVideoBytes, 0);
         MeldClientController.Instance.RegisterRawVideoSink(_serial, _displayId, OnRawVideoFrame);
     }
 
     private unsafe void OnRawVideoFrame(IntPtr nalPtr, int nalLen, long ptsUs, int width, int height, bool isKeyframe, bool isConfig)
     {
         if (nalPtr == IntPtr.Zero || nalLen <= 0) return;
-        if (isConfig)
+        if (isConfig && nalLen <= 4096)
         {
             byte[] cfgCopy = new byte[nalLen];
             Marshal.Copy(nalPtr, cfgCopy, 0, nalLen);
             _cachedSpsPps = cfgCopy;
         }
 
-        Interlocked.Add(ref _cumulativeVideoBytes, (ulong)nalLen);
+        ulong newTotal = Interlocked.Add(ref _cumulativeVideoBytes, (ulong)nalLen);
+        if (newTotal > Interlocked.Read(ref _lastAckedVideoBytes)
+            && Interlocked.CompareExchange(ref _frameAckArmed, 1, 0) == 0)
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_displayId >= 0 && !_frameAckTimer.IsEnabled)
+                {
+                    _frameAckTimer.Start();
+                }
+            });
+        }
+
         if (_isRecording)
         {
             lock (_recLock)
@@ -1904,17 +1933,35 @@ public sealed class AndroidStreamWindow : Window
 
     private void FlushCoalescedFrameAck()
     {
-        if (_displayId < 0) return;
-        ulong current = Interlocked.Read(ref _cumulativeVideoBytes);
-        if (current > _lastAckedVideoBytes)
+        if (_displayId < 0)
         {
-            _lastAckedVideoBytes = current;
+            _frameAckTimer.Stop();
+            Interlocked.Exchange(ref _frameAckArmed, 0);
+            return;
+        }
+
+        ulong current = Interlocked.Read(ref _cumulativeVideoBytes);
+        ulong lastAcked = Interlocked.Read(ref _lastAckedVideoBytes);
+        if (current > lastAcked)
+        {
+            Interlocked.Exchange(ref _lastAckedVideoBytes, current);
             MeldClientController.Instance.SendControl(_serial, new
             {
                 type = "frame_ack",
                 display_id = _displayId,
                 cumulative_bytes = current
             });
+        }
+        else
+        {
+            // Screen is static (0 new bytes in 45ms window) -> stop timer completely for 0 idle CPU wakeups/sec!
+            _frameAckTimer.Stop();
+            Interlocked.Exchange(ref _frameAckArmed, 0);
+            if (Interlocked.Read(ref _cumulativeVideoBytes) > Interlocked.Read(ref _lastAckedVideoBytes)
+                && Interlocked.CompareExchange(ref _frameAckArmed, 1, 0) == 0)
+            {
+                _frameAckTimer.Start();
+            }
         }
     }
 
@@ -2517,17 +2564,18 @@ public sealed class AndroidStreamWindow : Window
         if (type == "display_opened")
         {
             string? openedPkg = node["package_name"]?.GetValue<string>();
+            int openedUserId = Math.Max(0, node["user_id"]?.GetValue<int>() ?? 0);
             int id = node["display_id"]?.GetValue<int>() ?? 0;
             int w = node["width"]?.GetValue<int>() ?? 0;
             int h = node["height"]?.GetValue<int>() ?? 0;
             int openedDpi = node["dpi"]?.GetValue<int>() ?? 0;
 
-            if (_isMeldVirtualApp && _displayId < 0 && openedPkg == _packageName)
+            if (_isMeldVirtualApp && _displayId < 0 && openedPkg == _packageName && openedUserId == _userId)
             {
                 BindDisplayId(id);
                 if (!string.IsNullOrEmpty(_packageName))
                 {
-                    _launchRecovery.BeginLaunch(id, _packageName);
+                    _launchRecovery.BeginLaunch(id, _packageName, _userId);
                 }
                 Dispatcher.BeginInvoke(() =>
                 {
@@ -2558,8 +2606,9 @@ public sealed class AndroidStreamWindow : Window
 
             string rawState = node["state"]?.GetValue<string>() ?? "";
             string? taskPkg = node["package_name"]?.GetValue<string>();
+            int taskUid = node["user_id"] != null ? Math.Max(0, node["user_id"]!.GetValue<int>()) : -1;
             var parsedState = FusionLaunchRecovery.ParseTaskState(rawState);
-            var ev = _launchRecovery.OnDisplayTaskState(id, parsedState, taskPkg, DateTimeOffset.UtcNow);
+            var ev = _launchRecovery.OnDisplayTaskState(id, parsedState, taskPkg, DateTimeOffset.UtcNow, taskUid);
 
             if (ev == FusionLaunchEvent.Confirmed || parsedState == MirrorDisplayTask.App)
             {

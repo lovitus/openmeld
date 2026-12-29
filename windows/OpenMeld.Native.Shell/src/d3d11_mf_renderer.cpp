@@ -6,6 +6,7 @@
 #include <d3d11_1.h>
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include <dxgi1_5.h>
 #include <d3dcompiler.h>
 #include <mfapi.h>
@@ -895,13 +896,16 @@ struct OmStreamSurface {
     ComPtr<IMFSample> swOutputSample;
     DWORD outSampleSize = 0;
 
-    // Pre-allocated ring pool of reusable IMFSample + IMFMediaBuffer slots (zero per-frame heap allocation)
+    // Lazy ring pool of reusable IMFSample + IMFMediaBuffer slots:
+    // 0 bytes until first use, 128 KiB initial compressed-NAL allocation, grown on demand, capped at 512 KiB retained per slot.
     struct ReusableInputSlot {
         ComPtr<IMFSample> sample;
         ComPtr<IMFMediaBuffer> buffer;
         uint32_t capacity = 0;
     };
     static constexpr size_t kInputPoolSize = 8u;
+    static constexpr uint32_t kInputSlotInitialCapBytes  = 128u * 1024u;
+    static constexpr uint32_t kInputSlotMaxRetainedBytes = 512u * 1024u;
     std::array<ReusableInputSlot, kInputPoolSize> inputPool{};
     size_t inputPoolCursor = 0;
 
@@ -1096,10 +1100,68 @@ struct OmStreamSurface {
     }
 
     void SetHoldPresentation(bool hold) noexcept {
-        holdPresentation.store(hold, std::memory_order_release);
-        if (!hold) {
+        bool wasHeld = holdPresentation.exchange(hold, std::memory_order_acq_rel);
+        if (wasHeld && !hold) {
             RequestPresent();
         }
+    }
+
+    void ReleaseFallbackResourcesLocked() {
+        fallbackBgraSrv.Reset();
+        fallbackBgraTex.Reset();
+        if (!fallbackBgra.empty() || fallbackBgra.capacity() > 0u) {
+            std::vector<uint8_t>().swap(fallbackBgra);
+        }
+    }
+
+    void TrimDxgiDeviceLocked() {
+        if (context) {
+            context->Flush();
+        }
+        if (device) {
+            ComPtr<IDXGIDevice3> dxgiDev3;
+            if (SUCCEEDED(device.As(&dxgiDev3)) && dxgiDev3) {
+                dxgiDev3->Trim();
+            }
+        }
+    }
+
+    void ShutdownAndTrimGpuResources() {
+        std::lock_guard<std::recursive_mutex> lk(mtx);
+        if (decoder) {
+            decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            decoder->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            decoder.Reset();
+        }
+        dxgiDeviceManager.Reset();
+        dxgiResetToken = 0;
+        swOutputSample.Reset();
+        for (auto& slot : inputPool) {
+            slot.sample.Reset();
+            slot.buffer.Reset();
+            slot.capacity = 0;
+        }
+        std::vector<uint8_t>().swap(cachedSps);
+        std::vector<uint8_t>().swap(cachedPps);
+
+        ReleasePictureSurfaceLocked();
+        ReleaseFallbackResourcesLocked();
+        rtv.Reset();
+        sampler.Reset();
+        ps.Reset();
+        vs.Reset();
+        swapChain.Reset();
+        videoContext1.Reset();
+        videoContext.Reset();
+        videoDevice.Reset();
+
+        if (context) {
+            context->ClearState();
+            context->Flush();
+        }
+        TrimDxgiDeviceLocked();
+        context.Reset();
+        device.Reset();
     }
 
     void ShutdownPresentThread() {
@@ -1491,6 +1553,11 @@ struct OmStreamSurface {
                         bgColor.RGBA.A = 1.0f;
                         videoContext->VideoProcessorSetOutputBackgroundColor(videoProcessor.Get(), FALSE, &bgColor);
 
+                        // Guarantee 0 bytes in WARP software fallback buffers whenever hardware VideoProcessor is active
+                        ReleaseFallbackResourcesLocked();
+                        if (isHardwareDecoder) {
+                            swOutputSample.Reset();
+                        }
                         RebuildSwapChainViewsLocked();
                         return true;
                     }
@@ -1685,8 +1752,14 @@ struct OmStreamSurface {
                 uint32_t absStride = static_cast<uint32_t>(std::abs(nv12Stride));
                 outSampleSize = (std::max)(osi.cbSize, static_cast<DWORD>(absStride * planeH * 3u / 2u));
 
+                EnsurePictureSurfaceLocked();
+
+                // Guarantee swOutputSample and fallbackBgra allocate 0 bytes whenever hardware D3D11VA + VideoProcessor is active
                 swOutputSample.Reset();
-                if (!isHardwareDecoder && !(osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)) {
+                if (isHardwareDecoder && useVideoProcessor) {
+                    ReleaseFallbackResourcesLocked();
+                } else if (!isHardwareDecoder
+                           && (osi.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) == 0u) {
                     ComPtr<IMFMediaBuffer> buf2d;
                     if (SUCCEEDED(MFCreate2DMediaBuffer(planeW, planeH, kNv12FourCC, FALSE, &buf2d)) && buf2d) {
                         ComPtr<IMFSample> samp;
@@ -1696,8 +1769,6 @@ struct OmStreamSurface {
                         }
                     }
                 }
-
-                EnsurePictureSurfaceLocked();
 
                 if (hasReceivedBitstream && visibleW > 0 && visibleH > 0
                     && (visibleW != lastReportedW || visibleH != lastReportedH)) {
@@ -1901,10 +1972,19 @@ struct OmStreamSurface {
         ReusableInputSlot& slot = inputPool[inputPoolCursor];
         inputPoolCursor = (inputPoolCursor + 1u) % kInputPoolSize;
 
-        if (!slot.sample || !slot.buffer || slot.capacity < totalLen) {
+        if (!slot.sample || !slot.buffer || slot.capacity < totalLen
+            || (slot.capacity > kInputSlotMaxRetainedBytes && totalLen <= kInputSlotMaxRetainedBytes)) {
             slot.sample.Reset();
             slot.buffer.Reset();
-            uint32_t newCap = (std::max)(totalLen * 2u, 262144u);
+            slot.capacity = 0;
+
+            uint32_t newCap = kInputSlotInitialCapBytes;
+            if (totalLen > kInputSlotMaxRetainedBytes) {
+                newCap = totalLen; // Oversized IDR: allocate exact size & release immediately after decode turn
+            } else if (totalLen > kInputSlotInitialCapBytes) {
+                newCap = (std::min)(kInputSlotMaxRetainedBytes, (totalLen + 16383u) & ~16383u);
+            }
+
             if (FAILED(MFCreateMemoryBuffer(newCap, &slot.buffer)) || !slot.buffer) return -1;
             if (FAILED(MFCreateSample(&slot.sample)) || !slot.sample) {
                 slot.buffer.Reset();
@@ -1917,6 +1997,17 @@ struct OmStreamSurface {
             }
             slot.capacity = newCap;
         }
+
+        struct OversizedSlotTrimGuard {
+            ReusableInputSlot& s;
+            ~OversizedSlotTrimGuard() {
+                if (s.capacity > kInputSlotMaxRetainedBytes) {
+                    s.sample.Reset();
+                    s.buffer.Reset();
+                    s.capacity = 0;
+                }
+            }
+        } trimGuard{ slot };
 
         BYTE* dst = nullptr;
         if (FAILED(slot.buffer->Lock(&dst, nullptr, nullptr)) || !dst) return -1;
@@ -2042,7 +2133,8 @@ struct OmStreamSurface {
                 if (swOutputSample) {
                     odb.pSample = swOutputSample.Get();
                 } else {
-                    DWORD allocSz = (std::max)(outSampleSize, static_cast<DWORD>(2560u * 1600u * 3u / 2u));
+                    DWORD fallbackPlaneBytes = static_cast<DWORD>((std::max)(1u, planeW) * (std::max)(1u, planeH) * 3u / 2u);
+                    DWORD allocSz = (std::max)(outSampleSize, fallbackPlaneBytes);
                     ComPtr<IMFMediaBuffer> outBuf;
                     if (FAILED(MFCreateMemoryBuffer(allocSz, &outBuf))) break;
                     MFCreateSample(&callerSample);
@@ -2413,6 +2505,10 @@ struct OmStreamSurface {
                 std::memcpy(outBgra + static_cast<size_t>(y) * rowBytes, srcBytes + static_cast<size_t>(y) * mapped.RowPitch, rowBytes);
             }
             context->Unmap(stageTex.Get(), 0u);
+            stageTex.Reset();
+            capView.Reset();
+            rtTex.Reset();
+            TrimDxgiDeviceLocked();
             return static_cast<int>(needed);
         }
 
@@ -2522,6 +2618,9 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (w > 16 && h > 16) surf->ResizeViewport(w, h);
             }
             return 0;
+
+        case WM_ERASEBKGND:
+            return 1;
 
         case WM_PAINT:
             if (surf) {
@@ -3352,6 +3451,7 @@ OM_API void om_surface_destroy(void* handle) {
     auto* s = static_cast<OmStreamSurface*>(handle);
     s->eventCb = nullptr;
     s->ShutdownPresentThread();
+    s->ShutdownAndTrimGpuResources();
     if (s->hwnd) {
         KillTimer(s->hwnd, kTimerLongPress);
         KillTimer(s->hwnd, kTimerPinchEnd);

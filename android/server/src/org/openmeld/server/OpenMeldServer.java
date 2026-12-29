@@ -7,9 +7,12 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
+import android.os.UserHandle;
 import android.view.KeyEvent;
 
 import org.json.JSONObject;
@@ -58,6 +61,7 @@ public final class OpenMeldServer {
     private static final int IPTOS_LOWDELAY = 0x10;
 
     private final Context systemContext;
+    private final PowerManager powerManager;
     private final DisplaySessionManager displayManager;
     private final InputAndCallBridge inputAndCall;
     private final AudioCaptureEngine audioEngine;
@@ -94,6 +98,7 @@ public final class OpenMeldServer {
 
     private final Map<Integer, PendingResizeRequest> pendingResizesByDisplay = new ConcurrentHashMap<>();
     private final List<WireProtocol.Writer> desktopClients = new CopyOnWriteArrayList<>();
+    private final Object handoffWakeLock = new Object();
     private final Set<Integer> helperBoundImeDisplays = ConcurrentHashMap.newKeySet();
     private final Map<Integer, float[]> activeDragCatchersByDisplay = new ConcurrentHashMap<>();
     private volatile WireProtocol.Writer helperClient = null;
@@ -161,10 +166,20 @@ public final class OpenMeldServer {
 
     public OpenMeldServer(Context systemContext, String preRecoveredUserIme) {
         this.systemContext = systemContext;
+        PowerManager pm = null;
+        if (systemContext != null) {
+            try { pm = (PowerManager) systemContext.getSystemService(Context.POWER_SERVICE); } catch (Throwable ignored) {}
+        }
+        this.powerManager = pm;
         if (preRecoveredUserIme != null && !preRecoveredUserIme.isEmpty() && !MELD_IME_ID.equals(preRecoveredUserIme)) {
             this.savedUserIme = preRecoveredUserIme;
         }
         this.displayManager = new DisplaySessionManager(systemContext);
+        this.displayManager.setTaskStackWakeListener(() -> {
+            synchronized (handoffWakeLock) {
+                handoffWakeLock.notifyAll();
+            }
+        });
         this.inputAndCall = new InputAndCallBridge(systemContext, displayManager);
         this.audioEngine = new AudioCaptureEngine(systemContext);
         this.fileEngine = new FileAndPackageEngine(systemContext);
@@ -352,32 +367,45 @@ public final class OpenMeldServer {
         tcpAccept.setDaemon(true);
         tcpAccept.start();
 
-        // 4. Lightweight In-Process Foreground App Handoff + IME Lease Heartbeat Watcher (ZERO shell/dumpsys forks!)
+        // 4. Event-Driven / Calm Foreground App Handoff Watcher:
+        //    ZERO periodic lease disk writes (0 bytes/hour), parked at 0.00% CPU when disconnected,
+        //    and skips top-task queries completely whenever screen is off & Display 0 has no active stream!
         Thread handoffAndLeaseWatcher = new Thread(() -> {
-            String prevTop = "";
-            long lastLeaseRefreshMs = 0L;
+            String prevTopSig = "";
             while (true) {
                 try {
-                    Thread.sleep(2000L);
-                    if (desktopClients.isEmpty()) continue;
-
-                    long now = SystemClock.uptimeMillis();
-                    if (imeBridgeEnabled && savedUserIme != null && !savedUserIme.isEmpty()
-                            && (now - lastLeaseRefreshMs >= 6000L)) {
-                        lastLeaseRefreshMs = now;
-                        ImeWatchdogMain.acquireOrRefreshLease(savedUserIme, false);
+                    synchronized (handoffWakeLock) {
+                        while (desktopClients.isEmpty()) {
+                            handoffWakeLock.wait();
+                        }
                     }
 
-                    String top = queryTopPackageInProcess();
-                    if (!top.isEmpty() && !top.equals(prevTop)) {
-                        prevTop = top;
-                        displayManager.notifyForegroundPackageChanged();
-                        JSONObject ev = new JSONObject();
-                        ev.put("type", "foreground_app_changed");
-                        ev.put("display_id", 0);
-                        ev.put("package_name", top);
-                        ev.put("label", top);
-                        broadcastToDesktops(ev);
+                    boolean isInteractive = true;
+                    if (powerManager != null) {
+                        try { isInteractive = powerManager.isInteractive(); } catch (Throwable ignored) {}
+                    }
+                    if (!desktopClients.isEmpty() && (isInteractive || displayManager.hasActiveStream(0))) {
+                        TopTaskInfo top = queryTopTaskInProcess();
+                        if (top != null && !top.packageName.isEmpty()) {
+                            String sig = top.packageName + "#" + top.userId;
+                            if (!sig.equals(prevTopSig)) {
+                                prevTopSig = sig;
+                                displayManager.notifyForegroundPackageChanged();
+                                JSONObject ev = new JSONObject();
+                                ev.put("type", "foreground_app_changed");
+                                ev.put("display_id", 0);
+                                ev.put("package_name", top.packageName);
+                                ev.put("label", top.packageName);
+                                ev.put("user_id", top.userId);
+                                broadcastToDesktops(ev);
+                            }
+                        }
+                    }
+
+                    synchronized (handoffWakeLock) {
+                        if (!desktopClients.isEmpty()) {
+                            handoffWakeLock.wait(5000L);
+                        }
                     }
                 } catch (Exception ignored) {
                 }
@@ -423,17 +451,29 @@ public final class OpenMeldServer {
         }
     }
 
+    private static final class TopTaskInfo {
+        final String packageName;
+        final int userId;
+
+        TopTaskInfo(String packageName, int userId) {
+            this.packageName = packageName;
+            this.userId = Math.max(0, userId);
+        }
+    }
+
     private static volatile Method cachedAtmGetInstance;
     private static volatile Method cachedAtmGetTasks;
     private static volatile Field cachedTaskDisplayIdField;
     private static volatile Field cachedTaskTopActivityField;
     private static volatile Field cachedTaskVisibleField;
+    private static volatile Field cachedTaskUserIdField;
+    private static volatile Field cachedTaskEffectiveUidField;
 
     /**
-     * Queries Display 0's foreground package directly via `ActivityTaskManager.getInstance().getTasks(8)`
+     * Queries Display 0's foreground `(packageName, userId)` directly via `ActivityTaskManager.getInstance().getTasks(8)`
      * in <0.2ms with ZERO `/system/bin/sh` or `dumpsys activity` global lock stalls!
      */
-    private static String queryTopPackageInProcess() {
+    private static TopTaskInfo queryTopTaskInProcess() {
         try {
             if (cachedAtmGetInstance == null || cachedAtmGetTasks == null) {
                 Class<?> atmCls = Class.forName("android.app.ActivityTaskManager");
@@ -450,6 +490,8 @@ public final class OpenMeldServer {
                         cachedTaskDisplayIdField = findFieldHierarchy(tc, "displayId");
                         cachedTaskTopActivityField = findFieldHierarchy(tc, "topActivity");
                         cachedTaskVisibleField = findFieldHierarchy(tc, "isVisible");
+                        cachedTaskUserIdField = findFieldHierarchy(tc, "userId");
+                        cachedTaskEffectiveUidField = findFieldHierarchy(tc, "effectiveUid");
                     }
                     if (cachedTaskTopActivityField == null) break;
                     int dId = cachedTaskDisplayIdField != null ? cachedTaskDisplayIdField.getInt(task) : 0;
@@ -460,14 +502,20 @@ public final class OpenMeldServer {
                     if (cn instanceof ComponentName) {
                         String pkg = ((ComponentName) cn).getPackageName();
                         if (pkg != null && !pkg.isEmpty()) {
-                            return pkg;
+                            int taskUserId = 0;
+                            if (cachedTaskUserIdField != null) {
+                                taskUserId = Math.max(0, cachedTaskUserIdField.getInt(task));
+                            } else if (cachedTaskEffectiveUidField != null) {
+                                taskUserId = Math.max(0, cachedTaskEffectiveUidField.getInt(task) / 100000);
+                            }
+                            return new TopTaskInfo(pkg, taskUserId);
                         }
                     }
                 }
             }
-            return "";
+            return null;
         } catch (Throwable ignored) {
-            return "";
+            return null;
         }
     }
 
@@ -654,6 +702,9 @@ public final class OpenMeldServer {
         final WireProtocol.Writer writer = new WireProtocol.Writer(rawOut);
         final DataInputStream in = WireProtocol.wrapBufferedInput(rawIn);
         desktopClients.add(writer);
+        synchronized (handoffWakeLock) {
+            handoffWakeLock.notifyAll();
+        }
         if (imeBridgeEnabled) {
             activateCollaborativeImeIfAvailable();
         }
@@ -716,6 +767,9 @@ public final class OpenMeldServer {
         } finally {
             desktopClients.remove(writer);
             if (desktopClients.isEmpty()) {
+                synchronized (handoffWakeLock) {
+                    handoffWakeLock.notifyAll();
+                }
                 pendingResizesByDisplay.clear();
                 displayControlExecutor.execute(() -> {
                     audioEngine.stop();
@@ -786,6 +840,9 @@ public final class OpenMeldServer {
             case "set_display_night_mode":
             case "set_forwarded_insets":
             case "launch_app":
+            case "app_info":
+            case "open_app_info":
+            case "show_app_info":
                 displayControlExecutor.execute(() -> invokeControlSafely(msg, writer));
                 break;
 
@@ -885,7 +942,8 @@ public final class OpenMeldServer {
                         msg.optInt("height", 1280),
                         msg.optInt("dpi", 220),
                         msg.optInt("bitrate_bps", 6_000_000),
-                        msg.optBoolean("pins_density", false));
+                        msg.optBoolean("pins_density", false),
+                        msg.optInt("user_id", 0));
                 break;
             case "resize_virtual_display":
                 displayManager.resizeVirtualDisplay(
@@ -1077,19 +1135,39 @@ public final class OpenMeldServer {
                 break;
             case "launch_app": {
                 String pkg = msg.getString("package_name");
+                String activityOpt = optNullable(msg, "activity");
+                int userId = Math.max(0, msg.optInt("user_id", 0));
                 if (msg.optBoolean("in_meld_window", false)) {
                     displayManager.openMeldAppDisplay(
                             writer,
                             pkg,
-                            null,
+                            activityOpt,
                             msg.optInt("width", 960),
                             msg.optInt("height", 1280),
                             msg.optInt("dpi", 220),
-                            6_000_000,
-                            false);
+                            msg.optInt("bitrate_bps", 6_000_000),
+                            msg.optBoolean("pins_density", false),
+                            userId);
                 } else {
-                    displayManager.launchAppOnDisplay(pkg, null, 0);
+                    displayManager.launchAppOnDisplay(pkg, activityOpt, 0, userId);
                 }
+                break;
+            }
+            case "uninstall_app":
+            case "uninstall_package_request": {
+                String pkg = msg.optString("package_name", "");
+                int userId = Math.max(0, msg.optInt("user_id", 0));
+                handleUninstallPackage(pkg, userId);
+                break;
+            }
+            case "app_info":
+            case "open_app_info":
+            case "show_app_info": {
+                String pkg = msg.optString("package_name", "");
+                String managerPkg = optNullable(msg, "manager_package");
+                int dispId = Math.max(0, msg.optInt("display_id", 0));
+                int userId = Math.max(0, msg.optInt("user_id", 0));
+                displayManager.openAppInfoOnDisplay(pkg, managerPkg, dispId, userId);
                 break;
             }
             case "fs_list_dir_request":
@@ -1240,6 +1318,50 @@ public final class OpenMeldServer {
         }
     }
 
+    private void handleUninstallPackage(String rawPkg, int userId) {
+        if (rawPkg == null || rawPkg.isEmpty()) return;
+        StringBuilder sb = new StringBuilder(rawPkg.length());
+        for (int i = 0; i < rawPkg.length(); i++) {
+            char c = rawPkg.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '.' || c == '_') {
+                sb.append(c);
+            }
+        }
+        String pkg = sb.toString();
+        if (pkg.isEmpty()) return;
+        int safeUserId = Math.max(0, userId);
+
+        String out = WireProtocol.execShellCapture(
+                "pm uninstall --user " + safeUserId + " " + pkg + " 2>&1");
+        if (out.contains("Success")) {
+            fileEngine.invalidatePackageCache(pkg, safeUserId);
+            for (WireProtocol.Writer w : desktopClients) {
+                try {
+                    fileEngine.handleListApps(true, w);
+                } catch (Exception ignored) {
+                }
+            }
+            return;
+        }
+
+        // Fallback to native Android interactive uninstall prompt for userHandle if silent shell uninstall was blocked
+        try {
+            UserHandle uh = FileAndPackageEngine.userHandleForId(safeUserId);
+            Intent del = new Intent(Intent.ACTION_DELETE, Uri.fromParts("package", pkg, null))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .putExtra(Intent.EXTRA_USER, uh);
+            if (systemContext != null) {
+                systemContext.startActivity(del);
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        WireProtocol.execShellCapture(
+                "cmd activity start-activity --user 0 -a android.intent.action.DELETE -d package:" + pkg
+                        + " >/dev/null 2>&1 || true");
+    }
+
     private synchronized void activateCollaborativeImeIfAvailable() {
         new Thread(() -> {
             try {
@@ -1247,13 +1369,15 @@ public final class OpenMeldServer {
                 if (!current.isEmpty() && !MELD_IME_ID.equals(current) && !"null".equalsIgnoreCase(current)) {
                     savedUserIme = current;
                 }
-                if (savedUserIme != null && !savedUserIme.isEmpty()) {
-                    ImeWatchdogMain.acquireOrRefreshLease(savedUserIme);
-                }
                 String checkPkg = WireProtocol.execShellCapture("pm path " + ShellAttributionContext.HELPER_PACKAGE);
                 if (checkPkg.contains("package:")) {
-                    WireProtocol.execShellCapture(
-                            "ime enable " + MELD_IME_ID + " >/dev/null 2>&1; ime set " + MELD_IME_ID + " >/dev/null 2>&1");
+                    if (savedUserIme != null && !savedUserIme.isEmpty()) {
+                        ImeWatchdogMain.acquireLeaseOnImeSwitch(savedUserIme);
+                    }
+                    if (!MELD_IME_ID.equals(current)) {
+                        WireProtocol.execShellCapture(
+                                "ime enable " + MELD_IME_ID + " >/dev/null 2>&1; ime set " + MELD_IME_ID + " >/dev/null 2>&1");
+                    }
                 }
             } catch (Throwable ignored) {
             }

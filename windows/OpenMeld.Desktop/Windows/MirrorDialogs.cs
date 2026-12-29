@@ -17,22 +17,34 @@ namespace OpenMeld.Desktop.Windows;
 public sealed class AppListWindow : Window
 {
     private readonly string _serial;
-    private readonly Action<string, string, ImageSource?, bool> _onSelectApp;
+    private readonly Action<string, string, ImageSource?, bool, int> _onSelectApp;
     private readonly TextBox _searchBox = new();
+    private readonly Border _profileFilterHost;
+    private readonly UniformGrid _profileFilterGrid = new() { Rows = 1, Columns = 3 };
     private readonly UniformGrid _grid = new() { Columns = 4 };
     private readonly CheckBox _newWindowCheck;
+    private int _profileFilterMode; // 0 = All, 1 = Personal, 2 = Work
 
     public AppListWindow(
         string serial,
         bool defaultOpenInNewWindow,
         Action<string, string, ImageSource?, bool> onSelectApp)
+        : this(serial, defaultOpenInNewWindow, (pkg, lbl, icon, openNew, _) => onSelectApp(pkg, lbl, icon, openNew))
+    {
+    }
+
+    public AppListWindow(
+        string serial,
+        bool defaultOpenInNewWindow,
+        Action<string, string, ImageSource?, bool, int> onSelectApp)
     {
         _serial = serial;
         _onSelectApp = onSelectApp;
 
         Title = "切换或启动应用";
+        Icon = FluentTheme.BrandAppIconImageSource;
         Width = 368;
-        Height = 510;
+        Height = 520;
         MinWidth = 340;
         MinHeight = 400;
         Background = FluentTheme.CanvasBrush;
@@ -42,13 +54,28 @@ public sealed class AppListWindow : Window
         var root = new Grid { Margin = new Thickness(14) };
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
         _searchBox.TextChanged += (_, _) => PopulateApps();
         _searchBox.KeyDown += OnSearchBoxKeyDown;
-        var searchHost = FluentTheme.CreateSearchInputBox(_searchBox, "搜索要切换或新开的应用(支持拼音)...");
+        var searchHost = FluentTheme.CreateSearchInputBox(_searchBox, "搜索要切换或新开的应用(支持拼音/工作资料)...");
         Grid.SetRow(searchHost, 0);
         root.Children.Add(searchHost);
+
+        _profileFilterHost = new Border
+        {
+            Background = FluentTheme.SurfaceBrush,
+            BorderBrush = FluentTheme.BorderBrushSubtle,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(2.5),
+            Margin = new Thickness(0, 7, 0, 0),
+            Visibility = Visibility.Collapsed,
+            Child = _profileFilterGrid
+        };
+        Grid.SetRow(_profileFilterHost, 1);
+        root.Children.Add(_profileFilterHost);
 
         _newWindowCheck = new CheckBox
         {
@@ -57,7 +84,7 @@ public sealed class AppListWindow : Window
             FontSize = 11.5,
             Margin = new Thickness(2, 8, 2, 8)
         };
-        Grid.SetRow(_newWindowCheck, 1);
+        Grid.SetRow(_newWindowCheck, 2);
         root.Children.Add(_newWindowCheck);
 
         var scroll = new ScrollViewer
@@ -66,7 +93,7 @@ public sealed class AppListWindow : Window
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             Content = _grid
         };
-        Grid.SetRow(scroll, 2);
+        Grid.SetRow(scroll, 3);
         root.Children.Add(scroll);
 
         Content = root;
@@ -115,12 +142,60 @@ public sealed class AppListWindow : Window
         {
             string pkg = app?["package_name"]?.GetValue<string>() ?? "";
             string label = app?["label"]?.GetValue<string>() ?? pkg;
-            if (string.IsNullOrEmpty(pkg) || !AppSearchMatcher.Matches(label, pkg, q)) continue;
-            var bmp = MeldClientController.Instance.GetOrDecodeAppIcon(pkg, app?["icon_png_b64"]?.GetValue<string>());
-            _onSelectApp(pkg, label, bmp, _newWindowCheck.IsChecked == true);
+            var (uid, isWork, profName) = WorkProfileAppIdentity.ReadFromJson(app);
+            if (_profileFilterMode == 1 && isWork) continue;
+            if (_profileFilterMode == 2 && !isWork) continue;
+            if (string.IsNullOrEmpty(pkg) || !AppSearchMatcher.Matches(label, pkg, q, isWork, profName)) continue;
+            var bmp = MeldClientController.Instance.GetOrDecodeAppIcon(_serial, pkg, app?["icon_png_b64"]?.GetValue<string>(), uid);
+            _onSelectApp(pkg, label, bmp, _newWindowCheck.IsChecked == true, uid);
             Close();
             e.Handled = true;
             return;
+        }
+    }
+
+    private void RebuildProfileFilterPills(int personalCount, int workCount, string workProfileName)
+    {
+        if (workCount <= 0)
+        {
+            _profileFilterMode = 0;
+            _profileFilterHost.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        _profileFilterHost.Visibility = Visibility.Visible;
+        _profileFilterGrid.Children.Clear();
+        string workCaption = !string.IsNullOrWhiteSpace(workProfileName) && workProfileName != "工作资料"
+            ? $"工作 ({workProfileName}) · {workCount}"
+            : $"工作 · {workCount}";
+
+        (string Text, int Mode)[] tabs =
+        {
+            ($"全部 · {personalCount + workCount}", 0),
+            ($"个人 · {personalCount}", 1),
+            (workCaption, 2)
+        };
+
+        foreach (var (txt, mode) in tabs)
+        {
+            bool active = _profileFilterMode == mode;
+            int capturedMode = mode;
+            var btn = new Button
+            {
+                Style = FluentTheme.TryGetStyle("FluentTabButton"),
+                Content = txt,
+                FontSize = 11,
+                Padding = new Thickness(4, 4, 4, 4),
+                Background = active ? (mode == 2 ? FluentTheme.WorkBadgeBgBrush : FluentTheme.AccentBrush) : Brushes.Transparent,
+                Foreground = active ? Brushes.White : FluentTheme.TextSecondaryBrush,
+                FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal
+            };
+            btn.Click += (_, _) =>
+            {
+                _profileFilterMode = capturedMode;
+                PopulateApps();
+            };
+            _profileFilterGrid.Children.Add(btn);
         }
     }
 
@@ -129,20 +204,29 @@ public sealed class AppListWindow : Window
         _grid.Children.Clear();
         string q = _searchBox.Text.Trim();
         var apps = MeldClientController.Instance.GetCachedApps(_serial);
-        var seenPackages = new HashSet<string>(StringComparer.Ordinal);
+        var seenSlots = new HashSet<string>(StringComparer.Ordinal);
 
         var ordered = apps
             .Where(a => a != null)
             .OrderBy(a => a?["is_system"]?.GetValue<bool>() ?? false)
             .ThenBy(a => a?["label"]?.GetValue<string>() ?? "")
+            .ThenBy(a => a?["user_id"]?.GetValue<int>() ?? 0)
             .ToList();
+
+        int personalTotal = 0;
+        int workTotal = 0;
+        string detectedWorkName = "";
+        var deduplicated = new List<(JsonNode App, string Pkg, string Label, int UserId, bool IsWork, string ProfileName)>();
 
         foreach (var app in ordered)
         {
             string pkg = app?["package_name"]?.GetValue<string>() ?? "";
             string label = app?["label"]?.GetValue<string>() ?? pkg;
             bool isSys = app?["is_system"]?.GetValue<bool>() ?? false;
-            if (string.IsNullOrEmpty(pkg) || !seenPackages.Add(pkg)) continue;
+            var (uid, isWork, profName) = WorkProfileAppIdentity.ReadFromJson(app);
+            string slotKey = WorkProfileAppIdentity.AppSlotKey(pkg, uid);
+            if (string.IsNullOrEmpty(pkg) || !seenSlots.Add(slotKey)) continue;
+
             if (isSys && string.IsNullOrEmpty(q)
                 && !pkg.Contains("settings", StringComparison.OrdinalIgnoreCase)
                 && !pkg.Contains("gallery", StringComparison.OrdinalIgnoreCase)
@@ -151,15 +235,37 @@ public sealed class AppListWindow : Window
             {
                 continue;
             }
-            if (!string.IsNullOrEmpty(q) && !AppSearchMatcher.Matches(label, pkg, q))
+
+            if (isWork)
+            {
+                workTotal++;
+                if (string.IsNullOrEmpty(detectedWorkName) && !string.IsNullOrWhiteSpace(profName))
+                {
+                    detectedWorkName = profName;
+                }
+            }
+            else
+            {
+                personalTotal++;
+            }
+            deduplicated.Add((app!, pkg, label, uid, isWork, profName));
+        }
+
+        RebuildProfileFilterPills(personalTotal, workTotal, detectedWorkName);
+
+        foreach (var item in deduplicated)
+        {
+            if (_profileFilterMode == 1 && item.IsWork) continue;
+            if (_profileFilterMode == 2 && !item.IsWork) continue;
+            if (!string.IsNullOrEmpty(q) && !AppSearchMatcher.Matches(item.Label, item.Pkg, q, item.IsWork, item.ProfileName))
             {
                 continue;
             }
 
-            string? iconB64 = app?["icon_png_b64"]?.GetValue<string>();
-            var bmp = MeldClientController.Instance.GetOrDecodeAppIcon(pkg, iconB64);
+            string? iconB64 = item.App["icon_png_b64"]?.GetValue<string>();
+            var bmp = MeldClientController.Instance.GetOrDecodeAppIcon(_serial, item.Pkg, iconB64, item.UserId);
 
-            FrameworkElement iconView = bmp != null
+            FrameworkElement baseIconView = bmp != null
                 ? new Border
                 {
                     Width = 38,
@@ -178,19 +284,20 @@ public sealed class AppListWindow : Window
                     HorizontalAlignment = HorizontalAlignment.Center,
                     Child = new TextBlock
                     {
-                        Text = label.Length > 0 ? label[..1].ToUpperInvariant() : "A",
+                        Text = item.Label.Length > 0 ? item.Label[..1].ToUpperInvariant() : "A",
                         FontWeight = FontWeights.Bold,
                         Foreground = Brushes.White,
                         HorizontalAlignment = HorizontalAlignment.Center,
                         VerticalAlignment = VerticalAlignment.Center
                     }
                 };
+            FrameworkElement iconView = FluentTheme.CreateWorkProfileBadgedIcon(baseIconView, 38.0, item.IsWork, item.ProfileName);
 
             var stack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
             stack.Children.Add(iconView);
             stack.Children.Add(new TextBlock
             {
-                Text = label,
+                Text = item.Label,
                 FontSize = 10.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = FluentTheme.TextPrimaryBrush,
@@ -204,18 +311,25 @@ public sealed class AppListWindow : Window
                 Margin = new Thickness(0, 4, 0, 0)
             });
 
+            string tip = item.IsWork
+                ? $"{item.Label} [工作资料: {item.ProfileName}]\n{item.Pkg} (User {item.UserId})"
+                : $"{item.Label}\n{item.Pkg}";
+
             var tile = new Button
             {
                 Style = FluentTheme.TryGetStyle("FluentTileButton"),
                 Height = 82,
                 Margin = new Thickness(2.5),
-                ToolTip = $"{label}\n{pkg}",
+                ToolTip = tip,
                 Content = stack
             };
+            int capturedUid = item.UserId;
+            string capturedPkg = item.Pkg;
+            string capturedLabel = item.Label;
             tile.Click += (_, _) =>
             {
                 bool openNew = _newWindowCheck.IsChecked == true;
-                _onSelectApp(pkg, label, bmp, openNew);
+                _onSelectApp(capturedPkg, capturedLabel, bmp, openNew, capturedUid);
                 Close();
             };
             _grid.Children.Add(tile);
@@ -235,6 +349,7 @@ public sealed class NavigationShortcutsWindow : Window
     public NavigationShortcutsWindow()
     {
         Title = "自定义系统导航快捷键";
+        Icon = FluentTheme.BrandAppIconImageSource;
         Width = 430;
         Height = 345;
         ResizeMode = ResizeMode.NoResize;

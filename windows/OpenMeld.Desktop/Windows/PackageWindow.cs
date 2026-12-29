@@ -49,6 +49,7 @@ public sealed class PackageWindow : Window
         _preferredSerial = preferredSerial;
 
         Title = $"安装包检查器 — {Path.GetFileName(packagePath)}";
+        Icon = FluentTheme.BrandAppIconImageSource;
         Width = 720;
         Height = 560;
         MinWidth = 660;

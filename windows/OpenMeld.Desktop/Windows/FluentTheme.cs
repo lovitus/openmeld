@@ -1,9 +1,13 @@
+using System.IO;
+using System.IO.Packaging;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Markup;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
+using OpenMeld.Desktop.Services;
 
 namespace OpenMeld.Desktop.Windows;
 
@@ -75,7 +79,8 @@ public enum FluentIconKind
     ChevronRight,
     Sliders,
     Info,
-    DesktopShortcut
+    DesktopShortcut,
+    Briefcase
 }
 
 /// <summary>
@@ -98,6 +103,189 @@ public static class FluentTheme
     public static readonly SolidColorBrush TextPrimaryBrush = Freeze(new SolidColorBrush(Color.FromRgb(245, 247, 250)));
     public static readonly SolidColorBrush TextSecondaryBrush = Freeze(new SolidColorBrush(Color.FromRgb(148, 163, 184)));
     public static readonly SolidColorBrush TextMutedBrush = Freeze(new SolidColorBrush(Color.FromRgb(100, 116, 139)));
+    public static readonly SolidColorBrush WorkBadgeBgBrush = Freeze(new SolidColorBrush(Color.FromRgb(5, 150, 105)));
+    public static readonly SolidColorBrush WorkBadgeBorderBrush = Freeze(new SolidColorBrush(Color.FromRgb(110, 231, 183)));
+
+    private static ImageSource? _brandAppIconImageSource;
+
+    /// <summary>
+    /// Cached, frozen Green Penguin + 4-Pane Frosted Glass brand icon ImageSource
+    /// (pack://application:,,,/Assets/openmeld_icon_128.png, with pure-vector fallback so it NEVER fails!).
+    /// </summary>
+    public static ImageSource BrandAppIconImageSource
+    {
+        get
+        {
+            if (_brandAppIconImageSource != null) return _brandAppIconImageSource;
+            _ = PackUriHelper.UriSchemePack;
+
+            foreach (string uriStr in new[]
+            {
+                "pack://application:,,,/Assets/openmeld_icon_128.png",
+                "pack://application:,,,/OpenMeld;component/Assets/openmeld_icon_128.png"
+            })
+            {
+                try
+                {
+                    var bi = new BitmapImage();
+                    bi.BeginInit();
+                    bi.UriSource = new Uri(uriStr, UriKind.Absolute);
+                    bi.CacheOption = BitmapCacheOption.OnLoad;
+                    bi.EndInit();
+                    bi.Freeze();
+                    _brandAppIconImageSource = bi;
+                    return bi;
+                }
+                catch { }
+            }
+
+            var fallback = CreateVectorBrandDrawingImage();
+            _brandAppIconImageSource = fallback;
+            return fallback;
+        }
+    }
+
+    public static FrameworkElement CreateBrandLogoElement(double sizeDip = 20.0)
+    {
+        var img = new Image
+        {
+            Source = BrandAppIconImageSource,
+            Width = sizeDip,
+            Height = sizeDip,
+            Stretch = Stretch.Uniform,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            SnapsToDevicePixels = true
+        };
+        RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+        return img;
+    }
+
+    /// <summary>
+    /// Loads Assets/openmeld.ico for WinForms System Tray NotifyIcon via Application.GetResourceStream,
+    /// with a vector-rendered Green-Penguin-on-4-Pane-Glass fallback so the Tray icon NEVER fails!
+    /// </summary>
+    public static System.Drawing.Icon LoadBrandTrayIcon()
+    {
+        _ = PackUriHelper.UriSchemePack;
+        foreach (string uriStr in new[]
+        {
+            "pack://application:,,,/Assets/openmeld.ico",
+            "pack://application:,,,/OpenMeld;component/Assets/openmeld.ico"
+        })
+        {
+            try
+            {
+                var res = Application.GetResourceStream(new Uri(uriStr, UriKind.Absolute));
+                if (res?.Stream != null)
+                {
+                    using (res.Stream)
+                    {
+                        return new System.Drawing.Icon(res.Stream, new System.Drawing.Size(32, 32));
+                    }
+                }
+            }
+            catch { }
+        }
+
+        try
+        {
+            var rtb = new RenderTargetBitmap(32, 32, 96, 96, PixelFormats.Pbgra32);
+            var dv = new DrawingVisual();
+            using (var dc = dv.RenderOpen())
+            {
+                dc.DrawImage(CreateVectorBrandDrawingImage(), new Rect(0, 0, 32, 32));
+            }
+            rtb.Render(dv);
+            byte[] png;
+            using (var ms = new MemoryStream())
+            {
+                var enc = new PngBitmapEncoder();
+                enc.Frames.Add(BitmapFrame.Create(rtb));
+                enc.Save(ms);
+                png = ms.ToArray();
+            }
+            byte[]? icoBytes = PngIconConverter.BuildIcoFromPng(png);
+            if (icoBytes != null)
+            {
+                using var icoStream = new MemoryStream(icoBytes, writable: false);
+                return new System.Drawing.Icon(icoStream);
+            }
+        }
+        catch { }
+
+        return System.Drawing.SystemIcons.Application;
+    }
+
+    public static DrawingImage CreateVectorBrandDrawingImage()
+    {
+        var group = new DrawingGroup();
+        var paneFill = Freeze(new LinearGradientBrush(Color.FromRgb(30, 46, 68), Color.FromRgb(18, 28, 44), 45.0));
+        var panePen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromRgb(103, 232, 249))), 1.6));
+
+        // 2x2 Four-Pane Frosted Glass Squircle
+        group.Children.Add(new GeometryDrawing(paneFill, panePen, new RectangleGeometry(new Rect(2, 2, 27, 27), 7, 7)));
+        group.Children.Add(new GeometryDrawing(paneFill, panePen, new RectangleGeometry(new Rect(35, 2, 27, 27), 7, 7)));
+        group.Children.Add(new GeometryDrawing(paneFill, panePen, new RectangleGeometry(new Rect(2, 35, 27, 27), 7, 7)));
+        group.Children.Add(new GeometryDrawing(paneFill, panePen, new RectangleGeometry(new Rect(35, 35, 27, 27), 7, 7)));
+
+        // Green Penguin body, white belly, eyes, orange beak & feet
+        var greenFill = Freeze(new LinearGradientBrush(Color.FromRgb(52, 211, 153), Color.FromRgb(16, 185, 129), 90.0));
+        var orangeFill = Freeze(new SolidColorBrush(Color.FromRgb(245, 158, 11)));
+        var eyeFill = Freeze(new SolidColorBrush(Color.FromRgb(15, 23, 42)));
+
+        group.Children.Add(new GeometryDrawing(orangeFill, null, new EllipseGeometry(new Point(25, 51), 4.2, 2.4)));
+        group.Children.Add(new GeometryDrawing(orangeFill, null, new EllipseGeometry(new Point(39, 51), 4.2, 2.4)));
+        group.Children.Add(new GeometryDrawing(greenFill, null, new EllipseGeometry(new Point(17, 34), 5.0, 2.8)));
+        group.Children.Add(new GeometryDrawing(greenFill, null, new EllipseGeometry(new Point(47, 34), 5.0, 2.8)));
+        group.Children.Add(new GeometryDrawing(greenFill, null, new EllipseGeometry(new Point(32, 34), 13.5, 17.5)));
+        group.Children.Add(new GeometryDrawing(Brushes.White, null, new EllipseGeometry(new Point(32, 37), 9.2, 11.8)));
+        group.Children.Add(new GeometryDrawing(Brushes.White, null, new EllipseGeometry(new Point(27.5, 25.5), 4.2, 4.8)));
+        group.Children.Add(new GeometryDrawing(Brushes.White, null, new EllipseGeometry(new Point(36.5, 25.5), 4.2, 4.8)));
+        group.Children.Add(new GeometryDrawing(eyeFill, null, new EllipseGeometry(new Point(28, 25.5), 1.8, 2.1)));
+        group.Children.Add(new GeometryDrawing(eyeFill, null, new EllipseGeometry(new Point(36, 25.5), 1.8, 2.1)));
+        group.Children.Add(new GeometryDrawing(orangeFill, null, Geometry.Parse("M 28.5,28.5 L 35.5,28.5 L 32.0,32.5 Z")));
+
+        group.Freeze();
+        return Freeze(new DrawingImage(group));
+    }
+
+    /// <summary>
+    /// Overlays a crisp 16x16 dark-emerald rounded briefcase badge pill on bottom-right of Work Profile app icons.
+    /// </summary>
+    public static FrameworkElement CreateWorkProfileBadgedIcon(
+        FrameworkElement baseIconBox,
+        double boxSizeDip,
+        bool isWorkProfile,
+        string? profileName = null)
+    {
+        if (!isWorkProfile) return baseIconBox;
+
+        string tag = string.IsNullOrWhiteSpace(profileName) ? "工作资料" : profileName.Trim();
+        var host = new Grid
+        {
+            Width = boxSizeDip,
+            Height = boxSizeDip,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        host.Children.Add(baseIconBox);
+        host.Children.Add(new Border
+        {
+            Width = 16,
+            Height = 16,
+            CornerRadius = new CornerRadius(5),
+            Background = WorkBadgeBgBrush,
+            BorderBrush = WorkBadgeBorderBrush,
+            BorderThickness = new Thickness(1),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, -2, -2),
+            ToolTip = $"[工作资料: {tag}]",
+            Child = Icon(FluentIconKind.Briefcase, 9.5, Brushes.White)
+        });
+        return host;
+    }
 
     private static T Freeze<T>(T freezable) where T : Freezable
     {
@@ -1245,6 +1433,9 @@ public static class FluentTheme
                 false, 1.45),
             FluentIconKind.DesktopShortcut => (
                 "M 2.2,3.0 L 13.8,3.0 L 13.8,10.8 L 2.2,10.8 Z M 5.6,13.2 L 10.4,13.2 M 8,10.8 L 8,13.2 M 6.4,8.4 L 10.0,4.8 M 7.4,4.8 L 10.0,4.8 L 10.0,7.4",
+                false, 1.35),
+            FluentIconKind.Briefcase => (
+                "M 5.6,4.4 L 5.6,3.0 C 5.6,2.4 6.0,2.0 6.6,2.0 L 9.4,2.0 C 10.0,2.0 10.4,2.4 10.4,3.0 L 10.4,4.4 M 2.2,5.2 C 2.2,4.6 2.6,4.4 3.2,4.4 L 12.8,4.4 C 13.4,4.4 13.8,4.6 13.8,5.2 L 13.8,12.6 C 13.8,13.2 13.4,13.5 12.8,13.5 L 3.2,13.5 C 2.6,13.5 2.2,13.2 2.2,12.6 Z M 2.2,8.4 L 6.6,8.4 M 9.4,8.4 L 13.8,8.4 M 6.6,7.6 L 9.4,7.6 L 9.4,9.2 L 6.6,9.2 Z",
                 false, 1.35),
             _ => ( // Close
                 "M 3.6,3.6 L 12.4,12.4 M 12.4,3.6 L 3.6,12.4",

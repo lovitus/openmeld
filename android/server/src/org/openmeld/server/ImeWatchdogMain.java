@@ -1,6 +1,6 @@
 package org.openmeld.server;
 
-import android.os.FileObserver;
+import android.net.LocalServerSocket;
 import android.os.Process;
 import android.os.SystemClock;
 
@@ -9,65 +9,94 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStreamReader;
-import java.io.RandomAccessFile;
-import java.nio.channels.FileLock;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Crash-safe session lease manager and standalone watchdog process (`org.openmeld.server.ImeWatchdogMain` /
- * `MirrorCleanupWatchdogMain` parity).
- * Guarantees `default_input_method`, physical OLED display power, leased `.MeldLinkBrowserActivity` /
- * `.MeldFileSaveActivity` components, and `android.app.role.BROWSER` are ALWAYS restored even if
- * `OpenMeldServer` is abruptly terminated (`SIGKILL`, ADB disconnect, or USB unplug).
+ * Zero-disk-churn, zero-idle-CPU crash-safe session lease manager and standalone stdin-pipe
+ * watchdog process (`org.openmeld.server.ImeWatchdogMain`).
+ *
+ * Architecture (v0.6.0):
+ * - ZERO `FileObserver` (eliminates non-daemon Android framework threads that caused zombie `app_process` instances).
+ * - ZERO periodic `ime_lease.txt` heartbeat disk writes (`0 bytes/hour` steady-state flash I/O).
+ * - Singleton abstract Unix socket `new LocalServerSocket("openmeld_ime_watchdog")` (`0` bytes on disk)
+ *   ensures any duplicate watchdog instance immediately exits via `Runtime.getRuntime().exit(0)`.
+ * - Parent `OpenMeldServer` keeps the `ProcessBuilder` stdin pipe write-end open in memory while alive;
+ *   the watchdog blocks inside kernel `System.in.read()` (`0.00%` CPU, `0` wakeups/hour, `0` disk writes).
+ * - If `OpenMeldServer` crashes, is `SIGKILL`'d, or USB unplugs, the kernel closes the pipe write-end in `<1ms`,
+ *   waking `System.in.read()` (`EOF == -1`) to restore `default_input_method`, display power, and leased activities,
+ *   delete `LEASE_FILE`, and unconditionally terminate via `Runtime.getRuntime().exit(0)`.
  */
 public final class ImeWatchdogMain {
     public static final File LOCK_DIR = new File("/data/local/tmp/OpenMeldLock");
     public static final File LEASE_FILE = new File(LOCK_DIR, "ime_lease.txt");
-    public static final File WATCHDOG_LOCK_FILE = new File(LOCK_DIR, "watchdog.lock");
+    private static final File LEGACY_WATCHDOG_LOCK_FILE = new File(LOCK_DIR, "watchdog.lock");
     public static final String MELD_IME_ID = "org.openmeld.helper/.MeldInputMethodService";
-    private static final long HEARTBEAT_TIMEOUT_MS = 20_000L;
-    private static volatile boolean watchdogSpawnedInThisProcess = false;
+    private static final String SINGLETON_ABSTRACT_SOCKET = "openmeld_ime_watchdog";
+
+    // Held open in parent OpenMeldServer memory so GC never closes the stdin pipe while the server is alive.
+    private static java.lang.Process watchdogProcess = null;
+    private static OutputStream watchdogStdin = null;
+    private static String activeLeasedIme = null;
 
     public static final class LeaseInfo {
         public final int pid;
         public final String prevIme;
-        public final long heartbeatUptimeMs;
 
-        public LeaseInfo(int pid, String prevIme, long heartbeatUptimeMs) {
+        public LeaseInfo(int pid, String prevIme) {
             this.pid = pid;
             this.prevIme = prevIme;
-            this.heartbeatUptimeMs = heartbeatUptimeMs;
         }
     }
 
     /**
-     * Called on OpenMeldServer startup BEFORE touching `default_input_method`:
-     * If a previous server PID crashed while holding leases, immediately restores the user's keyboard
-     * and disables transient leased helper activities (`--dont-kill`) so we never mistake
-     * `MeldInputMethodService` for the user's IME.
+     * Called once on `OpenMeldServer` startup BEFORE touching `default_input_method`:
+     * Removes any legacy v0.5.0 lock artifacts and, if a previous server PID crashed or rebooted
+     * while holding an IME lease, immediately restores the user's keyboard and disables leased components.
      */
     public static synchronized String recoverStaleLeaseOnStartup() {
+        cleanupLegacyLockArtifacts();
         LeaseInfo info = readLeaseFile();
         if (info == null) {
             return null;
         }
-        if (info.pid > 0 && info.pid != Process.myPid() && !isPidAlive(info.pid)) {
+        if (info.pid <= 0 || (info.pid != Process.myPid() && !isPidAlive(info.pid))) {
             System.err.println("[OpenMeld-Watchdog] Recovering stale session lease from dead pid=" + info.pid
                     + " prevIme=" + info.prevIme);
             restoreImeWithRetry(info.prevIme);
             disableLeasedHelperActivitiesAndBrowserRole();
             LEASE_FILE.delete();
+            activeLeasedIme = null;
             return info.prevIme;
         }
         return info.prevIme;
     }
 
-    public static synchronized void acquireOrRefreshLease(String prevIme) {
-        acquireOrRefreshLease(prevIme, !LEASE_FILE.exists());
+    private static void cleanupLegacyLockArtifacts() {
+        try {
+            if (LEGACY_WATCHDOG_LOCK_FILE.exists()) {
+                LEGACY_WATCHDOG_LOCK_FILE.delete();
+            }
+            File legacyTmp = new File(LOCK_DIR, "ime_lease.txt.tmp");
+            if (legacyTmp.exists()) {
+                legacyTmp.delete();
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
-    public static synchronized void acquireOrRefreshLease(String prevIme, boolean syncDisk) {
+    /**
+     * Writes `LEASE_FILE` (`PID` + `PREV_IME`, no heartbeat timestamp) **ONLY ONCE** when `OpenMeldServer`
+     * switches `default_input_method` to `MELD_IME_ID`, and ensures the stdin-pipe watchdog is running.
+     * Performs ZERO disk writes if the lease for `prevIme` is already recorded for this server session.
+     */
+    public static synchronized void acquireLeaseOnImeSwitch(String prevIme) {
         if (prevIme == null || prevIme.isEmpty() || MELD_IME_ID.equals(prevIme) || "null".equalsIgnoreCase(prevIme)) {
+            return;
+        }
+        String trimmed = prevIme.trim();
+        ensureWatchdogProcessRunning(trimmed);
+        if (trimmed.equals(activeLeasedIme)) {
             return;
         }
         try {
@@ -75,29 +104,37 @@ public final class ImeWatchdogMain {
                 LOCK_DIR.mkdirs();
             }
             String content = "PID=" + Process.myPid() + "\n"
-                    + "PREV_IME=" + prevIme.trim() + "\n"
-                    + "HEARTBEAT_MS=" + SystemClock.uptimeMillis() + "\n";
+                    + "PREV_IME=" + trimmed + "\n";
             File tmp = new File(LOCK_DIR, "ime_lease.txt.tmp");
             try (FileOutputStream fos = new FileOutputStream(tmp)) {
                 fos.write(content.getBytes(StandardCharsets.UTF_8));
-                if (syncDisk) {
-                    fos.getFD().sync();
-                }
             }
-            tmp.renameTo(LEASE_FILE);
-            ensureWatchdogProcessRunning();
+            if (!tmp.renameTo(LEASE_FILE)) {
+                try (FileOutputStream fos = new FileOutputStream(LEASE_FILE)) {
+                    fos.write(content.getBytes(StandardCharsets.UTF_8));
+                }
+                tmp.delete();
+            }
+            activeLeasedIme = trimmed;
         } catch (Throwable t) {
-            System.err.println("[OpenMeld-Watchdog] Failed to write IME lease: " + t.getMessage());
+            System.err.println("[OpenMeld-Watchdog] Failed to write one-shot IME lease: " + t.getMessage());
         }
     }
 
     public static synchronized void releaseLeaseAndRestore(String prevIme) {
-        LeaseInfo existing = readLeaseFile();
         String targetIme = (prevIme != null && !prevIme.isEmpty() && !MELD_IME_ID.equals(prevIme))
-                ? prevIme
-                : (existing != null ? existing.prevIme : null);
-        LEASE_FILE.delete();
-        watchdogSpawnedInThisProcess = false;
+                ? prevIme.trim()
+                : activeLeasedIme;
+        if (targetIme == null || targetIme.isEmpty()) {
+            LeaseInfo existing = readLeaseFile();
+            if (existing != null) {
+                targetIme = existing.prevIme;
+            }
+        }
+        activeLeasedIme = null;
+        if (LEASE_FILE.exists()) {
+            LEASE_FILE.delete();
+        }
         if (targetIme != null && !targetIme.isEmpty() && !MELD_IME_ID.equals(targetIme)) {
             restoreImeWithRetry(targetIme);
         }
@@ -146,7 +183,6 @@ public final class ImeWatchdogMain {
         }
         int pid = 0;
         String prevIme = null;
-        long heartbeat = 0L;
         try (BufferedReader br = new BufferedReader(
                 new InputStreamReader(new FileInputStream(LEASE_FILE), StandardCharsets.UTF_8))) {
             String line;
@@ -156,8 +192,6 @@ public final class ImeWatchdogMain {
                     pid = Integer.parseInt(line.substring(4).trim());
                 } else if (line.startsWith("PREV_IME=")) {
                     prevIme = line.substring(9).trim();
-                } else if (line.startsWith("HEARTBEAT_MS=")) {
-                    heartbeat = Long.parseLong(line.substring(13).trim());
                 }
             }
         } catch (Throwable ignored) {
@@ -166,87 +200,110 @@ public final class ImeWatchdogMain {
         if (prevIme == null || prevIme.isEmpty()) {
             return null;
         }
-        return new LeaseInfo(pid, prevIme, heartbeat);
+        return new LeaseInfo(pid, prevIme);
     }
 
-    private static void ensureWatchdogProcessRunning() {
-        if (watchdogSpawnedInThisProcess) {
+    private static synchronized void ensureWatchdogProcessRunning(String fallbackPrevIme) {
+        if (watchdogProcess != null && watchdogProcess.isAlive() && watchdogStdin != null) {
             return;
         }
+        closeWatchdogPipeQuietly();
         String classPath = System.getProperty("java.class.path", "");
         if (classPath.isEmpty()) {
             return;
         }
         try {
-            ProcessBuilder pb = new ProcessBuilder(
-                    "/system/bin/app_process",
-                    "/",
-                    "--nice-name=openmeld_ime_watchdog",
-                    ImeWatchdogMain.class.getName());
+            ProcessBuilder pb = (fallbackPrevIme != null && !fallbackPrevIme.isEmpty())
+                    ? new ProcessBuilder(
+                            "/system/bin/app_process",
+                            "/",
+                            "--nice-name=openmeld_ime_watchdog",
+                            ImeWatchdogMain.class.getName(),
+                            fallbackPrevIme)
+                    : new ProcessBuilder(
+                            "/system/bin/app_process",
+                            "/",
+                            "--nice-name=openmeld_ime_watchdog",
+                            ImeWatchdogMain.class.getName());
             pb.environment().put("CLASSPATH", classPath);
-            pb.redirectInput(new File("/dev/null"));
+            // Keep stdin as an inherited anonymous pipe (ProcessBuilder.Redirect.PIPE default) so
+            // kernel EOF wakes the watchdog in <1ms if OpenMeldServer dies; silence stdout/stderr to /dev/null.
+            pb.redirectInput(ProcessBuilder.Redirect.PIPE);
             pb.redirectOutput(new File("/dev/null"));
             pb.redirectError(new File("/dev/null"));
-            pb.start();
-            watchdogSpawnedInThisProcess = true;
+            java.lang.Process proc = pb.start();
+            watchdogProcess = proc;
+            watchdogStdin = proc.getOutputStream();
         } catch (Throwable ignored) {
+            closeWatchdogPipeQuietly();
         }
     }
 
-    public static void main(String[] args) {
-        if (!LOCK_DIR.exists()) {
-            LOCK_DIR.mkdirs();
+    private static void closeWatchdogPipeQuietly() {
+        if (watchdogStdin != null) {
+            try {
+                watchdogStdin.close();
+            } catch (Throwable ignored) {
+            }
+            watchdogStdin = null;
         }
-        try (RandomAccessFile raf = new RandomAccessFile(WATCHDOG_LOCK_FILE, "rw");
-             FileLock lock = raf.getChannel().tryLock()) {
-            if (lock == null) {
-                // Singleton watchdog already running
+        watchdogProcess = null;
+    }
+
+    public static void main(String[] args) {
+        LocalServerSocket singletonSocket = null;
+        try {
+            // 1. Singleton guard in abstract Linux socket namespace (0 bytes on disk!)
+            try {
+                singletonSocket = new LocalServerSocket(SINGLETON_ABSTRACT_SOCKET);
+            } catch (Throwable alreadyBound) {
+                Runtime.getRuntime().exit(0);
                 return;
             }
-            final Object wakeMonitor = new Object();
-            FileObserver observer = new FileObserver(LOCK_DIR.getAbsolutePath(),
-                    FileObserver.CLOSE_WRITE | FileObserver.DELETE | FileObserver.MOVED_TO) {
-                @Override
-                public void onEvent(int event, String path) {
-                    synchronized (wakeMonitor) {
-                        wakeMonitor.notifyAll();
-                    }
-                }
-            };
-            observer.startWatching();
+
+            cleanupLegacyLockArtifacts();
+
+            // 2. Block in kernel pipe read (0.00% CPU, 0 wakeups/hour, 0 disk I/O) while parent OpenMeldServer lives
+            byte[] drain = new byte[16];
             try {
-                int emptyChecks = 0;
-                while (true) {
-                    DisplayPowerController.recoverStalePowerOffIfNeeded();
-                    LeaseInfo lease = readLeaseFile();
-                    if (lease == null) {
-                        emptyChecks++;
-                        if (emptyChecks >= 3) {
-                            // Lease cleanly deleted; exit watchdog so zero background processes linger
-                            return;
-                        }
-                    } else {
-                        emptyChecks = 0;
-                        long ageMs = SystemClock.uptimeMillis() - lease.heartbeatUptimeMs;
-                        boolean dead = !isPidAlive(lease.pid) || (lease.heartbeatUptimeMs > 0 && ageMs > HEARTBEAT_TIMEOUT_MS);
-                        if (dead) {
-                            System.err.println("[OpenMeld-Watchdog] Owner pid=" + lease.pid
-                                    + " dead/stale (ageMs=" + ageMs + "), restoring IME=" + lease.prevIme);
-                            restoreImeWithRetry(lease.prevIme);
-                            disableLeasedHelperActivitiesAndBrowserRole();
-                            DisplayPowerController.recoverStalePowerOffIfNeeded();
-                            LEASE_FILE.delete();
-                            return;
-                        }
-                    }
-                    synchronized (wakeMonitor) {
-                        wakeMonitor.wait(2000L);
-                    }
+                while (System.in.read(drain) != -1) {
+                    // Wait purely for pipe write-end closure (EOF == -1)
                 }
-            } finally {
-                observer.stopWatching();
+            } catch (Throwable pipeClosed) {
+                // Treat IOException on stdin pipe identically to EOF
+            }
+
+            // 3. Parent OpenMeldServer terminated / crashed / SIGKILL'd -> execute crash-safe restoration
+            LeaseInfo lease = readLeaseFile();
+            String fallbackPrevIme = (args != null && args.length > 0 && args[0] != null) ? args[0].trim() : null;
+            String targetIme = (lease != null && lease.prevIme != null && !lease.prevIme.isEmpty())
+                    ? lease.prevIme
+                    : fallbackPrevIme;
+
+            if (lease != null && targetIme != null && !targetIme.isEmpty() && !MELD_IME_ID.equals(targetIme)) {
+                restoreImeWithRetry(targetIme);
+            } else if (targetIme != null && !targetIme.isEmpty() && !MELD_IME_ID.equals(targetIme)) {
+                String cur = WireProtocol.execShellCapture("settings get secure default_input_method").trim();
+                if (MELD_IME_ID.equals(cur)) {
+                    restoreImeWithRetry(targetIme);
+                }
+            }
+
+            DisplayPowerController.recoverStalePowerOffIfNeeded();
+            disableLeasedHelperActivitiesAndBrowserRole();
+            if (LEASE_FILE.exists()) {
+                LEASE_FILE.delete();
             }
         } catch (Throwable ignored) {
+        } finally {
+            if (singletonSocket != null) {
+                try {
+                    singletonSocket.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            // ALWAYS force JVM exit so non-daemon Android framework/Binder threads can NEVER leave zombie processes!
+            Runtime.getRuntime().exit(0);
         }
     }
 }

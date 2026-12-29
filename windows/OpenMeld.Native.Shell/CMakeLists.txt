@@ -37,4 +37,5 @@ target_link_libraries(openmeld_shell PRIVATE
     mmdevapi
     user32
     gdi32
+    windowsapp
 )

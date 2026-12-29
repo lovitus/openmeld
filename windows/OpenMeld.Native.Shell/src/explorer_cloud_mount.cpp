@@ -1,12 +1,21 @@
 #include "openmeld_shell.h"
 typedef LONG NTSTATUS;
 #include <cfapi.h>
+#include <sddl.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <winrt/base.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Security.Cryptography.h>
+#include <winrt/Windows.Storage.h>
+#include <winrt/Windows.Storage.Provider.h>
 #include <atomic>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <sstream>
@@ -43,7 +52,9 @@ typedef LONG NTSTATUS;
 
 namespace {
 
-static constexpr uint32_t kHydrationChunkBytes = 1048576u; // 1 MiB (1:1 HydrationStream.ChunkSize)
+static constexpr uint32_t kHydrationChunkBytes = 1048576u;        // 1 MiB (1:1 HydrationStream.ChunkSize)
+static constexpr LONGLONG kFileTimeOneSecondTicks = 10000000LL;   // 1s tolerance (10,000,000 FILETIME 100ns ticks)
+static constexpr LONGLONG kUnixEpochToFileTimeTicks = 116444736000000000LL;
 
 struct ActiveFetchCancelToken {
     std::atomic<bool> cancelled{ false };
@@ -54,8 +65,10 @@ struct CloudMountContext {
     std::wstring displayName;
     std::wstring rootPath;
     std::wstring clsidStr;
+    std::wstring syncRootId;
     CF_CONNECTION_KEY connectionKey{};
     bool cfConnected = false;
+    bool usedFallbackSidebarPin = false;
     std::atomic<bool> unmounting{ false };
     OmFetchRangeCallback fetchDataCb = nullptr;
     OmFetchDirEntriesCallback fetchDirCb = nullptr;
@@ -76,6 +89,52 @@ struct CloudMountContext {
 static std::mutex g_mountsMtx;
 static std::vector<CloudMountContext*> g_activeMounts;
 
+// Resolves "<CurrentExecutable>,0" so Windows Explorer displays OpenMeld.exe's embedded
+// Green Penguin + 4-Pane Frosted Glass icon (index 0) next to the mounted Android device.
+std::wstring GetCurrentExecutableIconResource() {
+    std::wstring buf(MAX_PATH, L'\0');
+    while (true) {
+        DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) {
+            return L"%SystemRoot%\\System32\\imageres.dll,-196";
+        }
+        if (len < buf.size() - 1u) {
+            buf.resize(len);
+            return buf + L",0";
+        }
+        if (buf.size() >= 32768u) {
+            buf.resize(len);
+            return buf + L",0";
+        }
+        buf.resize(buf.size() * 2u, L'\0');
+    }
+}
+
+std::wstring GetCurrentUserSidString() {
+    HANDLE hToken = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken) || !hToken) {
+        return L"S-1-5-18";
+    }
+    DWORD needed = 0;
+    GetTokenInformation(hToken, TokenUser, nullptr, 0, &needed);
+    if (needed == 0) {
+        CloseHandle(hToken);
+        return L"S-1-5-18";
+    }
+    std::vector<uint8_t> tokenBuf(needed, 0u);
+    std::wstring result = L"S-1-5-18";
+    if (GetTokenInformation(hToken, TokenUser, tokenBuf.data(), needed, &needed)) {
+        const auto* tu = reinterpret_cast<const TOKEN_USER*>(tokenBuf.data());
+        LPWSTR sidStr = nullptr;
+        if (tu->User.Sid && ConvertSidToStringSidW(tu->User.Sid, &sidStr) && sidStr) {
+            result = sidStr;
+            LocalFree(sidStr);
+        }
+    }
+    CloseHandle(hToken);
+    return result;
+}
+
 std::wstring BuildExplorerNamespaceClsid(const std::wstring& deviceId) {
     uint32_t hash = 2166136261u;
     for (wchar_t c : deviceId) {
@@ -87,72 +146,186 @@ std::wstring BuildExplorerNamespaceClsid(const std::wstring& deviceId) {
     return buf;
 }
 
-void RegisterExplorerSidebarPin(const std::wstring& clsid, const std::wstring& displayName, const std::wstring& targetFolder) {
+void RegSetStringIfChanged(HKEY hKey, const wchar_t* valueName, DWORD regType, const std::wstring& val) {
+    DWORD existingType = 0;
+    DWORD existingBytes = 0;
+    const DWORD desiredBytes = static_cast<DWORD>((val.size() + 1u) * sizeof(wchar_t));
+    if (RegQueryValueExW(hKey, valueName, nullptr, &existingType, nullptr, &existingBytes) == ERROR_SUCCESS
+        && existingType == regType
+        && existingBytes == desiredBytes) {
+        std::vector<uint8_t> cur(existingBytes, 0u);
+        if (RegQueryValueExW(hKey, valueName, nullptr, &existingType, cur.data(), &existingBytes) == ERROR_SUCCESS
+            && std::memcmp(cur.data(), val.c_str(), desiredBytes) == 0) {
+            return;
+        }
+    }
+    RegSetValueExW(hKey, valueName, 0, regType, reinterpret_cast<const BYTE*>(val.c_str()), desiredBytes);
+}
+
+void RegSetDwordIfChanged(HKEY hKey, const wchar_t* valueName, DWORD val) {
+    DWORD existingType = 0;
+    DWORD existingVal = 0;
+    DWORD existingBytes = sizeof(DWORD);
+    if (RegQueryValueExW(hKey, valueName, nullptr, &existingType, reinterpret_cast<BYTE*>(&existingVal), &existingBytes) == ERROR_SUCCESS
+        && existingType == REG_DWORD
+        && existingBytes == sizeof(DWORD)
+        && existingVal == val) {
+        return;
+    }
+    RegSetValueExW(hKey, valueName, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(DWORD));
+}
+
+void RegisterExplorerSidebarPin(
+    const std::wstring& clsid,
+    const std::wstring& displayName,
+    const std::wstring& targetFolder,
+    const std::wstring& iconResource)
+{
     std::wstring clsBase = L"Software\\Classes\\CLSID\\" + clsid;
     HKEY hKey = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, clsBase.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
-        RegSetValueExW(hKey, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(displayName.c_str()), static_cast<DWORD>((displayName.size() + 1) * sizeof(wchar_t)));
-        DWORD pinned = 1;
-        RegSetValueExW(hKey, L"System.IsPinnedToNameSpaceTree", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&pinned), sizeof(DWORD));
-        DWORD sortOrder = 0x42;
-        RegSetValueExW(hKey, L"SortOrderIndex", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&sortOrder), sizeof(DWORD));
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, clsBase.c_str(), 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+        RegSetStringIfChanged(hKey, nullptr, REG_SZ, displayName);
+        RegSetDwordIfChanged(hKey, L"System.IsPinnedToNameSpaceTree", 1u);
+        RegSetDwordIfChanged(hKey, L"SortOrderIndex", 0x42u);
         RegCloseKey(hKey);
     }
 
     std::wstring iconKey = clsBase + L"\\DefaultIcon";
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, iconKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
-        std::wstring iconVal = L"%SystemRoot%\\System32\\imageres.dll,-196";
-        RegSetValueExW(hKey, nullptr, 0, REG_EXPAND_SZ, reinterpret_cast<const BYTE*>(iconVal.c_str()), static_cast<DWORD>((iconVal.size() + 1) * sizeof(wchar_t)));
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, iconKey.c_str(), 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+        DWORD iconRegType = (iconResource.find(L'%') != std::wstring::npos) ? REG_EXPAND_SZ : REG_SZ;
+        RegSetStringIfChanged(hKey, nullptr, iconRegType, iconResource);
         RegCloseKey(hKey);
     }
 
     std::wstring inprocKey = clsBase + L"\\InProcServer32";
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, inprocKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
-        std::wstring dll = L"%SystemRoot%\\System32\\shell32.dll";
-        std::wstring model = L"Apartment";
-        RegSetValueExW(hKey, nullptr, 0, REG_EXPAND_SZ, reinterpret_cast<const BYTE*>(dll.c_str()), static_cast<DWORD>((dll.size() + 1) * sizeof(wchar_t)));
-        RegSetValueExW(hKey, L"ThreadingModel", 0, REG_SZ, reinterpret_cast<const BYTE*>(model.c_str()), static_cast<DWORD>((model.size() + 1) * sizeof(wchar_t)));
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, inprocKey.c_str(), 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+        RegSetStringIfChanged(hKey, nullptr, REG_EXPAND_SZ, L"%SystemRoot%\\System32\\shell32.dll");
+        RegSetStringIfChanged(hKey, L"ThreadingModel", REG_SZ, L"Apartment");
         RegCloseKey(hKey);
     }
 
     std::wstring instKey = clsBase + L"\\Instance";
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, instKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
-        std::wstring folderShortcutClsid = L"{0E5AAE11-A475-4c5b-AB00-C66DE400274E}";
-        RegSetValueExW(hKey, L"CLSID", 0, REG_SZ, reinterpret_cast<const BYTE*>(folderShortcutClsid.c_str()), static_cast<DWORD>((folderShortcutClsid.size() + 1) * sizeof(wchar_t)));
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, instKey.c_str(), 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+        RegSetStringIfChanged(hKey, L"CLSID", REG_SZ, L"{0E5AAE11-A475-4c5b-AB00-C66DE400274E}");
         RegCloseKey(hKey);
     }
 
     std::wstring propKey = clsBase + L"\\Instance\\InitPropertyBag";
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, propKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
-        DWORD attrs = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY;
-        RegSetValueExW(hKey, L"Attributes", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&attrs), sizeof(DWORD));
-        RegSetValueExW(hKey, L"TargetFolderPath", 0, REG_SZ, reinterpret_cast<const BYTE*>(targetFolder.c_str()), static_cast<DWORD>((targetFolder.size() + 1) * sizeof(wchar_t)));
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, propKey.c_str(), 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+        RegSetDwordIfChanged(hKey, L"Attributes", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY);
+        RegSetStringIfChanged(hKey, L"TargetFolderPath", REG_SZ, targetFolder);
         RegCloseKey(hKey);
     }
 
     std::wstring shellFolderKey = clsBase + L"\\ShellFolder";
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, shellFolderKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
-        DWORD flags = 0xF080004Du;
-        DWORD mask = 0xF090004Du;
-        RegSetValueExW(hKey, L"FolderValueFlags", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&flags), sizeof(DWORD));
-        RegSetValueExW(hKey, L"Attributes", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&mask), sizeof(DWORD));
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, shellFolderKey.c_str(), 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+        RegSetDwordIfChanged(hKey, L"FolderValueFlags", 0xF080004Du);
+        RegSetDwordIfChanged(hKey, L"Attributes", 0xF090004Du);
         RegCloseKey(hKey);
     }
 
     std::wstring nsKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Desktop\\NameSpace\\" + clsid;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, nsKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
-        RegSetValueExW(hKey, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(displayName.c_str()), static_cast<DWORD>((displayName.size() + 1) * sizeof(wchar_t)));
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, nsKey.c_str(), 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+        RegSetStringIfChanged(hKey, nullptr, REG_SZ, displayName);
         RegCloseKey(hKey);
     }
 
     SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, targetFolder.c_str(), nullptr);
 }
 
-void UnregisterExplorerSidebarPin(const std::wstring& clsid) {
+void UnregisterExplorerSidebarPinIfPresent(const std::wstring& clsid) {
+    HKEY hProbe = nullptr;
     std::wstring nsKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Desktop\\NameSpace\\" + clsid;
-    RegDeleteTreeW(HKEY_CURRENT_USER, nsKey.c_str());
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, nsKey.c_str(), 0, KEY_READ, &hProbe) == ERROR_SUCCESS) {
+        RegCloseKey(hProbe);
+        RegDeleteTreeW(HKEY_CURRENT_USER, nsKey.c_str());
+    }
     std::wstring clsBase = L"Software\\Classes\\CLSID\\" + clsid;
-    RegDeleteTreeW(HKEY_CURRENT_USER, clsBase.c_str());
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, clsBase.c_str(), 0, KEY_READ, &hProbe) == ERROR_SUCCESS) {
+        RegCloseKey(hProbe);
+        RegDeleteTreeW(HKEY_CURRENT_USER, clsBase.c_str());
+    }
+}
+
+// Registers the SyncRoot via Windows.Storage.Provider.StorageProviderSyncRootManager on a dedicated
+// MTA worker thread with StorageProviderSyncRootInfo.IconResource = "<OpenMeld.exe>,0".
+// Skips re-registration (0 disk/registry writes) when the folder is already registered with matching metadata!
+bool TryRegisterWinRtSyncRoot(
+    const std::wstring& syncRootId,
+    const std::wstring& deviceId,
+    const std::wstring& displayName,
+    const std::wstring& localRootPath,
+    const std::wstring& iconResource)
+{
+    bool registeredOk = false;
+    std::thread worker([&]() {
+        HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        try {
+            using namespace winrt::Windows::Storage;
+            using namespace winrt::Windows::Storage::Provider;
+            using namespace winrt::Windows::Security::Cryptography;
+
+            if (!StorageProviderSyncRootManager::IsSupported()) {
+                if (SUCCEEDED(hrCo)) CoUninitialize();
+                return;
+            }
+
+            StorageFolder folder = StorageFolder::GetFolderFromPathAsync(localRootPath).get();
+            bool alreadyCurrent = false;
+            try {
+                auto existing = StorageProviderSyncRootManager::GetSyncRootInformationForFolder(folder);
+                if (existing
+                    && existing.Id() == syncRootId
+                    && existing.DisplayNameResource() == displayName
+                    && existing.IconResource() == iconResource) {
+                    alreadyCurrent = true;
+                }
+            } catch (...) {
+            }
+
+            if (!alreadyCurrent) {
+                auto buildInfo = [&]() {
+                    StorageProviderSyncRootInfo info;
+                    info.Id(syncRootId);
+                    info.Path(folder);
+                    info.DisplayNameResource(displayName);
+                    info.IconResource(iconResource);
+                    info.Version(L"0.6.0");
+                    info.HydrationPolicy(StorageProviderHydrationPolicy::Full);
+                    info.HydrationPolicyModifier(StorageProviderHydrationPolicyModifier::None);
+                    info.PopulationPolicy(StorageProviderPopulationPolicy::Full);
+                    info.InSyncPolicy(
+                        StorageProviderInSyncPolicy::FileLastWriteTime
+                        | StorageProviderInSyncPolicy::PreserveInsyncForSyncEngine);
+                    info.HardlinkPolicy(StorageProviderHardlinkPolicy::None);
+                    info.AllowPinning(true);
+                    info.ShowSiblingsAsGroup(false);
+
+                    const auto* idBytes = reinterpret_cast<const uint8_t*>(deviceId.c_str());
+                    const uint32_t idByteLen = static_cast<uint32_t>((deviceId.size() + 1u) * sizeof(wchar_t));
+                    info.Context(CryptographicBuffer::CreateFromByteArray(
+                        winrt::array_view<const uint8_t>(idBytes, idBytes + idByteLen)));
+                    return info;
+                };
+
+                try {
+                    StorageProviderSyncRootManager::Register(buildInfo());
+                } catch (...) {
+                    // One-time self-healing upgrade if an older raw CfRegisterSyncRoot existed without SyncRootManager
+                    CfUnregisterSyncRoot(localRootPath.c_str());
+                    StorageProviderSyncRootManager::Register(buildInfo());
+                }
+            }
+            registeredOk = true;
+        } catch (...) {
+            registeredOk = false;
+        }
+        if (SUCCEEDED(hrCo)) {
+            CoUninitialize();
+        }
+    });
+    worker.join();
+    return registeredOk;
 }
 
 std::wstring EnsureExtendedLengthPath(const std::wstring& path) {
@@ -237,6 +410,144 @@ bool IsValidWindowsEntryName(const std::wstring& name) {
         }
     }
     return true;
+}
+
+std::wstring TrimTrailingSlashes(const std::wstring& path) {
+    std::wstring out = path;
+    while (out.size() > 3u && (out.back() == L'\\' || out.back() == L'/')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+enum class ExistingPlaceholderDisposition {
+    NeedCreate,
+    UpToDateSkip,
+    UpdatedInPlace,
+};
+
+// Checks GetFileAttributesExW (WIN32_FILE_ATTRIBUTE_DATA) before creating or updating any placeholder:
+// - If the local placeholder already exists with FILE_ATTRIBUTE_REPARSE_POINT, matching file/dir type,
+//   exact same FileSize, and LastWriteTime within 1s (10,000,000 FILETIME ticks; or is an existing
+//   directory placeholder), skips rewriting on disk (0 NTFS disk writes!).
+// - If an existing file placeholder's remote size or mtime genuinely changed (>1s), updates metadata
+//   in-place via CfUpdatePlaceholder (only when InSync, never clobbering unsynced local edits).
+ExistingPlaceholderDisposition InspectOrRefreshExistingPlaceholder(
+    const std::wstring& fullLocalPath,
+    const std::wstring& identityStr,
+    bool wantDir,
+    uint64_t wantFileSize,
+    LONGLONG targetFtTicks)
+{
+    std::wstring extPath = EnsureExtendedLengthPath(fullLocalPath);
+    WIN32_FILE_ATTRIBUTE_DATA attrData{};
+    if (!GetFileAttributesExW(extPath.c_str(), GetFileExInfoStandard, &attrData)) {
+        if (GetLastError() == ERROR_CLOUD_FILE_METADATA_CORRUPT) {
+            DeleteRawReparseItem(fullLocalPath);
+        }
+        return ExistingPlaceholderDisposition::NeedCreate;
+    }
+
+    const bool existingIsDir = (attrData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const bool isReparse = (attrData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+    if (existingIsDir != wantDir) {
+        if (isReparse) {
+            DeleteRawReparseItem(fullLocalPath);
+            return ExistingPlaceholderDisposition::NeedCreate;
+        }
+        return ExistingPlaceholderDisposition::UpToDateSkip;
+    }
+
+    if (!isReparse) {
+        // User's own non-placeholder local file/folder: never overwrite it on disk
+        return ExistingPlaceholderDisposition::UpToDateSkip;
+    }
+
+    const uint64_t existingSize = existingIsDir
+        ? 0ULL
+        : ((static_cast<uint64_t>(attrData.nFileSizeHigh) << 32) | static_cast<uint64_t>(attrData.nFileSizeLow));
+    const uint64_t expectedSize = wantDir ? 0ULL : wantFileSize;
+    const LONGLONG existingFtTicks =
+        (static_cast<LONGLONG>(attrData.ftLastWriteTime.dwHighDateTime) << 32)
+        | static_cast<LONGLONG>(attrData.ftLastWriteTime.dwLowDateTime);
+    const LONGLONG diffTicks = (existingFtTicks >= targetFtTicks)
+        ? (existingFtTicks - targetFtTicks)
+        : (targetFtTicks - existingFtTicks);
+
+    // Exact FileSize + LastWriteTime within 1s (10,000,000 ticks), or existing directory placeholder -> ZERO disk writes!
+    if (existingSize == expectedSize && (diffTicks <= kFileTimeOneSecondTicks || wantDir)) {
+        return ExistingPlaceholderDisposition::UpToDateSkip;
+    }
+
+    // Remote file genuinely changed size or mtime (>1s) -> refresh in-place if InSync
+    HANDLE hItem = CreateFileW(
+        extPath.c_str(),
+        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (hItem == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_CLOUD_FILE_METADATA_CORRUPT) {
+            DeleteRawReparseItem(fullLocalPath);
+            return ExistingPlaceholderDisposition::NeedCreate;
+        }
+        return ExistingPlaceholderDisposition::UpToDateSkip;
+    }
+
+    bool isPinned = ((attrData.dwFileAttributes & FILE_ATTRIBUTE_PINNED) != 0);
+    uint8_t infoBuf[1024]{};
+    DWORD retLen = 0;
+    if (SUCCEEDED(CfGetPlaceholderInfo(
+            hItem,
+            CF_PLACEHOLDER_INFO_BASIC,
+            infoBuf,
+            static_cast<DWORD>(sizeof(infoBuf)),
+            &retLen))) {
+        const auto* basic = reinterpret_cast<const CF_PLACEHOLDER_BASIC_INFO*>(infoBuf);
+        if (basic->InSyncState != CF_IN_SYNC_STATE_IN_SYNC) {
+            CloseHandle(hItem);
+            return ExistingPlaceholderDisposition::UpToDateSkip;
+        }
+        if (basic->PinState == CF_PIN_STATE_PINNED) {
+            isPinned = true;
+        }
+    }
+
+    LARGE_INTEGER ft{};
+    ft.QuadPart = targetFtTicks;
+    CF_FS_METADATA fsMeta{};
+    fsMeta.BasicInfo.CreationTime = ft;
+    fsMeta.BasicInfo.LastAccessTime = ft;
+    fsMeta.BasicInfo.LastWriteTime = ft;
+    fsMeta.BasicInfo.ChangeTime = ft;
+    fsMeta.BasicInfo.FileAttributes = wantDir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    fsMeta.FileSize.QuadPart = wantDir ? 0 : static_cast<LONGLONG>(wantFileSize);
+
+    CF_UPDATE_FLAGS updateFlags = CF_UPDATE_FLAG_MARK_IN_SYNC;
+    if (!wantDir && !isPinned) {
+        updateFlags = static_cast<CF_UPDATE_FLAGS>(updateFlags | CF_UPDATE_FLAG_DEHYDRATE);
+    }
+
+    HRESULT hrUpd = CfUpdatePlaceholder(
+        hItem,
+        &fsMeta,
+        identityStr.empty() ? nullptr : identityStr.c_str(),
+        static_cast<DWORD>(identityStr.size() * sizeof(wchar_t)),
+        nullptr,
+        0,
+        updateFlags,
+        nullptr,
+        nullptr);
+    CloseHandle(hItem);
+
+    if (FAILED(hrUpd) && HRESULT_CODE(hrUpd) == ERROR_CLOUD_FILE_METADATA_CORRUPT) {
+        DeleteRawReparseItem(fullLocalPath);
+        return ExistingPlaceholderDisposition::NeedCreate;
+    }
+    return ExistingPlaceholderDisposition::UpdatedInPlace;
 }
 
 void CompleteTransferPlaceholders(
@@ -338,7 +649,26 @@ void CALLBACK OnCfFetchPlaceholders(
         parsed.push_back(std::move(e));
     }
 
-    if (parsed.empty()) {
+    std::wstring localTargetDir = TrimTrailingSlashes(ctx->rootPath);
+    if (!relDir.empty()) {
+        std::wstring winRel = relDir;
+        std::replace(winRel.begin(), winRel.end(), L'/', L'\\');
+        localTargetDir += L"\\" + winRel;
+    }
+
+    std::vector<ParsedEntry> toCreate;
+    toCreate.reserve(parsed.size());
+    for (auto& e : parsed) {
+        LONGLONG ftTicks = (e.modMs * 10000LL) + kUnixEpochToFileTimeTicks;
+        const std::wstring& idStr = (e.identity.size() * sizeof(wchar_t) <= 4000u) ? e.identity : e.name;
+        std::wstring fullChildPath = localTargetDir + L"\\" + e.name;
+        if (InspectOrRefreshExistingPlaceholder(fullChildPath, idStr, e.isDir, e.size, ftTicks)
+            == ExistingPlaceholderDisposition::NeedCreate) {
+            toCreate.push_back(std::move(e));
+        }
+    }
+
+    if (toCreate.empty()) {
         CompleteTransferPlaceholders(
             callbackInfo,
             0,
@@ -347,12 +677,12 @@ void CALLBACK OnCfFetchPlaceholders(
         return;
     }
 
-    const LONGLONG totalEntries = static_cast<LONGLONG>(parsed.size());
+    const LONGLONG totalEntries = static_cast<LONGLONG>(toCreate.size());
     LONGLONG processedTotal = 0;
 
-    for (size_t i = 0; i < parsed.size(); ++i) {
-        const auto& e = parsed[i];
-        LONGLONG ftTicks = (e.modMs * 10000LL) + 116444736000000000LL;
+    for (size_t i = 0; i < toCreate.size(); ++i) {
+        const auto& e = toCreate[i];
+        LONGLONG ftTicks = (e.modMs * 10000LL) + kUnixEpochToFileTimeTicks;
         LARGE_INTEGER ft{};
         ft.QuadPart = ftTicks;
 
@@ -376,7 +706,7 @@ void CALLBACK OnCfFetchPlaceholders(
         opInfo.TransferKey = callbackInfo->TransferKey;
         opInfo.RequestKey = callbackInfo->RequestKey;
 
-        bool isFinalComplete = (i + 1 == parsed.size()) && (processedTotal + 1 >= totalEntries);
+        bool isFinalComplete = (i + 1 == toCreate.size()) && (processedTotal + 1 >= totalEntries);
         CF_OPERATION_PARAMETERS opParams{};
         opParams.ParamSize = static_cast<ULONG>(
             offsetof(CF_OPERATION_PARAMETERS, TransferPlaceholders) + sizeof(opParams.TransferPlaceholders));
@@ -690,55 +1020,97 @@ OM_API void* om_cf_mount_device_v2(
     OmFetchDirEntriesCallback fetch_dir_cb)
 {
     if (!device_id || !display_name || !local_root_path) return nullptr;
-    // Self-heal any orphaned reparse placeholders left behind if a prior session crashed or was force-killed
-    CfUnregisterSyncRoot(local_root_path);
-    WipeSyncRootTreeRaw(local_root_path);
-    SHCreateDirectoryExW(nullptr, local_root_path, nullptr);
+
+    // Preserve healthy existing SyncRoot directory & placeholders on disk (0 redundant NTFS writes on reconnect!).
+    // Only self-heal if the root folder itself has corrupt cloud metadata or is missing.
+    std::wstring cleanRoot = TrimTrailingSlashes(local_root_path);
+    std::wstring extRoot = EnsureExtendedLengthPath(cleanRoot);
+    WIN32_FILE_ATTRIBUTE_DATA rootAttr{};
+    if (!GetFileAttributesExW(extRoot.c_str(), GetFileExInfoStandard, &rootAttr)) {
+        if (GetLastError() == ERROR_CLOUD_FILE_METADATA_CORRUPT) {
+            CfUnregisterSyncRoot(cleanRoot.c_str());
+            WipeSyncRootTreeRaw(cleanRoot);
+        }
+        SHCreateDirectoryExW(nullptr, cleanRoot.c_str(), nullptr);
+    } else if ((rootAttr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        DeleteRawReparseItem(cleanRoot);
+        SHCreateDirectoryExW(nullptr, cleanRoot.c_str(), nullptr);
+    }
 
     auto* ctx = new CloudMountContext();
     ctx->deviceId = device_id;
     ctx->displayName = display_name;
-    ctx->rootPath = local_root_path;
+    ctx->rootPath = cleanRoot;
     ctx->clsidStr = BuildExplorerNamespaceClsid(ctx->deviceId);
+    ctx->syncRootId = L"OpenMeld!" + GetCurrentUserSidString() + L"!" + ctx->deviceId;
     ctx->fetchDataCb = fetch_data_cb;
     ctx->fetchDirCb = fetch_dir_cb;
 
-    RegisterExplorerSidebarPin(ctx->clsidStr, ctx->displayName, ctx->rootPath);
+    const std::wstring iconResource = GetCurrentExecutableIconResource();
+    bool registeredSyncRoot = TryRegisterWinRtSyncRoot(
+        ctx->syncRootId,
+        ctx->deviceId,
+        ctx->displayName,
+        ctx->rootPath,
+        iconResource);
 
-    static const GUID kOpenMeldProviderId = {
-        0x4f4d454c, 0x4400, 0x4a2b, { 0x9c, 0x11, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 }
-    };
-    CF_SYNC_REGISTRATION reg{};
-    reg.StructSize = sizeof(reg);
-    reg.ProviderName = L"OpenMeld";
-    reg.ProviderVersion = L"0.5.0";
-    reg.SyncRootIdentity = device_id;
-    reg.SyncRootIdentityLength = static_cast<DWORD>((wcslen(device_id) + 1) * sizeof(wchar_t));
-    reg.ProviderId = kOpenMeldProviderId;
+    if (registeredSyncRoot) {
+        // Remove any legacy v0.5.0 manual CLSID pin so Explorer displays only the official Cloud Provider node with OpenMeld.exe,0 icon
+        UnregisterExplorerSidebarPinIfPresent(ctx->clsidStr);
+    } else {
+        // Fallback for minimal Windows SKUs without WinRT StorageProviderSyncRootManager
+        RegisterExplorerSidebarPin(ctx->clsidStr, ctx->displayName, ctx->rootPath, iconResource);
+        ctx->usedFallbackSidebarPin = true;
 
-    CF_SYNC_POLICIES policies{};
-    policies.StructSize = sizeof(policies);
-    policies.Hydration.Primary = CF_HYDRATION_POLICY_FULL;
-    // CF_POPULATION_POLICY_FULL (2) invokes OnCfFetchPlaceholders recursively on every unpopulated directory placeholder!
-    policies.Population.Primary = CF_POPULATION_POLICY_FULL;
-    policies.InSync = static_cast<CF_INSYNC_POLICY>(
-        CF_INSYNC_POLICY_TRACK_FILE_LAST_WRITE_TIME | CF_INSYNC_POLICY_PRESERVE_INSYNC_FOR_SYNC_ENGINE);
-    policies.HardLink = CF_HARDLINK_POLICY_NONE;
+        uint8_t existingRootInfo[512]{};
+        DWORD returnedLen = 0;
+        HRESULT hrCheck = CfGetSyncRootInfoByPath(
+            ctx->rootPath.c_str(),
+            CF_SYNC_ROOT_INFO_BASIC,
+            existingRootInfo,
+            static_cast<DWORD>(sizeof(existingRootInfo)),
+            &returnedLen);
 
-    HRESULT hr = CfRegisterSyncRoot(local_root_path, &reg, &policies, CF_REGISTER_FLAG_NONE);
-    if (FAILED(hr)) {
-        hr = CfRegisterSyncRoot(local_root_path, &reg, &policies, CF_REGISTER_FLAG_UPDATE);
+        if (FAILED(hrCheck)) {
+            static const GUID kOpenMeldProviderId = {
+                0x4f4d454c, 0x4400, 0x4a2b, { 0x9c, 0x11, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 }
+            };
+            CF_SYNC_REGISTRATION reg{};
+            reg.StructSize = sizeof(reg);
+            reg.ProviderName = L"OpenMeld";
+            reg.ProviderVersion = L"0.6.0";
+            reg.SyncRootIdentity = device_id;
+            reg.SyncRootIdentityLength = static_cast<DWORD>((wcslen(device_id) + 1) * sizeof(wchar_t));
+            reg.ProviderId = kOpenMeldProviderId;
+
+            CF_SYNC_POLICIES policies{};
+            policies.StructSize = sizeof(policies);
+            policies.Hydration.Primary = CF_HYDRATION_POLICY_FULL;
+            policies.Population.Primary = CF_POPULATION_POLICY_FULL;
+            policies.InSync = static_cast<CF_INSYNC_POLICY>(
+                CF_INSYNC_POLICY_TRACK_FILE_LAST_WRITE_TIME | CF_INSYNC_POLICY_PRESERVE_INSYNC_FOR_SYNC_ENGINE);
+            policies.HardLink = CF_HARDLINK_POLICY_NONE;
+
+            HRESULT hrReg = CfRegisterSyncRoot(ctx->rootPath.c_str(), &reg, &policies, CF_REGISTER_FLAG_NONE);
+            if (FAILED(hrReg)) {
+                hrReg = CfRegisterSyncRoot(ctx->rootPath.c_str(), &reg, &policies, CF_REGISTER_FLAG_UPDATE);
+            }
+            registeredSyncRoot = SUCCEEDED(hrReg);
+        } else {
+            registeredSyncRoot = true;
+        }
     }
-    if (SUCCEEDED(hr)) {
-        hr = CfConnectSyncRoot(
-            local_root_path,
+
+    if (registeredSyncRoot) {
+        HRESULT hrConn = CfConnectSyncRoot(
+            ctx->rootPath.c_str(),
             g_cfCallbacks,
             ctx,
             CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO
                 | CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH
                 | CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION,
             &ctx->connectionKey);
-        ctx->cfConnected = SUCCEEDED(hr);
+        ctx->cfConnected = SUCCEEDED(hrConn);
     }
 
     std::lock_guard<std::mutex> lk(g_mountsMtx);
@@ -753,34 +1125,67 @@ OM_API int om_cf_create_placeholder(
     uint64_t file_size,
     int64_t modified_unix_ms)
 {
-    if (!local_dir_path || !relative_name) return -1;
+    if (!local_dir_path || !relative_name || relative_name[0] == L'\0') return -1;
 
-    int64_t safeModMs = (std::max)(int64_t(0), modified_unix_ms);
-    LONGLONG ftTicks = (safeModMs * 10000LL) + 116444736000000000LL;
+    const bool wantDir = (is_directory != 0);
+    const int64_t safeModMs = (std::max)(int64_t(0), modified_unix_ms);
+    const LONGLONG ftTicks = (safeModMs * 10000LL) + kUnixEpochToFileTimeTicks;
+
+    std::wstring cleanDir = TrimTrailingSlashes(local_dir_path);
+    std::wstring fullChildPath = cleanDir + L"\\" + relative_name;
+    std::wstring idStr(relative_name);
+
+    // Zero redundant NTFS disk writes: skip rewriting if placeholder already matches FileSize + LastWriteTime (<= 1s)!
+    ExistingPlaceholderDisposition disp = InspectOrRefreshExistingPlaceholder(
+        fullChildPath,
+        idStr,
+        wantDir,
+        file_size,
+        ftTicks);
+    if (disp != ExistingPlaceholderDisposition::NeedCreate) {
+        return 0;
+    }
+
     LARGE_INTEGER ft{};
     ft.QuadPart = ftTicks;
 
     CF_PLACEHOLDER_CREATE_INFO info{};
     info.RelativeFileName = relative_name;
     info.FileIdentity = relative_name;
-    info.FileIdentityLength = static_cast<DWORD>(wcslen(relative_name) * sizeof(wchar_t));
+    info.FileIdentityLength = static_cast<DWORD>(idStr.size() * sizeof(wchar_t));
     info.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
     info.FsMetadata.BasicInfo.CreationTime = ft;
     info.FsMetadata.BasicInfo.LastAccessTime = ft;
     info.FsMetadata.BasicInfo.LastWriteTime = ft;
     info.FsMetadata.BasicInfo.ChangeTime = ft;
-    info.FsMetadata.BasicInfo.FileAttributes = is_directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
-    info.FsMetadata.FileSize.QuadPart = is_directory ? 0 : static_cast<LONGLONG>(file_size);
+    info.FsMetadata.BasicInfo.FileAttributes = wantDir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    info.FsMetadata.FileSize.QuadPart = wantDir ? 0 : static_cast<LONGLONG>(file_size);
 
     DWORD processed = 0;
-    HRESULT hr = CfCreatePlaceholders(local_dir_path, &info, 1, CF_CREATE_FLAG_NONE, &processed);
+    HRESULT hr = CfCreatePlaceholders(cleanDir.c_str(), &info, 1, CF_CREATE_FLAG_NONE, &processed);
+    if (hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) || hr == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)) {
+        return 0;
+    }
     return SUCCEEDED(hr) ? 0 : -1;
 }
 
 OM_API int om_cf_enable_dir_population(const wchar_t* local_dir_path) {
     if (!local_dir_path || local_dir_path[0] == L'\0') return -1;
 
-    std::wstring ext = EnsureExtendedLengthPath(local_dir_path);
+    std::wstring cleanDir = TrimTrailingSlashes(local_dir_path);
+    std::wstring ext = EnsureExtendedLengthPath(cleanDir);
+    WIN32_FILE_ATTRIBUTE_DATA attrData{};
+    if (!GetFileAttributesExW(ext.c_str(), GetFileExInfoStandard, &attrData)) {
+        if (GetLastError() == ERROR_CLOUD_FILE_METADATA_CORRUPT) {
+            DeleteRawReparseItem(cleanDir);
+        }
+        return -1;
+    }
+    if ((attrData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+        || (attrData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+        return -1;
+    }
+
     // Non-hydrating metadata handle: FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE (262272u)
     HANDLE hDir = CreateFileW(
         ext.c_str(),
@@ -792,9 +1197,20 @@ OM_API int om_cf_enable_dir_population(const wchar_t* local_dir_path) {
         nullptr);
     if (hDir == INVALID_HANDLE_VALUE) {
         if (GetLastError() == ERROR_CLOUD_FILE_METADATA_CORRUPT) {
-            DeleteRawReparseItem(local_dir_path);
+            DeleteRawReparseItem(cleanDir);
         }
         return -1;
+    }
+
+    FILE_ATTRIBUTE_TAG_INFO tagInfo{};
+    if (GetFileInformationByHandleEx(hDir, FileAttributeTagInfo, &tagInfo, sizeof(tagInfo))) {
+        CF_PLACEHOLDER_STATE state = CfGetPlaceholderStateFromAttributeTag(tagInfo.FileAttributes, tagInfo.ReparseTag);
+        if ((state & CF_PLACEHOLDER_STATE_PLACEHOLDER) != 0
+            && (state & CF_PLACEHOLDER_STATE_PARTIAL) != 0) {
+            // On-demand population is already enabled -> skip CfUpdatePlaceholder disk write!
+            CloseHandle(hDir);
+            return 0;
+        }
     }
 
     HRESULT hr = CfUpdatePlaceholder(
@@ -823,10 +1239,10 @@ OM_API void om_cf_unmount_device(void* mount_handle) {
     ctx->CancelAllFetches();
     if (ctx->cfConnected) {
         CfDisconnectSyncRoot(ctx->connectionKey);
-        CfUnregisterSyncRoot(ctx->rootPath.c_str());
     }
-    WipeSyncRootTreeRaw(ctx->rootPath);
-    UnregisterExplorerSidebarPin(ctx->clsidStr);
+    if (ctx->usedFallbackSidebarPin) {
+        UnregisterExplorerSidebarPinIfPresent(ctx->clsidStr);
+    }
     {
         std::lock_guard<std::mutex> lk(g_mountsMtx);
         g_activeMounts.erase(

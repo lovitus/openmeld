@@ -25,6 +25,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
+/// Alpha-transparent `64x64` Green Penguin + 4-Pane Frosted Glass brand icon (`image/png`).
+pub const FAVICON_PNG_BYTES: &[u8] = include_bytes!("../assets/favicon.png");
+
 /// Pairing codes expire 5 minutes (`300s`) after generation or rotation.
 pub const PAIRING_CODE_TTL: Duration = Duration::from_secs(300);
 /// Per-IP brute-force exponential backoff bounds (`2s` initial, capped at `120s`).
@@ -201,6 +204,8 @@ pub async fn start_web_desktop_host(
 
     let app = Router::new()
         .route("/", get(serve_index))
+        .route("/favicon.png", get(serve_favicon))
+        .route("/favicon.ico", get(serve_favicon))
         .route("/app.js", get(serve_js))
         .route("/styles.css", get(serve_css))
         .route("/ws", get(ws_handler))
@@ -256,6 +261,17 @@ async fn serve_js() -> Response {
             (header::PRAGMA, "no-cache"),
         ],
         SELF_CONTAINED_APP_JS,
+    )
+        .into_response()
+}
+
+async fn serve_favicon() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        FAVICON_PNG_BYTES,
     )
         .into_response()
 }
@@ -693,13 +709,14 @@ const SELF_CONTAINED_INDEX_HTML: &str = r#"<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OpenMeld Web Console</title>
+  <link rel="icon" type="image/png" href="/favicon.png" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <div id="auth-overlay" class="overlay">
     <div class="auth-card">
       <div class="brand-row">
-        <span class="brand-dot"></span>
+        <img class="brand-icon" src="/favicon.png" width="32" height="32" alt="OpenMeld" />
         <h1>OpenMeld Web Console</h1>
       </div>
       <p>输入 OpenMeld 桌面端显示的 6 位局域网连接码（5 分钟有效，含防爆破保护）即可通过 WebCodecs 实时操控手机屏幕、独立应用窗口、剪贴板与文件。</p>
@@ -750,6 +767,7 @@ const SELF_CONTAINED_INDEX_HTML: &str = r#"<!DOCTYPE html>
 
     <footer class="taskbar">
       <div class="taskbar-left">
+        <img class="taskbar-brand-icon" src="/favicon.png" width="24" height="24" alt="OpenMeld" title="OpenMeld Web Console" />
         <button id="start-btn" class="pill-btn">应用启动器</button>
         <button id="main-screen-btn" class="primary-btn">手机主屏镜像</button>
         <button id="tools-btn" class="pill-btn">剪贴板与文件</button>
@@ -785,8 +803,9 @@ body { background: radial-gradient(circle at 18% 15%, #17233a 0%, #090d16 70%); 
 .hidden { display: none !important; }
 .overlay { display: flex; align-items: center; justify-content: center; height: 100vh; padding: 16px; }
 .auth-card { background: var(--panel); border: 1px solid var(--border); backdrop-filter: blur(22px); padding: 30px; border-radius: 16px; width: 440px; max-width: 100%; box-shadow: 0 24px 56px rgba(0,0,0,0.6); }
-.brand-row { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
-.brand-dot { width: 11px; height: 11px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+.brand-row { display: flex; align-items: center; gap: 11px; margin-bottom: 12px; }
+.brand-icon { width: 32px; height: 32px; flex-shrink: 0; filter: drop-shadow(0 2px 8px rgba(56, 189, 248, 0.25)); }
+.taskbar-brand-icon { width: 24px; height: 24px; flex-shrink: 0; margin-right: 2px; filter: drop-shadow(0 1px 4px rgba(56, 189, 248, 0.22)); }
 .auth-card h1 { font-size: 20px; font-weight: 600; }
 .auth-card p { font-size: 13.5px; color: var(--muted); line-height: 1.55; margin-bottom: 18px; }
 .auth-row { display: flex; gap: 10px; }
@@ -976,9 +995,14 @@ const SELF_CONTAINED_APP_JS: &str = r#"(() => {
         break;
       case "display_opened": {
         const id = msg.display_id;
-        if (msg.package_name && pendingAppWindows.has(msg.package_name)) {
-          const wObj = pendingAppWindows.get(msg.package_name);
-          pendingAppWindows.delete(msg.package_name);
+        const uid = msg.user_id || 0;
+        const compositeKey = msg.package_name ? `${msg.package_name}#${uid}` : "";
+        const matchedKey = pendingAppWindows.has(compositeKey)
+          ? compositeKey
+          : (msg.package_name && pendingAppWindows.has(msg.package_name) ? msg.package_name : "");
+        if (matchedKey) {
+          const wObj = pendingAppWindows.get(matchedKey);
+          pendingAppWindows.delete(matchedKey);
           wObj.displayId = id;
           wObj.remoteW = msg.width || wObj.remoteW;
           wObj.remoteH = msg.height || wObj.remoteH;
@@ -1388,20 +1412,27 @@ const SELF_CONTAINED_APP_JS: &str = r#"(() => {
     const q = appFilter.value.trim().toLowerCase();
     appGrid.innerHTML = "";
     allApps
-      .filter((a) => !q || (a.label || "").toLowerCase().includes(q) || (a.package_name || "").toLowerCase().includes(q))
+      .filter((a) => !q || (a.label || "").toLowerCase().includes(q) || (a.package_name || "").toLowerCase().includes(q) || (a.profile_name || "").toLowerCase().includes(q))
       .forEach((app) => {
+        const uid = app.user_id || 0;
+        const isWork = uid > 0 || !!app.is_work_profile;
         const b = document.createElement("button");
         b.className = "app-item";
         const iconHtml = app.icon_png_b64
           ? `<img class="app-icon" src="data:image/png;base64,${app.icon_png_b64}" alt="" />`
           : `<div class="app-icon">${escapeHtml((app.label || app.package_name || "A").slice(0, 1))}</div>`;
-        b.innerHTML = `${iconHtml}<span>${escapeHtml(app.label || app.package_name)}</span>`;
+        const displayTitle = isWork
+          ? `${app.label || app.package_name} (${app.profile_name || "工作"})`
+          : (app.label || app.package_name);
+        b.innerHTML = `${iconHtml}<span>${escapeHtml(displayTitle)}</span>`;
         b.onclick = () => {
           startDrawer.classList.add("hidden");
-          spawnWindow(app.label || app.package_name, -1, app.package_name);
+          const slotKey = `${app.package_name}#${uid}`;
+          spawnWindow(displayTitle, -1, slotKey);
           sendJson({
             type: "open_meld_app_display",
             package_name: app.package_name,
+            user_id: uid,
             width: 960,
             height: 1440,
             dpi: 240,
@@ -1578,5 +1609,21 @@ mod tests {
         assert!(gate
             .verify_attempt(honest_ip, "482910", t0 + Duration::from_secs(315))
             .is_ok());
+    }
+
+    #[test]
+    fn embedded_64x64_transparent_favicon_and_html_brand_wiring() {
+        assert_eq!(&FAVICON_PNG_BYTES[0..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&FAVICON_PNG_BYTES[12..16], b"IHDR");
+        let w = u32::from_be_bytes(FAVICON_PNG_BYTES[16..20].try_into().unwrap());
+        let h = u32::from_be_bytes(FAVICON_PNG_BYTES[20..24].try_into().unwrap());
+        let bit_depth = FAVICON_PNG_BYTES[24];
+        let color_type = FAVICON_PNG_BYTES[25];
+        assert_eq!((w, h), (64, 64));
+        assert_eq!(bit_depth, 8);
+        assert_eq!(color_type, 6); // 8-bit RGBA with alpha channel
+        assert!(SELF_CONTAINED_INDEX_HTML
+            .contains(r#"<link rel="icon" type="image/png" href="/favicon.png" />"#));
+        assert!(SELF_CONTAINED_INDEX_HTML.contains(r#"class="brand-icon" src="/favicon.png""#));
     }
 }

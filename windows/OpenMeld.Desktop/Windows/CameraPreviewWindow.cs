@@ -25,6 +25,7 @@ public sealed class CameraPreviewWindow : Window
         _frontFacing = initialFrontFacing;
 
         Title = $"OpenMeld 手机高清镜头 — {(_frontFacing ? "前置" : "后置主摄")} (720p@30fps)";
+        Icon = FluentTheme.BrandAppIconImageSource;
         Width = 760;
         Height = 490;
         Background = new SolidColorBrush(Color.FromRgb(15, 23, 42));

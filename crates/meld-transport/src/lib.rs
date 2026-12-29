@@ -21,15 +21,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::process::Command;
-use tokio::sync::{broadcast, mpsc, oneshot, Notify};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
 
 pub const DEFAULT_DAEMON_IPC_PORT: u16 = 27183;
 pub const DEFAULT_ADB_SERVER_PORT: u16 = 5037;
 pub const REMOTE_DEX_PATH: &str = "/data/local/tmp/openmeld-server.dex";
 pub const REMOTE_DEX_SHA256_PATH: &str = "/data/local/tmp/openmeld-server.dex.sha256";
 pub const REMOTE_APK_SHA256_PATH: &str = "/data/local/tmp/openmeld-helper.apk.sha256";
+pub const LEGACY_REMOTE_LOG_PATH: &str = "/data/local/tmp/openmeld-server.log";
+pub const LEGACY_REMOTE_ICON_CACHE_PATH: &str = "/data/local/tmp/OpenMeldLock/app_icons_96_v1.dat";
 pub const SERVER_MAIN_CLASS: &str = "org.openmeld.server.OpenMeldServer";
-pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.5.0";
+pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.6.0";
 /// Bulk `FileChunk` slice cap (`32 KiB`) so an in-flight chunk yields to `InputFast` in `< 0.5 ms`.
 pub const FILE_CHUNK_SLICE_BYTES: usize = 32 * 1024;
 
@@ -37,6 +39,10 @@ pub const FILE_CHUNK_SLICE_BYTES: usize = 32 * 1024;
 pub const SAFE_VOLUME_CLAMP_SHELL_CMD: &str =
     "(cmd media_session volume --stream 3 --set 1 || media volume --stream 3 --set 1) >/dev/null 2>&1 || true; \
      (cmd media_session volume --stream 0 --set 1 || media volume --stream 0 --set 1) >/dev/null 2>&1 || true";
+
+fn default_true() -> bool {
+    true
+}
 
 fn default_swipe_duration_ms() -> u64 {
     300
@@ -404,7 +410,7 @@ impl AdbBridge {
         &self,
     ) -> Result<(mpsc::Receiver<Vec<AdbDeviceInfo>>, tokio::task::AbortHandle)> {
         let bridge = self.clone();
-        let (tx, rx) = mpsc::channel::<Vec<AdbDeviceInfo>>(32);
+        let (tx, rx) = mpsc::channel::<Vec<AdbDeviceInfo>>(16);
         let join = tokio::spawn(async move {
             let mut attempt = 0u32;
             loop {
@@ -432,6 +438,12 @@ impl AdbBridge {
             }
         });
         Ok((rx, join.abort_handle()))
+    }
+
+    /// Starts an event-driven `AdbDeviceTracker` backed by ADB's push-based `host:track-devices-l`
+    /// TCP smart-socket stream (`0.00%` idle CPU, zero interval polling timers).
+    pub fn start_device_tracker(&self) -> AdbDeviceTracker {
+        AdbDeviceTracker::start(self.clone())
     }
 
     /// Queries ADB server protocol version via `host:version` TCP smart-socket.
@@ -482,6 +494,7 @@ impl AdbBridge {
     }
 
     /// Executes an ADB Shell v2 command while streaming arbitrary-sized stdin in 64 KiB `ShellPacket::Stdin` (0) frames.
+    /// Avoids allocating a 64 KiB buffer when `stdin_reader` is empty or small (`<= 4 KiB`).
     pub async fn smart_shell_v2_streaming_stdin<R: AsyncRead + Unpin>(
         &self,
         serial: &str,
@@ -494,15 +507,27 @@ impl AdbBridge {
                 .smart_open_transport(serial, &format!("shell,v2,raw:{command}"))
                 .await?;
 
-            let mut pkt = vec![0u8; 5 + 65536];
-            loop {
-                let n = stdin_reader.read(&mut pkt[5..]).await?;
-                if n == 0 {
-                    break;
+            let mut small_probe = [0u8; 4096];
+            let first_n = stdin_reader.read(&mut small_probe).await?;
+            if first_n > 0 {
+                let mut first_hdr = [0u8; 5];
+                first_hdr[0] = 0; // ShellPacket::Stdin
+                first_hdr[1..5].copy_from_slice(&(first_n as u32).to_le_bytes());
+                stream.write_all(&first_hdr).await?;
+                stream.write_all(&small_probe[..first_n]).await?;
+
+                if first_n == small_probe.len() {
+                    let mut pkt = vec![0u8; 5 + 65536];
+                    loop {
+                        let n = stdin_reader.read(&mut pkt[5..]).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        pkt[0] = 0; // ShellPacket::Stdin
+                        pkt[1..5].copy_from_slice(&(n as u32).to_le_bytes());
+                        stream.write_all(&pkt[..5 + n]).await?;
+                    }
                 }
-                pkt[0] = 0; // ShellPacket::Stdin
-                pkt[1..5].copy_from_slice(&(n as u32).to_le_bytes());
-                stream.write_all(&pkt[..5 + n]).await?;
             }
             // ShellPacket::CloseStdin = 4
             stream.write_all(&[4u8, 0, 0, 0, 0]).await?;
@@ -697,14 +722,15 @@ impl AdbBridge {
         Ok(())
     }
 
-    /// Ensures `openmeld-server.dex` and `openmeld-helper.apk` (`versionName == 0.5.0`) are up to date
+    /// Ensures `openmeld-server.dex` and `openmeld-helper.apk` (`versionName == 0.6.0`) are up to date
     /// and `@openmeld` abstract Unix socket is listening.
     ///
     /// Fast warm path (`< 50 ms`): performs a single combined SHA-256 + `versionName` + `/proc/net/unix`
-    /// readiness probe over `shell,v2,raw:`. When DEX SHA-256, APK SHA-256 + `versionName=0.5.0`, and
+    /// readiness probe over `shell,v2,raw:`. When DEX SHA-256, APK SHA-256 + `versionName=0.6.0`, and
     /// `@openmeld` all match and `!force_restart`, returns immediately without re-pushing DEX or restarting
     /// `OpenMeldServer`. Whenever `openmeld-server.dex` changed (or `force_restart` is true), cleanly
-    /// terminates the older server process and launches the updated DEX.
+    /// terminates the older server + any legacy `openmeld_ime_watchdog` processes, deletes stale flash logs,
+    /// and launches the updated DEX with `>/dev/null 2>&1` (`0` Android flash disk writes).
     pub async fn ensure_device_server_ready(
         &self,
         serial: &str,
@@ -738,7 +764,10 @@ impl AdbBridge {
         };
 
         let probe_cmd = format!(
-            "DEX_OK=0; if [ -s {REMOTE_DEX_PATH} ] && [ \"$(cat {REMOTE_DEX_SHA256_PATH} 2>/dev/null)\" = '{dex_sha256}' ]; then DEX_OK=1; fi; \
+            "if [ -e {LEGACY_REMOTE_LOG_PATH} ] || [ -e {LEGACY_REMOTE_ICON_CACHE_PATH} ] || [ -e {LEGACY_REMOTE_ICON_CACHE_PATH}.tmp ]; then \
+                 rm -f {LEGACY_REMOTE_LOG_PATH} {LEGACY_REMOTE_ICON_CACHE_PATH} {LEGACY_REMOTE_ICON_CACHE_PATH}.tmp >/dev/null 2>&1 || true; \
+             fi; \
+             DEX_OK=0; if [ -s {REMOTE_DEX_PATH} ] && [ \"$(cat {REMOTE_DEX_SHA256_PATH} 2>/dev/null)\" = '{dex_sha256}' ]; then DEX_OK=1; fi; \
              SOCK_OK=0; if grep -q ' @openmeld$' /proc/net/unix 2>/dev/null; then SOCK_OK=1; fi; \
              APK_OK=0; {apk_probe_clause}; \
              printf '%s %s %s\\n' \"$DEX_OK\" \"$SOCK_OK\" \"$APK_OK\""
@@ -835,24 +864,29 @@ impl AdbBridge {
         }
 
         if need_server_restart {
-            // 1) Terminate any previous OpenMeldServer instance in an isolated shell call
-            //    so `pkill -f` never matches the launch clause in the same `sh -c` `/proc/<pid>/cmdline`.
+            // 1) Terminate any previous OpenMeldServer instance, wipe any leftover legacy
+            //    `openmeld_ime_watchdog` / `ImeWatchdogMain` zombie processes, and delete stale
+            //    `/data/local/tmp/openmeld-server.log` + `/data/local/tmp/OpenMeldLock/app_icons_96_v1.dat`
+            //    in an isolated shell call (`[o]...` prevents `pkill -f` matching `sh -c` itself).
+            let cleanup_cmd = format!(
+                "pkill -f '[o]rg.openmeld.server.OpenMeldServer' >/dev/null 2>&1 || true; \
+                 pkill -f '[o]penmeld_ime_watchdog' >/dev/null 2>&1 || true; \
+                 pkill -9 -f '[o]penmeld_ime_watchdog' >/dev/null 2>&1 || true; \
+                 pkill -9 -f '[I]meWatchdogMain' >/dev/null 2>&1 || true; \
+                 rm -f {LEGACY_REMOTE_LOG_PATH} {LEGACY_REMOTE_ICON_CACHE_PATH} {LEGACY_REMOTE_ICON_CACHE_PATH}.tmp >/dev/null 2>&1 || true"
+            );
             let _ = self
-                .smart_shell_v2(
-                    serial,
-                    "pkill -f '[o]rg.openmeld.server.OpenMeldServer' >/dev/null 2>&1 || true",
-                    &[],
-                    Duration::from_secs(5),
-                )
+                .smart_shell_v2(serial, &cleanup_cmd, &[], Duration::from_secs(5))
                 .await;
 
-            // 2) Launch OpenMeldServer in its own detached session (`setsid` with `nohup` fallback),
+            // 2) Launch OpenMeldServer in its own detached session (`setsid` with `nohup` fallback)
+            //    redirected to `>/dev/null 2>&1` (ZERO Android flash storage writes!),
             //    kick companion MeldBridgeService, and poll `/proc/net/unix` at 30ms cadence until `@openmeld` binds.
             let launch_script = format!(
                 "if command -v setsid >/dev/null 2>&1; then \
-                     CLASSPATH={REMOTE_DEX_PATH} setsid app_process / {SERVER_MAIN_CLASS} --port {lan_listen_port} >/data/local/tmp/openmeld-server.log 2>&1 </dev/null & \
+                     CLASSPATH={REMOTE_DEX_PATH} setsid app_process / {SERVER_MAIN_CLASS} --port {lan_listen_port} >/dev/null 2>&1 </dev/null & \
                  else \
-                     (CLASSPATH={REMOTE_DEX_PATH} nohup app_process / {SERVER_MAIN_CLASS} --port {lan_listen_port} >/data/local/tmp/openmeld-server.log 2>&1 </dev/null &); \
+                     (CLASSPATH={REMOTE_DEX_PATH} nohup app_process / {SERVER_MAIN_CLASS} --port {lan_listen_port} >/dev/null 2>&1 </dev/null &); \
                  fi; \
                  am startservice -n org.openmeld.helper/.MeldBridgeService >/dev/null 2>&1 || true; \
                  i=0; while [ $i -lt 150 ]; do grep -q ' @openmeld$' /proc/net/unix 2>/dev/null && exit 0; (sleep 0.03 2>/dev/null || sleep 0.1); i=$((i+1)); done; exit 0"
@@ -864,7 +898,7 @@ impl AdbBridge {
         Ok(())
     }
 
-    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.5.0`)
+    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.6.0`)
     /// entirely over native ADB TCP smart-sockets, starts the UID 2000 server if needed, and forwards
     /// a local TCP port to `localabstract:openmeld`.
     pub async fn bootstrap_device_server(
@@ -1115,6 +1149,71 @@ impl AdbBridge {
     }
 }
 
+/// Event-driven ADB device watcher backed by `host:track-devices-l` over `127.0.0.1:5037`.
+/// Blocks purely on passive TCP socket `await` (`0.00%` idle CPU, zero polling timers) and publishes
+/// instantaneous device snapshots over a `tokio::sync::watch` channel.
+pub struct AdbDeviceTracker {
+    rx: watch::Receiver<Vec<AdbDeviceInfo>>,
+    abort: tokio::task::AbortHandle,
+}
+
+impl AdbDeviceTracker {
+    pub fn start(bridge: AdbBridge) -> Self {
+        let (tx, rx) = watch::channel::<Vec<AdbDeviceInfo>>(Vec::new());
+        let join = tokio::spawn(async move {
+            let mut attempt = 0u32;
+            loop {
+                if tx.is_closed() {
+                    return;
+                }
+                if let Ok(mut stream) = bridge.connect_smart_socket().await {
+                    if adb_smart_request(&mut stream, "host:track-devices-l")
+                        .await
+                        .is_ok()
+                    {
+                        attempt = 0;
+                        while let Ok(snapshot) = adb_smart_read_len_string(&mut stream).await {
+                            let parsed = parse_adb_devices_l(&snapshot);
+                            if tx.send(parsed).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                if tx.is_closed() {
+                    return;
+                }
+                tokio::time::sleep(ReconnectBackoff::delay(attempt)).await;
+                attempt = attempt.saturating_add(1);
+            }
+        });
+        Self {
+            rx,
+            abort: join.abort_handle(),
+        }
+    }
+
+    /// Returns the latest cached ADB device snapshot without any I/O or allocation beyond cloning the list.
+    pub fn devices(&self) -> Vec<AdbDeviceInfo> {
+        self.rx.borrow().clone()
+    }
+
+    /// Subscribes an additional zero-polling `watch::Receiver` to device plug/unplug transitions.
+    pub fn subscribe(&self) -> watch::Receiver<Vec<AdbDeviceInfo>> {
+        self.rx.clone()
+    }
+
+    pub fn stop(&self) {
+        self.abort.abort();
+    }
+}
+
+impl Drop for AdbDeviceTracker {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
 // ==================== Outbound Priority Scheduling & Pointer Coalescing ====================
 
 #[derive(Debug, Clone)]
@@ -1323,6 +1422,9 @@ impl MirrorSessionCoordinator {
                 }
             }
         }
+        if g.high.capacity() > 256 {
+            g.high.shrink_to(64);
+        }
         count
     }
 
@@ -1335,6 +1437,9 @@ impl MirrorSessionCoordinator {
         }
         if let Some(frame) = g.control.pop_front() {
             frame.encode_into(dst);
+            if g.control.is_empty() && g.control.capacity() > 64 {
+                g.control.shrink_to(16);
+            }
             true
         } else {
             false
@@ -1762,9 +1867,55 @@ pub fn compute_directional_swipe(
     }
 }
 
+/// Formats an `AppEntry` line for `phone_apps`, tagging Work Profile apps (`user_id > 0` or `is_work_profile`)
+/// as `[work user=<id> "<profile>"]` (e.g. `[work user=10 "壶中界"]`) and games as `[game]`.
+pub fn format_mcp_app_line(a: &AppEntry) -> String {
+    let lbl = if a.label.is_empty() {
+        &a.package_name
+    } else {
+        &a.label
+    };
+    let is_work = a.user_id > 0 || a.is_work_profile;
+    let mut suffix = String::new();
+    if is_work {
+        let prof = a.profile_name.trim();
+        if prof.is_empty() {
+            suffix.push_str(&format!(" [work user={}]", a.user_id));
+        } else {
+            suffix.push_str(&format!(" [work user={} \"{}\"]", a.user_id, prof));
+        }
+    }
+    if a.is_game {
+        suffix.push_str(" [game]");
+    }
+    format!("{lbl} — {}{suffix}", a.package_name)
+}
+
+fn strip_app_icons_for_metadata_cache(apps: &[AppEntry]) -> Vec<AppEntry> {
+    apps.iter()
+        .map(|a| AppEntry {
+            package_name: a.package_name.clone(),
+            label: a.label.clone(),
+            launch_activity: a.launch_activity.clone(),
+            version_name: a.version_name.clone(),
+            is_system: a.is_system,
+            is_game: a.is_game,
+            icon_png_b64: None,
+            user_id: a.user_id,
+            is_work_profile: a.is_work_profile,
+            profile_name: a.profile_name.clone(),
+        })
+        .collect()
+}
+
 /// Resolves an app launch query against the device app catalog by exact package name,
-/// exact display label (case-insensitive), unique substring match, or package fallback.
-pub fn resolve_launch_target(query: &str, catalog: &[AppEntry]) -> Result<(String, String)> {
+/// exact display label (case-insensitive), unique substring match, or package fallback,
+/// honoring an optional Android `user_id` (`0` = Personal, `>0` = Work Profile e.g. `10`).
+pub fn resolve_launch_target_for_user(
+    query: &str,
+    requested_user_id: Option<i32>,
+    catalog: &[AppEntry],
+) -> Result<(String, String, i32)> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Err(anyhow!(
@@ -1772,29 +1923,76 @@ pub fn resolve_launch_target(query: &str, catalog: &[AppEntry]) -> Result<(Strin
         ));
     }
 
-    if let Some(exact_pkg) = catalog.iter().find(|a| a.package_name == trimmed) {
-        let label = if exact_pkg.label.is_empty() {
-            exact_pkg.package_name.clone()
+    let select_best_entry = |matches: &[&AppEntry]| -> Option<(String, String, i32)> {
+        if matches.is_empty() {
+            return None;
+        }
+        let chosen = if let Some(uid) = requested_user_id {
+            matches
+                .iter()
+                .copied()
+                .find(|a| a.user_id == uid)
+                .unwrap_or(matches[0])
         } else {
-            exact_pkg.label.clone()
+            matches
+                .iter()
+                .copied()
+                .find(|a| a.user_id == 0 && !a.is_work_profile)
+                .unwrap_or(matches[0])
         };
-        return Ok((exact_pkg.package_name.clone(), label));
+        let label = if chosen.label.is_empty() {
+            chosen.package_name.clone()
+        } else {
+            chosen.label.clone()
+        };
+        let resolved_uid = requested_user_id.unwrap_or(chosen.user_id);
+        Some((chosen.package_name.clone(), label, resolved_uid))
+    };
+
+    let pool: Vec<&AppEntry> = if let Some(uid) = requested_user_id {
+        let exact_user: Vec<&AppEntry> = catalog.iter().filter(|a| a.user_id == uid).collect();
+        if exact_user.is_empty() {
+            catalog.iter().collect()
+        } else {
+            exact_user
+        }
+    } else {
+        catalog.iter().collect()
+    };
+
+    let exact_pkgs: Vec<&AppEntry> = pool
+        .iter()
+        .copied()
+        .filter(|a| a.package_name == trimmed)
+        .collect();
+    if let Some(hit) = select_best_entry(&exact_pkgs) {
+        return Ok(hit);
     }
 
     let q_lower = trimmed.to_lowercase();
-    if let Some(exact_label) = catalog.iter().find(|a| a.label.to_lowercase() == q_lower) {
-        return Ok((exact_label.package_name.clone(), exact_label.label.clone()));
+    let exact_labels: Vec<&AppEntry> = pool
+        .iter()
+        .copied()
+        .filter(|a| a.label.to_lowercase() == q_lower)
+        .collect();
+    let distinct_exact_pkgs: BTreeSet<&str> =
+        exact_labels.iter().map(|a| a.package_name.as_str()).collect();
+    if distinct_exact_pkgs.len() == 1 {
+        if let Some(hit) = select_best_entry(&exact_labels) {
+            return Ok(hit);
+        }
     }
 
-    let label_matches: Vec<&AppEntry> = catalog
+    let label_matches: Vec<&AppEntry> = pool
         .iter()
+        .copied()
         .filter(|a| a.label.to_lowercase().contains(&q_lower))
         .collect();
     let candidates = if !label_matches.is_empty() {
         label_matches
     } else {
-        catalog
-            .iter()
+        pool.iter()
+            .copied()
             .filter(|a| a.package_name.to_lowercase().contains(&q_lower))
             .collect()
     };
@@ -1802,19 +2000,15 @@ pub fn resolve_launch_target(query: &str, catalog: &[AppEntry]) -> Result<(Strin
     let distinct_pkgs: BTreeSet<&str> =
         candidates.iter().map(|a| a.package_name.as_str()).collect();
     if distinct_pkgs.len() == 1 {
-        let hit = candidates[0];
-        let label = if hit.label.is_empty() {
-            hit.package_name.clone()
-        } else {
-            hit.label.clone()
-        };
-        return Ok((hit.package_name.clone(), label));
+        if let Some(hit) = select_best_entry(&candidates) {
+            return Ok(hit);
+        }
     }
     if distinct_pkgs.len() > 1 {
         let options: Vec<String> = candidates
             .iter()
             .take(10)
-            .map(|a| format!("{} — {}", a.label, a.package_name))
+            .map(|a| format_mcp_app_line(a))
             .collect();
         return Err(anyhow!(
             "Several apps match \"{trimmed}\"; call phone_launch_app with one package:\n{}",
@@ -1823,12 +2017,23 @@ pub fn resolve_launch_target(query: &str, catalog: &[AppEntry]) -> Result<(Strin
     }
 
     if trimmed.contains('.') && !trimmed.contains(' ') {
-        return Ok((trimmed.to_string(), trimmed.to_string()));
+        return Ok((
+            trimmed.to_string(),
+            trimmed.to_string(),
+            requested_user_id.unwrap_or(0),
+        ));
     }
 
     Err(anyhow!(
         "No app matches \"{trimmed}\". Use phone_apps to see installed apps."
     ))
+}
+
+/// Resolves an app launch query against the device app catalog by exact package name,
+/// exact display label (case-insensitive), unique substring match, or package fallback.
+pub fn resolve_launch_target(query: &str, catalog: &[AppEntry]) -> Result<(String, String)> {
+    let (pkg, label, _) = resolve_launch_target_for_user(query, None, catalog)?;
+    Ok((pkg, label))
 }
 
 pub struct MeldSession {
@@ -1958,7 +2163,7 @@ impl MeldSession {
 
         let coordinator = Arc::new(MirrorSessionCoordinator::new());
         let (tx_bulk_chunks, mut rx_bulk_chunks) = mpsc::channel::<WireFrame>(128);
-        let (event_bus, _) = broadcast::channel::<SessionEvent>(1024);
+        let (event_bus, _) = broadcast::channel::<SessionEvent>(256);
         let pending_control: Arc<Mutex<HashMap<u64, oneshot::Sender<ControlMessage>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_chunks: Arc<Mutex<HashMap<u64, mpsc::Sender<Bytes>>>> =
@@ -1970,7 +2175,7 @@ impl MeldSession {
             device_hello: RwLock::new(None),
             mounted_sync_root: RwLock::new(None),
             vfs_cache: Arc::new(BoundedVfsCache::new(
-                32 * 1024 * 1024,
+                8 * 1024 * 1024,
                 Duration::from_secs(15),
             )),
             cached_video_configs: RwLock::new(HashMap::new()),
@@ -2022,7 +2227,7 @@ impl MeldSession {
                     break;
                 }
 
-                if write_buf.capacity() > 256 * 1024 {
+                if write_buf.capacity() > 64 * 1024 {
                     write_buf = BytesMut::with_capacity(16 * 1024);
                 }
 
@@ -2071,7 +2276,7 @@ impl MeldSession {
                                         .cached_video_configs
                                         .write()
                                         .insert(hdr.display_id, frame.payload.clone());
-                                } else if hdr.is_keyframe {
+                                } else if hdr.is_keyframe && frame.payload.len() <= 512 * 1024 {
                                     session_r
                                         .cached_video_keyframes
                                         .write()
@@ -2130,7 +2335,8 @@ impl MeldSession {
                                             *session_r.device_hello.write() = Some(msg.clone());
                                         }
                                         ControlMessage::ListAppsResponse { apps } => {
-                                            *session_r.cached_apps.write() = apps.clone();
+                                            *session_r.cached_apps.write() =
+                                                strip_app_icons_for_metadata_cache(apps);
                                         }
                                         ControlMessage::ClipboardUpdate { text, .. } => {
                                             if let Some(t) = text {
@@ -2284,6 +2490,10 @@ impl MeldSession {
         self.connected.store(false, Ordering::SeqCst);
         self.pending_control.lock().clear();
         self.pending_chunks.lock().clear();
+        self.vfs_cache.clear();
+        self.cached_video_configs.write().clear();
+        self.cached_video_keyframes.write().clear();
+        self.cached_apps.write().clear();
         for h in self.task_aborts.lock().drain(..) {
             h.abort();
         }
@@ -2579,7 +2789,7 @@ impl MeldSession {
         .ok()
         .flatten()
         .ok_or_else(|| anyhow!("timed out listing launchable apps"))?;
-        *self.cached_apps.write() = apps.clone();
+        *self.cached_apps.write() = strip_app_icons_for_metadata_cache(&apps);
         Ok(apps)
     }
 
@@ -2916,6 +3126,8 @@ pub enum DaemonIpcRequest {
         app: String,
         #[serde(default, alias = "inFusionWindow")]
         in_fusion_window: bool,
+        #[serde(default, alias = "userId")]
+        user_id: Option<i32>,
         #[serde(default)]
         task_id: Option<String>,
         #[serde(default)]
@@ -2928,6 +3140,12 @@ pub enum DaemonIpcRequest {
         serial: Option<String>,
         #[serde(default)]
         query: Option<String>,
+        #[serde(default = "default_true", alias = "includeWorkProfile")]
+        include_work_profile: bool,
+        #[serde(default, alias = "workOnly")]
+        work_only: bool,
+        #[serde(default, alias = "userId")]
+        user_id: Option<i32>,
     },
     WaitFor {
         #[serde(default)]
@@ -3010,6 +3228,9 @@ pub async fn start_daemon_ipc_listener(
                         if sock.write_all(&framed_out).await.is_err() {
                             break;
                         }
+                    }
+                    if framed_out.capacity() > 64 * 1024 {
+                        framed_out = Vec::with_capacity(4096);
                     }
                 }
             });
@@ -3755,6 +3976,7 @@ pub async fn handle_daemon_ipc_request(
             display_id,
             app,
             in_fusion_window,
+            user_id,
             task_id,
             task_name,
             tool_name,
@@ -3767,23 +3989,31 @@ pub async fn handle_daemon_ipc_request(
             }
             let disp = display_id.unwrap_or(0);
             let cached = sess.cached_apps.read().clone();
-            let (resolved_pkg, resolved_label) = match resolve_launch_target(&app, &cached) {
-                Ok(pair) if !cached.is_empty() => pair,
-                _ => {
-                    let refreshed = sess.fetch_apps_catalog().await.unwrap_or_default();
-                    match resolve_launch_target(&app, &refreshed) {
-                        Ok(pair) => pair,
-                        Err(e) => return serde_json::json!({"ok": false, "error": e.to_string()}),
+            let (resolved_pkg, resolved_label, resolved_uid) =
+                match resolve_launch_target_for_user(&app, user_id, &cached) {
+                    Ok(triple) if !cached.is_empty() => triple,
+                    _ => {
+                        let refreshed = sess.fetch_apps_catalog().await.unwrap_or_default();
+                        match resolve_launch_target_for_user(&app, user_id, &refreshed) {
+                            Ok(triple) => triple,
+                            Err(e) => {
+                                return serde_json::json!({"ok": false, "error": e.to_string()})
+                            }
+                        }
                     }
-                }
-            };
+                };
 
+            let profile_suffix = if resolved_uid > 0 {
+                format!(" [work user={resolved_uid}]")
+            } else {
+                String::new()
+            };
             sess.emit_mcp_activity_step(
                 &task_id.unwrap_or_default(),
                 &task_name.unwrap_or_default(),
                 tool_name.as_deref().unwrap_or("phone_launch_app"),
                 "Launch",
-                &format!("Launch {resolved_label} ({resolved_pkg})"),
+                &format!("Launch {resolved_label} ({resolved_pkg}){profile_suffix}"),
                 disp,
                 None,
                 None,
@@ -3793,17 +4023,33 @@ pub async fn handle_daemon_ipc_request(
                 None,
             );
 
-            let _ = sess
-                .send_control(&ControlMessage::LaunchApp {
-                    package_name: resolved_pkg.clone(),
-                    in_meld_window: in_fusion_window,
-                    width: if in_fusion_window { 960 } else { 0 },
-                    height: if in_fusion_window { 1280 } else { 0 },
-                    dpi: if in_fusion_window { 240 } else { 0 },
-                })
-                .await;
+            if in_fusion_window {
+                let _ = sess
+                    .send_control(&ControlMessage::OpenMeldAppDisplay {
+                        package_name: resolved_pkg.clone(),
+                        activity: None,
+                        width: 960,
+                        height: 1280,
+                        dpi: 240,
+                        bitrate_bps: 8_000_000,
+                        pins_density: false,
+                        user_id: resolved_uid,
+                    })
+                    .await;
+            } else {
+                let _ = sess
+                    .send_control(&ControlMessage::LaunchApp {
+                        package_name: resolved_pkg.clone(),
+                        in_meld_window: false,
+                        width: 0,
+                        height: 0,
+                        dpi: 0,
+                        user_id: resolved_uid,
+                    })
+                    .await;
+            }
             tokio::time::sleep(Duration::from_millis(600)).await;
-            let note = format!("Opened {resolved_label} ({resolved_pkg}).");
+            let note = format!("Opened {resolved_label} ({resolved_pkg}){profile_suffix}.");
             match sess
                 .mcp_observe_formatted_on_display(false, None, false, Some(&note), display_id)
                 .await
@@ -3812,7 +4058,13 @@ pub async fn handle_daemon_ipc_request(
                 Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
             }
         }
-        DaemonIpcRequest::ListApps { serial, query } => {
+        DaemonIpcRequest::ListApps {
+            serial,
+            query,
+            include_work_profile,
+            work_only,
+            user_id,
+        } => {
             let Some(sess) = pick_session(sessions, serial.as_deref()) else {
                 return serde_json::json!({"ok": false, "error": "no active Android session"});
             };
@@ -3843,32 +4095,38 @@ pub async fn handle_daemon_ipc_request(
             let filtered: Vec<AppEntry> = apps
                 .into_iter()
                 .filter(|a| {
-                    q.is_empty()
-                        || a.label.to_lowercase().contains(&q)
+                    let is_work = a.user_id > 0 || a.is_work_profile;
+                    if !include_work_profile && is_work {
+                        return false;
+                    }
+                    if work_only && !is_work {
+                        return false;
+                    }
+                    if let Some(uid) = user_id {
+                        if a.user_id != uid {
+                            return false;
+                        }
+                    }
+                    if q.is_empty() {
+                        return true;
+                    }
+                    a.label.to_lowercase().contains(&q)
                         || a.package_name.to_lowercase().contains(&q)
+                        || a.profile_name.to_lowercase().contains(&q)
+                        || (is_work && (q == "work" || q == "工作"))
                 })
                 .collect();
 
+            const MAX_APP_LINES: usize = 300;
             let mut lines: Vec<String> = filtered
                 .iter()
-                .take(150)
-                .map(|a| {
-                    let lbl = if a.label.is_empty() {
-                        &a.package_name
-                    } else {
-                        &a.label
-                    };
-                    if a.is_game {
-                        format!("{lbl} — {} [game]", a.package_name)
-                    } else {
-                        format!("{lbl} — {}", a.package_name)
-                    }
-                })
+                .take(MAX_APP_LINES)
+                .map(format_mcp_app_line)
                 .collect();
-            if filtered.len() > 150 {
+            if filtered.len() > MAX_APP_LINES {
                 lines.push(format!(
                     "… {} more; pass query to narrow the list.",
-                    filtered.len() - 150
+                    filtered.len() - MAX_APP_LINES
                 ));
             }
             if lines.is_empty() {
@@ -4251,7 +4509,7 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
 
     #[test]
     fn mandatory_volume_safety_and_helper_version_constants() {
-        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.5.0");
+        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.6.0");
         assert_eq!(FILE_CHUNK_SLICE_BYTES, 32 * 1024);
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 3 --set 1"));
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 0 --set 1"));
@@ -4259,6 +4517,66 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
             parse_pm_install_session_id("Success: created install session [9182736]\n"),
             Some("9182736".to_string())
         );
+    }
+
+    #[test]
+    fn work_profile_mcp_formatting_and_user_id_launch_resolution() {
+        let personal_chrome = AppEntry {
+            package_name: "com.android.chrome".into(),
+            label: "Chrome".into(),
+            user_id: 0,
+            is_work_profile: false,
+            profile_name: String::new(),
+            ..Default::default()
+        };
+        let work_chrome = AppEntry {
+            package_name: "com.android.chrome".into(),
+            label: "Chrome".into(),
+            user_id: 10,
+            is_work_profile: true,
+            profile_name: "壶中界".into(),
+            ..Default::default()
+        };
+        let work_only_files = AppEntry {
+            package_name: "com.sec.android.app.myfiles".into(),
+            label: "我的文件".into(),
+            user_id: 10,
+            is_work_profile: true,
+            profile_name: "壶中界".into(),
+            icon_png_b64: Some("AAAA".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            format_mcp_app_line(&personal_chrome),
+            "Chrome — com.android.chrome"
+        );
+        assert_eq!(
+            format_mcp_app_line(&work_chrome),
+            "Chrome — com.android.chrome [work user=10 \"壶中界\"]"
+        );
+
+        let catalog = vec![personal_chrome, work_chrome, work_only_files];
+        // Omitted user_id prefers personal user 0 when present in both profiles
+        assert_eq!(
+            resolve_launch_target_for_user("Chrome", None, &catalog).unwrap(),
+            ("com.android.chrome".into(), "Chrome".into(), 0)
+        );
+        // Explicit user_id=10 selects Work Profile user 10
+        assert_eq!(
+            resolve_launch_target_for_user("Chrome", Some(10), &catalog).unwrap(),
+            ("com.android.chrome".into(), "Chrome".into(), 10)
+        );
+        // Work-only app auto-resolves user 10 when user_id is omitted
+        assert_eq!(
+            resolve_launch_target_for_user("我的文件", None, &catalog).unwrap(),
+            ("com.sec.android.app.myfiles".into(), "我的文件".into(), 10)
+        );
+
+        let stripped = strip_app_icons_for_metadata_cache(&catalog);
+        assert!(stripped.iter().all(|a| a.icon_png_b64.is_none()));
+        assert_eq!(stripped[2].user_id, 10);
+        assert_eq!(stripped[2].profile_name, "壶中界");
     }
 
     #[tokio::test]

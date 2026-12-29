@@ -137,7 +137,7 @@ pub extern "C" fn meld_debug_live_allocations() -> i64 {
 #[no_mangle]
 pub extern "C" fn meld_engine_create(ipc_port: u16) -> *mut MeldEngine {
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(2)
         .enable_all()
         .build()
     else {

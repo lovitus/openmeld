@@ -11,6 +11,7 @@ namespace OpenMeld.Desktop;
 public partial class App : Application
 {
     private Forms.NotifyIcon? _trayIcon;
+    private System.Drawing.Icon? _trayDrawingIcon;
     private MainWindow? _mainWindow;
     private string _latestToastOtp = "";
 
@@ -70,14 +71,23 @@ public partial class App : Application
         {
             Dispatcher.BeginInvoke(() => _mainWindow.OpenAppInMeldWindowForDevice(serial, pkg, label, icon));
         };
-        controller.OpenFusionAppRequested += (serial, pkg, label, icon, besideWin) =>
+        controller.OpenFusionAppRequested += (serial, pkg, label, icon, besideWin, userId) =>
         {
-            Dispatcher.BeginInvoke(() => _mainWindow.OpenAppInMeldWindowForDevice(serial, pkg, label, icon, forceNewSlot: besideWin != null, placeBesideWindow: besideWin));
+            Dispatcher.BeginInvoke(() => _mainWindow.OpenAppInMeldWindowForDevice(
+                serial,
+                pkg,
+                label,
+                icon,
+                forceNewSlot: besideWin != null,
+                placeBesideWindow: besideWin,
+                userId: userId));
         };
 
-        // Check CLI arguments for --inspect-apk <path>, bare .apk/.xapk file association(s), or --launch-meld <pkg>
+        // Check CLI arguments for --inspect-apk <path>, bare .apk/.xapk file association(s),
+        // --launch-app <serial> <pkg> [--user <userId>], or --launch-meld <pkg> [--user <userId>]
         var inspectPkgPaths = new List<string>();
-        string? launchMeldPkg = null;
+        WorkProfileAppIdentity.TryParseLaunchArguments(e.Args, out string? launchSerial, out string? launchMeldPkg, out int launchUserId);
+
         for (int i = 0; i < e.Args.Length; i++)
         {
             string arg = e.Args[i];
@@ -85,9 +95,13 @@ public partial class App : Application
             {
                 inspectPkgPaths.Add(e.Args[++i]);
             }
-            else if (arg == "--launch-meld" && i + 1 < e.Args.Length)
+            else if (arg == "--launch-app" && i + 2 < e.Args.Length)
             {
-                launchMeldPkg = e.Args[++i];
+                i += 2;
+            }
+            else if (arg is "--launch-meld" or "--user" && i + 1 < e.Args.Length)
+            {
+                i++;
             }
             else if (!arg.StartsWith('-') && File.Exists(arg))
             {
@@ -112,7 +126,7 @@ public partial class App : Application
 
         if (!string.IsNullOrEmpty(launchMeldPkg))
         {
-            await _mainWindow.AutoConnectAndOpenMeldAppAsync(launchMeldPkg);
+            await _mainWindow.AutoConnectAndOpenMeldAppAsync(launchMeldPkg, launchSerial, launchUserId);
         }
     }
 
@@ -145,9 +159,10 @@ public partial class App : Application
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("完全退出 OpenMeld", null, (_, _) => ExitCleanly());
 
+        _trayDrawingIcon = FluentTheme.LoadBrandTrayIcon();
         _trayIcon = new Forms.NotifyIcon
         {
-            Icon = System.Drawing.SystemIcons.Application,
+            Icon = _trayDrawingIcon,
             Text = "OpenMeld — Android 原生桌面协同",
             ContextMenuStrip = menu,
             Visible = true
@@ -196,13 +211,25 @@ public partial class App : Application
         });
     }
 
+    protected override void OnExit(ExitEventArgs e)
+    {
+        MeldPreferences.Instance.FlushIfDirty();
+        base.OnExit(e);
+    }
+
     public void ExitCleanly()
     {
+        MeldPreferences.Instance.FlushIfDirty();
         if (_trayIcon != null)
         {
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
             _trayIcon = null;
+        }
+        if (_trayDrawingIcon != null && !ReferenceEquals(_trayDrawingIcon, System.Drawing.SystemIcons.Application))
+        {
+            try { _trayDrawingIcon.Dispose(); } catch { }
+            _trayDrawingIcon = null;
         }
         MeldClientController.Instance.Dispose();
         Shutdown(0);

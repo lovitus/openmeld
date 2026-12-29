@@ -67,7 +67,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>> {
-    let mut line = Vec::new();
+    let mut line = Vec::with_capacity(256);
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
@@ -1429,6 +1429,11 @@ async fn execute_mcp_tool(
                 .or_else(|| args.get("inFusionWindow"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let user_id = args
+                .get("user_id")
+                .or_else(|| args.get("userId"))
+                .and_then(|v| v.as_i64())
+                .map(|n| (n as i32).max(0));
             let obs = dispatch_or_fallback(
                 ipc_port,
                 DaemonIpcRequest::LaunchApp {
@@ -1436,6 +1441,7 @@ async fn execute_mcp_tool(
                     display_id,
                     app,
                     in_fusion_window,
+                    user_id,
                     task_id,
                     task_name,
                     tool_name: Some(name.to_string()),
@@ -1451,9 +1457,30 @@ async fn execute_mcp_tool(
                 .get("query")
                 .and_then(|v| v.as_str())
                 .map(String::from);
+            let include_work_profile = args
+                .get("include_work_profile")
+                .or_else(|| args.get("includeWorkProfile"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let work_only = args
+                .get("work_only")
+                .or_else(|| args.get("workOnly"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let user_id = args
+                .get("user_id")
+                .or_else(|| args.get("userId"))
+                .and_then(|v| v.as_i64())
+                .map(|n| (n as i32).max(0));
             let res = dispatch_or_fallback(
                 ipc_port,
-                DaemonIpcRequest::ListApps { serial, query },
+                DaemonIpcRequest::ListApps {
+                    serial,
+                    query,
+                    include_work_profile,
+                    work_only,
+                    user_id,
+                },
                 fallback_sessions,
                 ipc_pool,
             )
@@ -1797,23 +1824,27 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "phone_apps",
-            "description": "List launchable Android apps as `Name — package`, optionally filtered by query.",
+            "description": "List launchable Android apps as `Name — package` (with Work Profile apps tagged `[work user=<id> \"<profile>\"]`), optionally filtered by query, include_work_profile, work_only, or user_id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "maxLength": 512 },
+                    "query": { "type": "string", "maxLength": 512, "description": "Optional substring filter matching app name, package name, or Work Profile name." },
+                    "include_work_profile": { "type": "boolean", "default": true, "description": "Include Android Work Profile / managed user apps (default true)." },
+                    "work_only": { "type": "boolean", "default": false, "description": "When true, list only Work Profile apps (user_id > 0)." },
+                    "user_id": { "type": "integer", "minimum": 0, "description": "Optional Android user/profile ID filter (0 = personal, >0 = Work Profile e.g. 10)." },
                     "device": { "type": "string", "maxLength": 512 }
                 }
             }
         },
         {
             "name": "phone_launch_app",
-            "description": "Launch an Android app by display name or package name (optionally inside an independent Fusion desktop window). Returns the resulting screen.",
+            "description": "Launch an Android app by display name or package name (supporting Work Profile `user_id`, optionally inside an independent Fusion desktop window). Returns the resulting screen.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "app": { "type": "string", "minLength": 1, "maxLength": 512 },
                     "package": { "type": "string", "maxLength": 512 },
+                    "user_id": { "type": "integer", "minimum": 0, "default": 0, "description": "Android user/profile ID (0 = personal, >0 = Work Profile e.g. 10)" },
                     "in_fusion_window": { "type": "boolean" },
                     "display_id": { "type": "integer", "minimum": 0 },
                     "device": { "type": "string", "maxLength": 512 }
@@ -1822,12 +1853,15 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "phone_launch",
-            "description": "Alias for phone_launch_app: open an app by display name or package name and return the resulting screen.",
+            "description": "Alias for phone_launch_app: open an app by display name or package name (with optional Work Profile `user_id` or `in_fusion_window`) and return the resulting screen.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "app": { "type": "string", "minLength": 1, "maxLength": 512 },
                     "package": { "type": "string", "maxLength": 512 },
+                    "user_id": { "type": "integer", "minimum": 0, "default": 0, "description": "Android user/profile ID (0 = personal, >0 = Work Profile e.g. 10)" },
+                    "in_fusion_window": { "type": "boolean" },
+                    "display_id": { "type": "integer", "minimum": 0 },
                     "device": { "type": "string", "maxLength": 512 }
                 }
             }
@@ -1975,5 +2009,26 @@ mod tests {
         assert_eq!(negotiate_protocol_version(Some("2025-03-26")), "2025-03-26");
         assert_eq!(negotiate_protocol_version(Some("2025-06-18")), "2025-06-18");
         assert_eq!(negotiate_protocol_version(None), "2025-03-26");
+    }
+
+    #[test]
+    fn mcp_phone_apps_and_phone_launch_expose_work_profile_user_id_schema() {
+        let tools = mcp_tool_definitions();
+        let arr = tools.as_array().unwrap();
+        let launch = arr
+            .iter()
+            .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("phone_launch"))
+            .expect("phone_launch tool");
+        let launch_uid = &launch["inputSchema"]["properties"]["user_id"];
+        assert_eq!(launch_uid["type"], "integer");
+        assert_eq!(launch_uid["default"], 0);
+
+        let apps = arr
+            .iter()
+            .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("phone_apps"))
+            .expect("phone_apps tool");
+        let apps_props = &apps["inputSchema"]["properties"];
+        assert_eq!(apps_props["include_work_profile"]["type"], "boolean");
+        assert_eq!(apps_props["user_id"]["type"], "integer");
     }
 }

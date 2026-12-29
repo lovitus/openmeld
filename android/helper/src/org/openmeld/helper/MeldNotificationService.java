@@ -107,6 +107,7 @@ public final class MeldNotificationService extends NotificationListenerService i
             ev.put("can_reply", cached.replyAction != null);
             ev.put("actions", actionLabels);
             ev.put("timestamp_ms", sbn.getPostTime());
+            ev.put("user_id", Math.max(0, sbn.getUid() / 100000));
             HelperWire.sendJson(ev);
         } catch (Exception ignored) {
         }

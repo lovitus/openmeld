@@ -30,6 +30,7 @@ public sealed class IncomingCallBannerWindow : Window
     public IncomingCallBannerWindow()
     {
         Title = "OpenMeld 通话控制";
+        Icon = FluentTheme.BrandAppIconImageSource;
         Width = 390;
         Height = 165;
         ResizeMode = ResizeMode.NoResize;

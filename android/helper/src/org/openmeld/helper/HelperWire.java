@@ -66,6 +66,7 @@ public final class HelperWire {
         if (loopStarted) return;
         loopStarted = true;
         Thread t = new Thread(() -> {
+            long retryDelayMs = 250L;
             while (true) {
                 Socket sock = new Socket();
                 try {
@@ -75,6 +76,7 @@ public final class HelperWire {
                     try { sock.setTrafficClass(0x10); } catch (Throwable ignored) {}
                     sock.connect(new InetSocketAddress("127.0.0.1", HELPER_LOOPBACK_PORT), 1500);
                     sock.setTcpNoDelay(true);
+                    retryDelayMs = 250L;
                     activeOut = new DataOutputStream(
                             new BufferedOutputStream(sock.getOutputStream(), LOOPBACK_IO_BUF_BYTES));
                     JSONObject connectedEv = new JSONObject();
@@ -109,7 +111,8 @@ public final class HelperWire {
                     activeOut = null;
                     try { sock.close(); } catch (IOException ignored) {}
                 }
-                try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+                try { Thread.sleep(retryDelayMs); } catch (InterruptedException ignored) {}
+                retryDelayMs = Math.min(5000L, retryDelayMs * 2L);
             }
         }, "OpenMeld-HelperIPC");
         t.setDaemon(true);

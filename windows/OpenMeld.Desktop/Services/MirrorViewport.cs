@@ -262,7 +262,12 @@ public sealed class FusionLaunchRecovery
             _ => MirrorDisplayTask.Unknown
         };
 
-    public FusionLaunchEvent OnDisplayTaskState(int displayId, MirrorDisplayTask state, string? packageName, DateTimeOffset now)
+    public FusionLaunchEvent OnDisplayTaskState(
+        int displayId,
+        MirrorDisplayTask state,
+        string? packageName,
+        DateTimeOffset now,
+        int userId = -1)
     {
         if (_active.HasValue)
         {
@@ -271,7 +276,9 @@ public sealed class FusionLaunchRecovery
             {
                 return FusionLaunchEvent.None;
             }
-            if (state == MirrorDisplayTask.App && string.Equals(packageName?.Trim(), active.PackageName, StringComparison.Ordinal))
+            if (state == MirrorDisplayTask.App
+                && string.Equals(packageName?.Trim(), active.PackageName, StringComparison.Ordinal)
+                && (userId < 0 || userId == active.UserId))
             {
                 _active = null;
                 _activeObservedHome = false;
@@ -292,7 +299,9 @@ public sealed class FusionLaunchRecovery
             DateTimeOffset completedAt = _lastCompletedAt.Value;
             if (displayId == completed.DisplayId)
             {
-                if (state == MirrorDisplayTask.App && !string.Equals(packageName?.Trim(), completed.PackageName, StringComparison.Ordinal))
+                if (state == MirrorDisplayTask.App
+                    && (!string.Equals(packageName?.Trim(), completed.PackageName, StringComparison.Ordinal)
+                        || (userId >= 0 && userId != completed.UserId)))
                 {
                     _lastCompleted = null;
                     _lastCompletedAt = null;

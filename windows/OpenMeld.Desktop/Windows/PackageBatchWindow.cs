@@ -58,6 +58,7 @@ public sealed class PackageBatchWindow : Window
             .ToList();
 
         Title = $"批量安装队列 ({uniquePaths.Count} 个安装包)";
+        Icon = FluentTheme.BrandAppIconImageSource;
         Width = 510;
         Height = 460;
         MinWidth = 440;

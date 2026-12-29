@@ -67,13 +67,17 @@ public sealed class MainWindow : Window
     private readonly FrameworkElement[] _pages;
     private readonly Border _packageDropOverlay;
 
-    // Tab 0: Apps (应用)
+    // Tab 0: Apps (应用 + Work Profile Segmented Filter)
     private readonly TextBox _appSearchBox = new() { Padding = new Thickness(9, 6, 9, 6), FontSize = 12.5 };
+    private readonly Border _profileFilterBar;
+    private readonly UniformGrid _profileFilterGrid = new() { Rows = 1, Columns = 3 };
+    private int _activeProfileFilter; // 0 = 全部, 1 = 个人, 2 = 工作
     private readonly StackPanel _smartOpenContentPanel = new();
     private readonly Border _handoffCard;
     private readonly TextBlock _handoffText = new() { FontSize = 12, Foreground = TextPrimary, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
     private string _currentHandoffPackage = "";
     private string _currentHandoffLabel = "";
+    private int _currentHandoffUserId;
     private readonly Border _pinnedSectionCard;
     private readonly UniformGrid _pinnedAppsGrid = new() { Columns = 4 };
     private readonly UniformGrid _allAppsGrid = new() { Columns = 4 };
@@ -138,6 +142,7 @@ public sealed class MainWindow : Window
     public MainWindow()
     {
         Title = "OpenMeld";
+        Icon = FluentTheme.BrandAppIconImageSource;
         Width = 372;
         Height = 696;
         MinWidth = 356;
@@ -159,6 +164,17 @@ public sealed class MainWindow : Window
         });
 
         _mediaCard = new MediaCardControl(SendMediaCommand);
+        _profileFilterBar = new Border
+        {
+            Background = BgSurface,
+            BorderBrush = BorderSubtle,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(9),
+            Padding = new Thickness(2.5),
+            Margin = new Thickness(0, 6, 0, 0),
+            Visibility = Visibility.Collapsed,
+            Child = _profileFilterGrid
+        };
         _handoffCard = BuildHandoffCardControl();
         _pinnedSectionCard = BuildPinnedAppsSectionControl();
 
@@ -253,7 +269,7 @@ public sealed class MainWindow : Window
             VerticalAlignment = VerticalAlignment.Center,
             IsHitTestVisible = false
         };
-        var logoIcon = FluentTheme.Icon(FluentIconKind.AppLogo, 15.5, AccentBlue);
+        var logoIcon = FluentTheme.CreateBrandLogoElement(20.0);
         logoIcon.Margin = new Thickness(0, 0, 7, 0);
         brandRow.Children.Add(logoIcon);
         brandRow.Children.Add(new TextBlock
@@ -662,6 +678,7 @@ public sealed class MainWindow : Window
         searchGrid.Children.Add(rightTools);
 
         searchStack.Children.Add(searchGrid);
+        searchStack.Children.Add(_profileFilterBar);
         searchStack.Children.Add(_smartOpenContentPanel);
         searchStack.Children.Add(_handoffCard);
         DockPanel.SetDock(searchStack, Dock.Top);
@@ -698,7 +715,7 @@ public sealed class MainWindow : Window
         {
             if (!string.IsNullOrEmpty(_currentHandoffPackage))
             {
-                OpenAppInMeldWindow(_currentHandoffPackage, _currentHandoffLabel);
+                OpenAppInMeldWindow(_currentHandoffPackage, _currentHandoffLabel, userId: _currentHandoffUserId);
             }
         });
         openBtn.Background = AccentBlue;
@@ -749,11 +766,14 @@ public sealed class MainWindow : Window
             string pkg = app?["package_name"]?.GetValue<string>() ?? "";
             string label = app?["label"]?.GetValue<string>() ?? pkg;
             if (string.IsNullOrEmpty(pkg)) continue;
-            if (AppSearchMatcher.Matches(label, pkg, query))
+            var (uid, isWork, profName) = WorkProfileAppIdentity.ReadFromJson(app);
+            if (_activeProfileFilter == 1 && isWork) continue;
+            if (_activeProfileFilter == 2 && !isWork) continue;
+            if (AppSearchMatcher.Matches(label, pkg, query, isWork, profName))
             {
                 string? b64 = app?["icon_png_b64"]?.GetValue<string>();
-                var bmp = MeldClientController.Instance.GetOrDecodeAppIcon(pkg, b64);
-                OpenAppInMeldWindow(pkg, label, bmp);
+                var bmp = MeldClientController.Instance.GetOrDecodeAppIcon(SelectedSerial, pkg, b64, uid);
+                OpenAppInMeldWindow(pkg, label, bmp, forceNewSlot: false, userId: uid);
                 e.Handled = true;
                 return;
             }
@@ -777,6 +797,58 @@ public sealed class MainWindow : Window
         }
     }
 
+    private void RebuildProfileFilterSegmentBar(int personalCount, int workCount, string workProfileName)
+    {
+        if (workCount <= 0)
+        {
+            _activeProfileFilter = 0;
+            _profileFilterBar.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        _profileFilterBar.Visibility = Visibility.Visible;
+        _profileFilterGrid.Children.Clear();
+        string workTitle = !string.IsNullOrWhiteSpace(workProfileName) && workProfileName != "工作资料"
+            ? $"工作 ({workProfileName}) · {workCount}"
+            : $"工作 · {workCount}";
+
+        (string Caption, int Mode)[] segments =
+        {
+            ($"全部 · {personalCount + workCount}", 0),
+            ($"个人 · {personalCount}", 1),
+            (workTitle, 2)
+        };
+
+        foreach (var (caption, mode) in segments)
+        {
+            bool active = _activeProfileFilter == mode;
+            int captured = mode;
+            var btn = new Button
+            {
+                Style = FluentTheme.TryGetStyle("FluentTabButton"),
+                Content = caption,
+                FontSize = 11,
+                Padding = new Thickness(4, 4.5, 4, 4.5),
+                BorderThickness = new Thickness(0),
+                Background = active ? (mode == 2 ? FluentTheme.WorkBadgeBgBrush : AccentBlue) : Brushes.Transparent,
+                Foreground = active ? Brushes.White : TextSecondary,
+                FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal,
+                ToolTip = mode switch
+                {
+                    1 => "仅显示主空间个人应用 (User 0)",
+                    2 => $"仅显示工作资料应用 ({(string.IsNullOrWhiteSpace(workProfileName) ? "Work Profile" : workProfileName)})",
+                    _ => "同时显示个人应用与工作资料双开应用"
+                }
+            };
+            btn.Click += (_, _) =>
+            {
+                _activeProfileFilter = captured;
+                RenderAppsGrid();
+            };
+            _profileFilterGrid.Children.Add(btn);
+        }
+    }
+
     private void RenderAppsGrid()
     {
         _smartOpenContentPanel.Children.Clear();
@@ -786,21 +858,28 @@ public sealed class MainWindow : Window
         string query = _appSearchBox.Text.Trim();
         bool showSys = _showSystemAppsCheck.IsChecked == true;
         var pinnedSet = MeldPreferences.Instance.PinnedApps.ToHashSet(StringComparer.Ordinal);
-        var seenPackages = new HashSet<string>(StringComparer.Ordinal);
+        var seenSlots = new HashSet<string>(StringComparer.Ordinal);
 
         var sorted = _cachedApps
             .Where(a => a != null)
             .OrderBy(a => a?["is_system"]?.GetValue<bool>() ?? false)
             .ThenBy(a => a?["label"]?.GetValue<string>() ?? "")
+            .ThenBy(a => a?["user_id"]?.GetValue<int>() ?? 0)
             .ToList();
 
-        int matchedCount = 0;
+        int personalTotal = 0;
+        int workTotal = 0;
+        string detectedWorkName = "";
+        var eligibleApps = new List<(JsonNode App, string Pkg, string Label, string SlotKey, int UserId, bool IsWork, string ProfileName)>();
+
         foreach (var app in sorted)
         {
             bool isSys = app?["is_system"]?.GetValue<bool>() ?? false;
             string pkg = app?["package_name"]?.GetValue<string>() ?? "";
             string label = app?["label"]?.GetValue<string>() ?? pkg;
-            if (string.IsNullOrEmpty(pkg) || !seenPackages.Add(pkg)) continue;
+            var (uid, isWork, profName) = WorkProfileAppIdentity.ReadFromJson(app);
+            string slotKey = WorkProfileAppIdentity.AppSlotKey(pkg, uid);
+            if (string.IsNullOrEmpty(pkg) || !seenSlots.Add(slotKey)) continue;
 
             if (!showSys && isSys
                 && !pkg.Contains("settings", StringComparison.OrdinalIgnoreCase)
@@ -812,18 +891,44 @@ public sealed class MainWindow : Window
                 continue;
             }
 
-            if (string.IsNullOrEmpty(query) && pinnedSet.Contains(pkg))
+            if (isWork)
             {
-                _pinnedAppsGrid.Children.Add(CreateAppTile74Dip(app!, pkg, label, isPinned: true));
+                workTotal++;
+                if (string.IsNullOrEmpty(detectedWorkName) && !string.IsNullOrWhiteSpace(profName))
+                {
+                    detectedWorkName = profName;
+                }
+            }
+            else
+            {
+                personalTotal++;
+            }
+            eligibleApps.Add((app!, pkg, label, slotKey, uid, isWork, profName));
+        }
+
+        RebuildProfileFilterSegmentBar(personalTotal, workTotal, detectedWorkName);
+
+        int matchedCount = 0;
+        foreach (var entry in eligibleApps)
+        {
+            if (_activeProfileFilter == 1 && entry.IsWork) continue;
+            if (_activeProfileFilter == 2 && !entry.IsWork) continue;
+
+            bool isPinned = pinnedSet.Contains(entry.SlotKey);
+            if (string.IsNullOrEmpty(query) && isPinned)
+            {
+                _pinnedAppsGrid.Children.Add(CreateAppTile74Dip(
+                    entry.App, entry.Pkg, entry.Label, isPinned: true, entry.UserId, entry.IsWork, entry.ProfileName));
             }
 
-            if (!string.IsNullOrEmpty(query) && !AppSearchMatcher.Matches(label, pkg, query))
+            if (!string.IsNullOrEmpty(query) && !AppSearchMatcher.Matches(entry.Label, entry.Pkg, query, entry.IsWork, entry.ProfileName))
             {
                 continue;
             }
 
             matchedCount++;
-            _allAppsGrid.Children.Add(CreateAppTile74Dip(app!, pkg, label, pinnedSet.Contains(pkg)));
+            _allAppsGrid.Children.Add(CreateAppTile74Dip(
+                entry.App, entry.Pkg, entry.Label, isPinned, entry.UserId, entry.IsWork, entry.ProfileName));
         }
 
         _pinnedSectionCard.Visibility = _pinnedAppsGrid.Children.Count > 0 && string.IsNullOrEmpty(query)
@@ -921,29 +1026,36 @@ public sealed class MainWindow : Window
         _appSearchBox.Clear();
     }
 
-    private Button CreateAppTile74Dip(JsonNode app, string pkg, string label, bool isPinned)
+    private Button CreateAppTile74Dip(
+        JsonNode app,
+        string pkg,
+        string label,
+        bool isPinned,
+        int userId = 0,
+        bool isWorkProfile = false,
+        string profileName = "")
     {
-        string? iconB64 = app["icon_png_b64"]?.GetValue<string>();
-        var bmpIcon = MeldClientController.Instance.GetOrDecodeAppIcon(pkg, iconB64);
         string activeSerial = SelectedSerial;
+        string? iconB64 = app["icon_png_b64"]?.GetValue<string>();
+        var bmpIcon = MeldClientController.Instance.GetOrDecodeAppIcon(activeSerial, pkg, iconB64, userId);
         bool isRunningFusion = !string.IsNullOrEmpty(activeSerial)
-            && MeldClientController.Instance.IsAppOpenInFusion(activeSerial, pkg);
+            && MeldClientController.Instance.IsAppOpenInFusion(activeSerial, pkg, userId);
 
-        FrameworkElement iconElem = bmpIcon != null
+        FrameworkElement baseIconElem = bmpIcon != null
             ? new Border
             {
-                Width = 40,
-                Height = 40,
-                CornerRadius = new CornerRadius(10),
+                Width = 44,
+                Height = 44,
+                CornerRadius = new CornerRadius(10.5),
                 ClipToBounds = true,
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Child = new Image { Source = bmpIcon, Width = 40, Height = 40, Stretch = Stretch.UniformToFill }
+                Child = new Image { Source = bmpIcon, Width = 44, Height = 44, Stretch = Stretch.UniformToFill }
             }
             : new Border
             {
-                Width = 40,
-                Height = 40,
-                CornerRadius = new CornerRadius(10),
+                Width = 44,
+                Height = 44,
+                CornerRadius = new CornerRadius(10.5),
                 Background = AccentBlue,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Child = new TextBlock
@@ -951,11 +1063,12 @@ public sealed class MainWindow : Window
                     Text = label.Length > 0 ? label[..1].ToUpperInvariant() : "A",
                     Foreground = Brushes.White,
                     FontWeight = FontWeights.Bold,
-                    FontSize = 15,
+                    FontSize = 15.5,
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center
                 }
             };
+        FrameworkElement iconElem = FluentTheme.CreateWorkProfileBadgedIcon(baseIconElem, 44.0, isWorkProfile, profileName);
 
         var tileStack = new StackPanel
         {
@@ -976,7 +1089,7 @@ public sealed class MainWindow : Window
             LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
             MaxHeight = 27.5,
             MaxWidth = 72,
-            Margin = new Thickness(0, 5, 0, 0)
+            Margin = new Thickness(0, 4, 0, 0)
         });
 
         var tileRoot = new Grid { Width = 74 };
@@ -998,12 +1111,20 @@ public sealed class MainWindow : Window
             });
         }
 
+        string profileTag = isWorkProfile
+            ? $" [工作资料: {(string.IsNullOrWhiteSpace(profileName) ? "工作" : profileName)}]"
+            : "";
+        string pkgSubtitle = isWorkProfile ? $"{pkg} (User {userId})" : pkg;
+        string tileTooltip = isRunningFusion
+            ? $"{label}{profileTag} (融合窗口运行中)\n{pkgSubtitle}"
+            : $"{label}{profileTag}\n{pkgSubtitle}";
+
         var tileBtn = new Button
         {
             Style = FluentTheme.TryGetStyle("FluentTileButton"),
-            Height = 86,
+            Height = 88,
             Margin = new Thickness(2.5),
-            ToolTip = isRunningFusion ? $"{label} (融合窗口运行中)\n{pkg}" : $"{label}\n{pkg}",
+            ToolTip = tileTooltip,
             Content = tileRoot
         };
         if (isRunningFusion)
@@ -1016,7 +1137,7 @@ public sealed class MainWindow : Window
         {
             if (MeldPreferences.Instance.FusionModeEnabled || isRunningFusion)
             {
-                OpenAppInMeldWindow(pkg, label, bmpIcon);
+                OpenAppInMeldWindow(pkg, label, bmpIcon, forceNewSlot: false, userId: userId);
             }
             else if (!string.IsNullOrEmpty(SelectedSerial))
             {
@@ -1024,6 +1145,7 @@ public sealed class MainWindow : Window
                 {
                     type = "launch_app",
                     package_name = pkg,
+                    user_id = userId,
                     in_meld_window = false,
                     width = 0,
                     height = 0,
@@ -1038,22 +1160,31 @@ public sealed class MainWindow : Window
         {
             Header = isRunningFusion ? "切换到已打开的融合窗口" : "在独立融合窗口打开 (Fusion)"
         };
-        mFusion.Click += (_, _) => OpenAppInMeldWindow(pkg, label, bmpIcon);
+        mFusion.Click += (_, _) => OpenAppInMeldWindow(pkg, label, bmpIcon, forceNewSlot: false, userId: userId);
 
         var mNewSlot = new MenuItem { Header = "新建多开融合窗口槽位" };
-        mNewSlot.Click += (_, _) => OpenAppInMeldWindow(pkg, label, bmpIcon, forceNewSlot: true);
+        mNewSlot.Click += (_, _) => OpenAppInMeldWindow(pkg, label, bmpIcon, forceNewSlot: true, userId: userId);
 
         var mMain = new MenuItem { Header = "在手机物理主屏启动" };
         mMain.Click += (_, _) =>
         {
             if (!string.IsNullOrEmpty(SelectedSerial))
             {
-                MeldClientController.Instance.SendControl(SelectedSerial, new { type = "launch_app", package_name = pkg, in_meld_window = false, width = 0, height = 0, dpi = 0 });
+                MeldClientController.Instance.SendControl(SelectedSerial, new
+                {
+                    type = "launch_app",
+                    package_name = pkg,
+                    user_id = userId,
+                    in_meld_window = false,
+                    width = 0,
+                    height = 0,
+                    dpi = 0
+                });
                 OpenMainScreenForSelectedDevice();
             }
         };
 
-        string appKey = $"{SelectedSerial}/{pkg}";
+        string appKey = WorkProfileAppIdentity.FusionAppKey(SelectedSerial, pkg, userId);
         bool compatOn = MeldPreferences.Instance.IsCompatibilityEnabledForApp(appKey);
         var mCompat = new MenuItem
         {
@@ -1064,18 +1195,18 @@ public sealed class MainWindow : Window
         mCompat.Click += (_, _) =>
         {
             MeldPreferences.Instance.SetAppCompatibilityChoice(
-                $"{SelectedSerial}/{pkg}",
+                WorkProfileAppIdentity.FusionAppKey(SelectedSerial, pkg, userId),
                 compatOn ? CompatibilityScope.Off : CompatibilityScope.CurrentApp);
         };
 
         var mPin = new MenuItem { Header = isPinned ? "取消顶部固定" : "固定到顶部常用栏" };
-        mPin.Click += (_, _) => MeldPreferences.Instance.TogglePinned(pkg);
+        mPin.Click += (_, _) => MeldPreferences.Instance.TogglePinned(pkg, userId);
 
         var mDesktopLnk = new MenuItem { Header = "创建桌面快捷方式 (.lnk)" };
         mDesktopLnk.Click += (_, _) =>
         {
             string ser = SelectedSerial;
-            _ = Task.Run(() => MeldClientController.Instance.CreateDesktopAppShortcut(ser, pkg, label));
+            _ = Task.Run(() => MeldClientController.Instance.CreateDesktopAppShortcut(ser, pkg, label, userId, profileName));
         };
 
         var mStartMenu = new MenuItem { Header = "同步全部快捷方式至开始菜单" };
@@ -1091,16 +1222,19 @@ public sealed class MainWindow : Window
 
         var mUninstall = new MenuItem
         {
-            Header = "卸载应用...",
+            Header = isWorkProfile ? $"卸载工作资料应用 (User {userId})..." : "卸载应用...",
             Foreground = new SolidColorBrush(Color.FromRgb(252, 165, 165))
         };
         mUninstall.Click += (_, _) =>
         {
             string ser = SelectedSerial;
             if (string.IsNullOrEmpty(ser)) return;
+            string scopeDesc = isWorkProfile
+                ? $"「{label}」[工作资料: {(string.IsNullOrWhiteSpace(profileName) ? "工作" : profileName)}, --user {userId}] ({pkg})"
+                : $"「{label}」({pkg})";
             var confirm = MessageBox.Show(
                 this,
-                $"确定要请求手机卸载「{label}」({pkg}) 吗？",
+                $"确定要请求手机卸载 {scopeDesc} 吗？",
                 "卸载 Android 应用",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning);
@@ -1108,8 +1242,9 @@ public sealed class MainWindow : Window
             {
                 MeldClientController.Instance.SendControl(ser, new
                 {
-                    type = "uninstall_package_request",
-                    package_name = pkg
+                    type = "uninstall_app",
+                    package_name = pkg,
+                    user_id = userId
                 });
             }
         };
@@ -1312,12 +1447,15 @@ public sealed class MainWindow : Window
         string? iconB64 = node["icon_png_b64"]?.GetValue<string>();
         bool canReply = node["can_reply"]?.GetValue<bool>() ?? false;
 
+        int notifUserId = Math.Max(0, node["user_id"]?.GetValue<int>() ?? 0);
         if (category == "call" && !string.IsNullOrEmpty(iconB64))
         {
             try { _latestCallNotificationAvatar = Convert.FromBase64String(iconB64); } catch { }
         }
 
-        var bmpIcon = !string.IsNullOrEmpty(pkg) ? MeldClientController.Instance.GetOrDecodeAppIcon(pkg, iconB64) : null;
+        var bmpIcon = !string.IsNullOrEmpty(pkg)
+            ? MeldClientController.Instance.GetOrDecodeAppIcon(serial, pkg, iconB64, notifUserId)
+            : null;
 
         // Media notification drives rich MediaCardControl
         bool isMedia = category == "media" || node["media_artist"] != null || (node["media_playing"]?.GetValue<bool>() ?? false);
@@ -1453,7 +1591,7 @@ public sealed class MainWindow : Window
 
         if (!string.IsNullOrEmpty(pkg))
         {
-            var openBtn = MakeSubtleButton("融合窗打开", () => OpenAppInMeldWindow(pkg, appName, bmpIcon));
+            var openBtn = MakeSubtleButton("融合窗打开", () => OpenAppInMeldWindow(pkg, appName, bmpIcon, forceNewSlot: false, userId: notifUserId));
             openBtn.FontSize = 11.5;
             openBtn.Padding = new Thickness(9, 4, 9, 4);
             actionsWrap.Children.Add(openBtn);
@@ -2433,6 +2571,39 @@ public sealed class MainWindow : Window
         var stack = new StackPanel();
         var prefs = MeldPreferences.Instance;
 
+        // 0. OpenMeld Brand Header Card (Green Penguin + 4-Pane Frosted Glass)
+        var brandCard = CreateCard(new Thickness(12, 10, 12, 10));
+        brandCard.Margin = new Thickness(0, 0, 0, 9);
+        var brandDock = new DockPanel();
+        var brandLogo = FluentTheme.CreateBrandLogoElement(38.0);
+        brandLogo.Margin = new Thickness(0, 0, 11, 0);
+        DockPanel.SetDock(brandLogo, Dock.Left);
+        brandDock.Children.Add(brandLogo);
+        brandDock.Children.Add(new StackPanel
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+            Children =
+            {
+                new TextBlock
+                {
+                    Text = "OpenMeld v0.6.0",
+                    FontSize = 14,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = TextPrimary
+                },
+                new TextBlock
+                {
+                    Text = "Android × Windows 原生桌面协同 · 工作资料多开 · 零落盘低功耗",
+                    FontSize = 11,
+                    Foreground = TextSecondary,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 2, 0, 0)
+                }
+            }
+        });
+        brandCard.Child = brandDock;
+        stack.Children.Add(brandCard);
+
         // 1. Display & Window Settings
         var winCard = CreateCard(new Thickness(12));
         winCard.Margin = new Thickness(0, 0, 0, 9);
@@ -2724,20 +2895,26 @@ public sealed class MainWindow : Window
         }
     }
 
-    public async Task AutoConnectAndOpenMeldAppAsync(string packageName)
+    public async Task AutoConnectAndOpenMeldAppAsync(string packageName, string? targetSerial = null, int userId = 0)
     {
-        if (string.IsNullOrEmpty(SelectedSerial))
+        if (!string.IsNullOrWhiteSpace(targetSerial))
+        {
+            await RefreshDevicesAsync(false);
+            SelectDeviceInCombo(targetSerial.Trim());
+        }
+        else if (string.IsNullOrEmpty(SelectedSerial))
         {
             await RefreshDevicesAsync(false);
         }
-        string serial = SelectedSerial;
+
+        string serial = !string.IsNullOrWhiteSpace(targetSerial) ? targetSerial.Trim() : SelectedSerial;
         if (string.IsNullOrEmpty(serial)) return;
         if (MeldClientController.Instance.GetDeviceInfo(serial) == null)
         {
             _autoConnectedOnce = true;
             await MeldClientController.Instance.ConnectUsbAsync(serial);
         }
-        OpenAppInMeldWindow(packageName, packageName);
+        OpenAppInMeldWindowForDevice(serial, packageName, packageName, userId: userId);
     }
 
     public void OpenMainScreenForSelectedDevice()
@@ -2763,11 +2940,16 @@ public sealed class MainWindow : Window
         win.Show();
     }
 
-    public void OpenAppInMeldWindow(string packageName, string label, ImageSource? appIcon = null, bool forceNewSlot = false)
+    public void OpenAppInMeldWindow(
+        string packageName,
+        string label,
+        ImageSource? appIcon = null,
+        bool forceNewSlot = false,
+        int userId = 0)
     {
         string serial = SelectedSerial;
         if (string.IsNullOrEmpty(serial)) return;
-        OpenAppInMeldWindowForDevice(serial, packageName, label, appIcon, forceNewSlot);
+        OpenAppInMeldWindowForDevice(serial, packageName, label, appIcon, forceNewSlot, userId: userId);
     }
 
     public void OpenAppInMeldWindowForDevice(
@@ -2776,63 +2958,87 @@ public sealed class MainWindow : Window
         string label,
         ImageSource? appIcon = null,
         bool forceNewSlot = false,
-        Window? placeBesideWindow = null)
+        Window? placeBesideWindow = null,
+        int userId = 0)
     {
         if (string.IsNullOrEmpty(serial) || string.IsNullOrEmpty(packageName)) return;
         if (_isFlyoutMode) HideFlyout();
 
-        if (!forceNewSlot && MeldClientController.Instance.FindOpenFusionWindow(serial, packageName) is AndroidStreamWindow existingFusion)
+        int uid = Math.Max(0, userId);
+        if (!forceNewSlot && MeldClientController.Instance.FindOpenFusionWindow(serial, packageName, uid) is AndroidStreamWindow existingFusion)
         {
             existingFusion.PresentAndFocus();
             return;
         }
 
-        string resolvedLabel = ResolveFriendlyAppLabel(packageName, label);
-        ImageSource? resolvedIcon = appIcon ?? ResolveCachedAppIcon(packageName);
+        var (resolvedLabel, resolvedProfName) = ResolveFriendlyAppLabelAndProfile(packageName, label, uid);
+        ImageSource? resolvedIcon = appIcon ?? ResolveCachedAppIcon(serial, packageName, uid);
         string fallbackModel = MeldClientController.Instance.GetDeviceInfo(serial)?.Model ?? serial;
         string devName = MeldPreferences.Instance.GetDeviceDisplayName(serial, fallbackModel);
+        string winTitle = (uid > 0 && !string.IsNullOrEmpty(resolvedProfName) && !resolvedLabel.Contains(resolvedProfName, StringComparison.Ordinal))
+            ? $"{resolvedLabel} ({resolvedProfName}) — {devName}"
+            : $"{resolvedLabel} — {devName}";
+
         var win = new AndroidStreamWindow(
             serial,
             -1,
             isMeldVirtualApp: true,
-            title: $"{resolvedLabel} — {devName}",
+            title: winTitle,
             packageName: packageName,
             appIcon: resolvedIcon,
             autoRequestOpenOnLoaded: true,
-            placeBesideWindow: placeBesideWindow);
+            placeBesideWindow: placeBesideWindow,
+            userId: uid);
         win.Show();
     }
 
-    private string ResolveFriendlyAppLabel(string packageName, string? fallback)
+    private string ResolveFriendlyAppLabel(string packageName, string? fallback, int userId = 0) =>
+        ResolveFriendlyAppLabelAndProfile(packageName, fallback, userId).Label;
+
+    private (string Label, string ProfileName) ResolveFriendlyAppLabelAndProfile(string packageName, string? fallback, int userId = 0)
     {
+        int targetUid = Math.Max(0, userId);
+        string resolvedProfile = "";
+        string? matchedLabel = null;
+
+        foreach (var app in _cachedApps)
+        {
+            string? p = app?["package_name"]?.GetValue<string>();
+            var (uid, isWork, profName) = WorkProfileAppIdentity.ReadFromJson(app);
+            if (string.Equals(p, packageName, StringComparison.Ordinal) && uid == targetUid)
+            {
+                if (isWork) resolvedProfile = profName;
+                string? l = app?["label"]?.GetValue<string>();
+                if (!string.IsNullOrWhiteSpace(l)) matchedLabel = l;
+                break;
+            }
+        }
+
         if (!string.IsNullOrWhiteSpace(fallback) && !string.Equals(fallback, packageName, StringComparison.OrdinalIgnoreCase))
         {
-            return fallback;
+            return (fallback, resolvedProfile);
         }
-        foreach (var app in _cachedApps)
+        if (!string.IsNullOrWhiteSpace(matchedLabel))
         {
-            string? p = app?["package_name"]?.GetValue<string>();
-            if (string.Equals(p, packageName, StringComparison.Ordinal))
-            {
-                string? l = app?["label"]?.GetValue<string>();
-                if (!string.IsNullOrWhiteSpace(l)) return l;
-            }
+            return (matchedLabel!, resolvedProfile);
         }
-        return string.IsNullOrWhiteSpace(fallback) ? packageName : fallback;
+        return (string.IsNullOrWhiteSpace(fallback) ? packageName : fallback, resolvedProfile);
     }
 
-    private ImageSource? ResolveCachedAppIcon(string packageName)
+    private ImageSource? ResolveCachedAppIcon(string serial, string packageName, int userId = 0)
     {
+        int targetUid = Math.Max(0, userId);
         foreach (var app in _cachedApps)
         {
             string? p = app?["package_name"]?.GetValue<string>();
-            if (string.Equals(p, packageName, StringComparison.Ordinal))
+            var (uid, _, _) = WorkProfileAppIdentity.ReadFromJson(app);
+            if (string.Equals(p, packageName, StringComparison.Ordinal) && uid == targetUid)
             {
                 string? b64 = app?["icon_png_b64"]?.GetValue<string>();
-                return MeldClientController.Instance.GetOrDecodeAppIcon(packageName, b64);
+                return MeldClientController.Instance.GetOrDecodeAppIcon(serial, packageName, b64, targetUid);
             }
         }
-        return MeldClientController.Instance.GetOrDecodeAppIcon(packageName, null);
+        return MeldClientController.Instance.GetOrDecodeAppIcon(serial, packageName, null, targetUid);
     }
 
     private void OpenLiveCameraMonitor(bool frontFacing)
@@ -2889,25 +3095,30 @@ public sealed class MainWindow : Window
                 }
                 case "list_apps_response":
                 {
-                    if (node["apps"] is JsonArray arr)
+                    _cachedApps = MeldClientController.Instance.GetCachedApps(serial);
+                    if (_cachedApps.Count == 0 && node["apps"] is JsonArray arr)
                     {
                         _cachedApps = JsonNode.Parse(arr.ToJsonString())!.AsArray();
-                        RenderAppsGrid();
                     }
+                    RenderAppsGrid();
                     break;
                 }
                 case "foreground_app_changed":
                 {
                     string pkg = node["package_name"]?.GetValue<string>() ?? "";
                     string lbl = node["label"]?.GetValue<string>() ?? pkg;
+                    int fgUid = Math.Max(0, node["user_id"]?.GetValue<int>() ?? 0);
                     if (!string.IsNullOrEmpty(pkg)
                         && !pkg.Contains("launcher", StringComparison.OrdinalIgnoreCase)
                         && !pkg.Contains("systemui", StringComparison.OrdinalIgnoreCase)
                         && !pkg.Contains("openmeld.helper", StringComparison.OrdinalIgnoreCase))
                     {
                         _currentHandoffPackage = pkg;
-                        _currentHandoffLabel = ResolveFriendlyAppLabel(pkg, lbl);
-                        _handoffText.Text = $"手机正在使用：{_currentHandoffLabel}";
+                        _currentHandoffUserId = fgUid;
+                        var (resolvedLbl, profName) = ResolveFriendlyAppLabelAndProfile(pkg, lbl, fgUid);
+                        _currentHandoffLabel = resolvedLbl;
+                        string suffix = fgUid > 0 ? $" ({(string.IsNullOrEmpty(profName) ? "工作资料" : profName)})" : "";
+                        _handoffText.Text = $"手机正在使用：{_currentHandoffLabel}{suffix}";
                         _handoffCard.Visibility = Visibility.Visible;
                     }
                     break;

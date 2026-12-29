@@ -355,9 +355,10 @@ public final class PrivilegedNotificationEngine {
             detachMediaCallback(prev);
         }
 
+        int notifUserId = resolveNotificationUserId(sbn);
         String category = isMedia ? "media" : (isCall ? "call" : (sbn.isOngoing() ? "silent" : "active"));
-        String appName = resolveAppLabel(pkg);
-        String iconB64 = resolveIconPngBase64(pkg, n, mediaAlbumArt);
+        String appName = resolveAppLabel(pkg, notifUserId);
+        String iconB64 = resolveIconPngBase64(pkg, notifUserId, n, mediaAlbumArt);
 
         try {
             JSONObject ev = new JSONObject();
@@ -376,6 +377,7 @@ public final class PrivilegedNotificationEngine {
             if (iconB64 != null) ev.put("icon_png_b64", iconB64);
             ev.put("media_playing", mediaPlaying);
             if (mediaArtist != null) ev.put("media_artist", mediaArtist);
+            ev.put("user_id", notifUserId);
 
             if (eventSink != null) {
                 eventSink.onNotificationJson(ev);
@@ -661,18 +663,42 @@ public final class PrivilegedNotificationEngine {
         return "";
     }
 
-    private String resolveAppLabel(String pkg) {
+    private static int resolveNotificationUserId(StatusBarNotification sbn) {
+        if (sbn == null) return 0;
+        int fromHandle = FileAndPackageEngine.extractUserId(sbn.getUser());
+        if (fromHandle > 0) {
+            return fromHandle;
+        }
+        return Math.max(0, sbn.getUid() / 100000);
+    }
+
+    private ApplicationInfo queryAppInfoForUser(PackageManager pm, String pkg, int userId) throws Exception {
+        if (userId > 0) {
+            try {
+                Method asUser = PackageManager.class.getMethod("getApplicationInfoAsUser", String.class, int.class, int.class);
+                Object res = asUser.invoke(pm, pkg, 0, userId);
+                if (res instanceof ApplicationInfo) {
+                    return (ApplicationInfo) res;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return pm.getApplicationInfo(pkg, 0);
+    }
+
+    private String resolveAppLabel(String pkg, int userId) {
         if (shellContext == null || pkg == null) return pkg;
+        String cacheKey = FileAndPackageEngine.appCacheKey(pkg, userId);
         synchronized (appLabelCache) {
-            String cached = appLabelCache.get(pkg);
+            String cached = appLabelCache.get(cacheKey);
             if (cached != null) return cached;
         }
         try {
             PackageManager pm = shellContext.getPackageManager();
-            ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+            ApplicationInfo ai = queryAppInfoForUser(pm, pkg, userId);
             String label = pm.getApplicationLabel(ai).toString();
             synchronized (appLabelCache) {
-                appLabelCache.put(pkg, label);
+                appLabelCache.put(cacheKey, label);
             }
             return label;
         } catch (Throwable e) {
@@ -680,7 +706,7 @@ public final class PrivilegedNotificationEngine {
         }
     }
 
-    private String resolveIconPngBase64(String pkg, Notification n, Bitmap mediaAlbumArt) {
+    private String resolveIconPngBase64(String pkg, int userId, Notification n, Bitmap mediaAlbumArt) {
         if (shellContext == null) return null;
         // 1. Prefer MediaMetadata album art for MediaStyle cards when available
         if (mediaAlbumArt != null && !mediaAlbumArt.isRecycled()) {
@@ -698,19 +724,25 @@ public final class PrivilegedNotificationEngine {
             }
         } catch (Throwable ignored) {
         }
-        // 3. Cached normalized app icon
+        // 3. Cached normalized app icon (badged when userId > 0)
+        String cacheKey = FileAndPackageEngine.appCacheKey(pkg, userId);
         synchronized (appIconCache) {
-            String cached = appIconCache.get(pkg);
+            String cached = appIconCache.get(cacheKey);
             if (cached != null) return cached;
         }
         try {
-            Drawable appDrawable = shellContext.getPackageManager().getApplicationIcon(pkg);
+            PackageManager pm = shellContext.getPackageManager();
+            ApplicationInfo ai = queryAppInfoForUser(pm, pkg, userId);
+            Drawable appDrawable = pm.getApplicationIcon(ai);
             if (appDrawable != null) {
-                byte[] png = FileAndPackageEngine.renderNormalizedIconPng(appDrawable, 64);
+                byte[] png = (userId > 0)
+                        ? FileAndPackageEngine.renderNormalizedBadgedIconPng(
+                                shellContext, pm, appDrawable, FileAndPackageEngine.userHandleForId(userId), 64)
+                        : FileAndPackageEngine.renderNormalizedIconPng(appDrawable, 64);
                 if (png != null && png.length > 0) {
                     String b64 = Base64.encodeToString(png, Base64.NO_WRAP);
                     synchronized (appIconCache) {
-                        appIconCache.put(pkg, b64);
+                        appIconCache.put(cacheKey, b64);
                     }
                     return b64;
                 }

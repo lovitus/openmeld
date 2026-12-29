@@ -35,6 +35,7 @@ public sealed class ClipboardPopoverWindow : Window
         _onFeedback = onFeedback;
 
         Title = "双端剪贴板";
+        Icon = FluentTheme.BrandAppIconImageSource;
         WindowStyle = WindowStyle.None;
         AllowsTransparency = true;
         Background = Brushes.Transparent;
@@ -159,12 +160,11 @@ public sealed class ClipboardPopoverWindow : Window
 
         var hostContent = MeldClientController.ExtractDesktopClipboardContent();
         BitmapSource? hostBmp = null;
-        string? hostTempPng = null;
         if (hostContent?.PngBytes is { Length: > 0 })
         {
             try
             {
-                using var ms = new MemoryStream(hostContent.PngBytes);
+                using var ms = new MemoryStream(hostContent.PngBytes, writable: false);
                 var bi = new BitmapImage();
                 bi.BeginInit();
                 bi.CacheOption = BitmapCacheOption.OnLoad;
@@ -172,12 +172,6 @@ public sealed class ClipboardPopoverWindow : Window
                 bi.EndInit();
                 bi.Freeze();
                 hostBmp = bi;
-                Directory.CreateDirectory(MeldClientController.Instance.ClipboardTempDir);
-                hostTempPng = Path.Combine(MeldClientController.Instance.ClipboardTempDir, $"HostClip_{hostContent.Sha256Hex[..16]}.png");
-                if (!File.Exists(hostTempPng))
-                {
-                    File.WriteAllBytes(hostTempPng, hostContent.PngBytes);
-                }
             }
             catch { }
         }
@@ -188,7 +182,7 @@ public sealed class ClipboardPopoverWindow : Window
             title: "电脑剪贴板",
             content: hostContent,
             previewBmp: hostBmp,
-            dragPngPath: hostTempPng,
+            tempFilePrefix: "HostClip",
             emptyHint: "电脑剪贴板为空（支持文本与 10 MB 内图片）",
             actionLabel: $"粘贴到 {deviceName}",
             actionIcon: FluentIconKind.Send,
@@ -207,7 +201,7 @@ public sealed class ClipboardPopoverWindow : Window
             title: $"{deviceName} 剪贴板",
             content: deviceSnap?.Content,
             previewBmp: deviceSnap?.ImageBitmap,
-            dragPngPath: deviceSnap?.TempPngPath,
+            tempFilePrefix: "Clip",
             emptyHint: "手机剪贴板暂无已同步内容",
             actionLabel: "复制到电脑",
             actionIcon: FluentIconKind.Copy,
@@ -218,7 +212,7 @@ public sealed class ClipboardPopoverWindow : Window
                 if (deviceSnap != null)
                 {
                     MeldClientController.Instance.CopyDeviceSnapshotToWindowsClipboard(deviceSnap);
-                    _onFeedback?.Invoke("已复制到电脑剪贴板（同时支持画图与文件夹粘贴）");
+                    _onFeedback?.Invoke("已复制到电脑剪贴板（支持无损透明 PNG 与画图粘贴）");
                 }
                 Close();
             });
@@ -229,7 +223,7 @@ public sealed class ClipboardPopoverWindow : Window
         string title,
         ClipboardContent? content,
         BitmapSource? previewBmp,
-        string? dragPngPath,
+        string tempFilePrefix,
         string emptyHint,
         string actionLabel,
         FluentIconKind actionIcon,
@@ -290,9 +284,10 @@ public sealed class ClipboardPopoverWindow : Window
                 {
                     var dataObj = new DataObject();
                     dataObj.SetImage(previewBmp);
-                    if (!string.IsNullOrEmpty(dragPngPath) && File.Exists(dragPngPath))
+                    string? onDemandPngPath = MeldClientController.Instance.MaterializeClipboardTempPngOnDemand(content, tempFilePrefix);
+                    if (!string.IsNullOrEmpty(onDemandPngPath) && File.Exists(onDemandPngPath))
                     {
-                        var files = new StringCollection { dragPngPath };
+                        var files = new StringCollection { onDemandPngPath };
                         dataObj.SetFileDropList(files);
                     }
                     DragDrop.DoDragDrop(img, dataObj, DragDropEffects.Copy);

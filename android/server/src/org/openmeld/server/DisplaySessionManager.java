@@ -22,13 +22,17 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.IInterface;
 import android.os.Looper;
+import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.os.Process;
 import android.os.SystemClock;
 import android.os.UserHandle;
 import android.os.UserManager;
+import android.net.Uri;
+import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.RoundedCorner;
@@ -105,7 +109,12 @@ public final class DisplaySessionManager {
     private final HandlerThread insetThread;
     private final Handler insetHandler;
     private final Map<Integer, ActiveStream> activeStreams = new ConcurrentHashMap<>();
+    private final Object monitorLock = new Object();
     private volatile EventSink eventSink;
+    private volatile Runnable taskStackWakeListener;
+    private Object iActivityTaskManager;
+    private Object taskStackListenerProxy;
+    private volatile boolean taskStackListenerRegistered = false;
     private volatile Boolean defaultFusionDarkMode = null;
     private volatile boolean windowTopologyDirty = true;
     private volatile long lastSecureCoverageCheckMs = 0L;
@@ -143,6 +152,122 @@ public final class DisplaySessionManager {
 
     public void setEventSink(EventSink sink) {
         this.eventSink = sink;
+    }
+
+    public void setTaskStackWakeListener(Runnable listener) {
+        this.taskStackWakeListener = listener;
+    }
+
+    public boolean hasActiveStream(int displayId) {
+        return activeStreams.containsKey(displayId);
+    }
+
+    private void notifyStreamOpened() {
+        ensureTaskStackListenerRegistered();
+        synchronized (monitorLock) {
+            windowTopologyDirty = true;
+            monitorLock.notifyAll();
+        }
+    }
+
+    private void notifyStreamsChanged() {
+        synchronized (monitorLock) {
+            monitorLock.notifyAll();
+        }
+    }
+
+    private synchronized void ensureTaskStackListenerRegistered() {
+        if (taskStackListenerRegistered) {
+            return;
+        }
+        try {
+            if (iActivityTaskManager == null) {
+                try {
+                    Class<?> smCls = Class.forName("android.os.ServiceManager");
+                    IBinder binder = (IBinder) smCls.getMethod("getService", String.class).invoke(null, "activity_task");
+                    if (binder != null) {
+                        iActivityTaskManager = Class.forName("android.app.IActivityTaskManager$Stub")
+                                .getMethod("asInterface", IBinder.class)
+                                .invoke(null, binder);
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (iActivityTaskManager == null) {
+                    Class<?> atmCls = Class.forName("android.app.ActivityTaskManager");
+                    Method getSvc = atmCls.getDeclaredMethod("getService");
+                    getSvc.setAccessible(true);
+                    iActivityTaskManager = getSvc.invoke(null);
+                }
+            }
+            if (iActivityTaskManager == null) {
+                return;
+            }
+            Class<?> listenerIface = Class.forName("android.app.ITaskStackListener");
+            if (taskStackListenerProxy == null) {
+                Class<?> stubCls = Class.forName("android.app.ITaskStackListener$Stub");
+                TaskStackBinderStub rawBinder = new TaskStackBinderStub();
+                taskStackListenerProxy = stubCls.getMethod("asInterface", IBinder.class).invoke(null, rawBinder);
+            }
+            if (taskStackListenerProxy != null) {
+                Method reg = iActivityTaskManager.getClass().getMethod("registerTaskStackListener", listenerIface);
+                reg.invoke(iActivityTaskManager, taskStackListenerProxy);
+                taskStackListenerRegistered = true;
+            }
+        } catch (Throwable ignored) {
+            taskStackListenerRegistered = false;
+        }
+    }
+
+    private synchronized void unregisterTaskStackListenerIfNeeded() {
+        if (!taskStackListenerRegistered || iActivityTaskManager == null || taskStackListenerProxy == null) {
+            taskStackListenerRegistered = false;
+            return;
+        }
+        try {
+            Class<?> listenerIface = Class.forName("android.app.ITaskStackListener");
+            Method unreg = iActivityTaskManager.getClass().getMethod("unregisterTaskStackListener", listenerIface);
+            unreg.invoke(iActivityTaskManager, taskStackListenerProxy);
+        } catch (Throwable ignored) {
+        } finally {
+            taskStackListenerRegistered = false;
+        }
+    }
+
+    /**
+     * Pure-reflection AIDL Binder receiver for `android.app.ITaskStackListener`:
+     * Zero compile-time dependency on hidden framework stubs; returns `null` from `queryLocalInterface`
+     * so `ITaskStackListener.Stub.asInterface(this)` wraps `this` in `ITaskStackListener.Stub.Proxy`,
+     * delivering all `oneway` task-stack transitions from `system_server` directly to `onTransact`.
+     */
+    private final class TaskStackBinderStub extends Binder {
+        private static final String DESCRIPTOR = "android.app.ITaskStackListener";
+
+        @Override
+        public IInterface queryLocalInterface(String descriptor) {
+            return null;
+        }
+
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
+            if (code == INTERFACE_TRANSACTION) {
+                if (reply != null) {
+                    reply.writeString(DESCRIPTOR);
+                }
+                return true;
+            }
+            windowTopologyDirty = true;
+            synchronized (monitorLock) {
+                monitorLock.notifyAll();
+            }
+            Runnable wake = taskStackWakeListener;
+            if (wake != null) {
+                try {
+                    wake.run();
+                } catch (Throwable ignored) {
+                }
+            }
+            return true;
+        }
     }
 
     public boolean hasNonVdmImeStreamsOpen() {
@@ -419,11 +544,14 @@ public final class DisplaySessionManager {
         outH = alignEven2(outH);
 
         ActiveStream stream = new ActiveStream(
-                0, null, srcW, srcH, outW, outH, dpi, this.lastMainBitrate, this.lastMainFps, false, false, insetHandler);
+                0, null, 0, srcW, srcH, outW, outH, dpi, this.lastMainBitrate, this.lastMainFps, false, false, insetHandler);
         stream.startMainMirror(systemContext, writer);
-        activeStreams.put(0, stream);
+        ActiveStream prev = activeStreams.put(0, stream);
+        if (prev != null && prev != stream) {
+            prev.stop();
+        }
         keepAwakeController.acquireForDisplay(0);
-        windowTopologyDirty = true;
+        notifyStreamOpened();
 
         JSONObject opened = new JSONObject();
         opened.put("type", "display_opened");
@@ -432,6 +560,7 @@ public final class DisplaySessionManager {
         opened.put("height", stream.height);
         opened.put("dpi", stream.dpi);
         opened.put("is_virtual", false);
+        opened.put("user_id", 0);
         writer.sendJson(opened);
     }
 
@@ -444,13 +573,28 @@ public final class DisplaySessionManager {
             int dpi,
             int bitrate,
             boolean pinsDensity) throws Exception {
+        return openMeldAppDisplay(writer, packageName, activityOpt, width, height, dpi, bitrate, pinsDensity, 0);
+    }
+
+    public synchronized int openMeldAppDisplay(
+            WireProtocol.Writer writer,
+            String packageName,
+            String activityOpt,
+            int width,
+            int height,
+            int dpi,
+            int bitrate,
+            boolean pinsDensity,
+            int userId) throws Exception {
         ensureDeviceAwakeForInteractiveSession();
+        int safeUserId = Math.max(0, userId);
         int[] geom = computeFusionGeometry(width, height, dpi, pinsDensity);
         int outW = geom[0], outH = geom[1], outDpi = geom[2];
 
         ActiveStream stream = new ActiveStream(
                 -1,
                 packageName,
+                safeUserId,
                 outW,
                 outH,
                 outW,
@@ -462,9 +606,12 @@ public final class DisplaySessionManager {
                 pinsDensity,
                 insetHandler);
         int vdId = stream.startIndependentVirtualDisplay(systemContext, writer);
-        activeStreams.put(vdId, stream);
+        ActiveStream prev = activeStreams.put(vdId, stream);
+        if (prev != null && prev != stream) {
+            prev.stop();
+        }
         keepAwakeController.acquireForDisplay(vdId);
-        windowTopologyDirty = true;
+        notifyStreamOpened();
 
         // Enforce local IME policy on this secondary VirtualDisplay!
         enforceLocalDisplayImePolicy(vdId);
@@ -473,8 +620,8 @@ public final class DisplaySessionManager {
             stream.applyNightMode(defaultFusionDarkMode.booleanValue());
         }
 
-        // Launch requested Android application onto this dedicated VirtualDisplay
-        launchAppOnDisplay(packageName, activityOpt, vdId);
+        // Launch requested Android application (Personal or Work Profile `safeUserId`) onto this dedicated VirtualDisplay
+        launchAppOnDisplay(packageName, activityOpt, vdId, safeUserId);
 
         JSONObject opened = new JSONObject();
         opened.put("type", "display_opened");
@@ -485,33 +632,48 @@ public final class DisplaySessionManager {
         opened.put("dpi", stream.dpi);
         opened.put("is_virtual", true);
         opened.put("vdm_backed", stream.vdmHandle != null);
+        opened.put("user_id", stream.userId);
         writer.sendJson(opened);
         return vdId;
     }
 
-    /**
-     * Launches a target package/activity onto `displayId` in-process (<2ms, zero shell forks!)
-     * with Xiaomi Dual Apps (`auth_to_call_xspace`) and Motorola multi-display (`Intent.addMotoFlags(1)`)
-     * compatibility (`S0.a.d()` parity).
-     */
     public void launchAppOnDisplay(String packageName, String activityOpt, int displayId) {
+        launchAppOnDisplay(packageName, activityOpt, displayId, 0);
+    }
+
+    /**
+     * Launches a target package/activity onto `displayId` (`0` or Fusion `VirtualDisplay`) as `userId` (`0` or Work Profile `>0`)
+     * with automatic Quiet Mode unpausing, Xiaomi Dual Apps (`auth_to_call_xspace`), Motorola multi-display (`addMotoFlags(1)`),
+     * and 4-tier cross-user execution (`IActivityTaskManager`/`IActivityManager` `startActivityAsUser` -> `createContextAsUser` ->
+     * `LauncherApps.startMainActivity` -> `cmd activity start-activity --user`).
+     */
+    public void launchAppOnDisplay(String packageName, String activityOpt, int displayId, int userId) {
+        int safeUserId = Math.max(0, userId);
+        UserHandle userHandle = FileAndPackageEngine.userHandleForId(safeUserId);
+        if (safeUserId > 0) {
+            ensureUserProfileUnpaused(userHandle, safeUserId);
+        }
+
         ComponentName cn = null;
         if (activityOpt != null && !activityOpt.isEmpty() && activityOpt.contains("/")) {
             cn = ComponentName.unflattenFromString(activityOpt.trim());
         }
+        LauncherApps la = null;
+        if (systemContext != null) {
+            try { la = systemContext.getSystemService(LauncherApps.class); } catch (Throwable ignored) {}
+        }
         if (cn == null && systemContext != null && packageName != null && !packageName.isEmpty()) {
-            // Tier 1 in-process: LauncherApps.getActivityList
-            try {
-                LauncherApps la = systemContext.getSystemService(LauncherApps.class);
-                if (la != null) {
-                    List<LauncherActivityInfo> list = la.getActivityList(packageName, UserHandle.getUserHandleForUid(0));
+            // Tier 1 in-process: LauncherApps.getActivityList(packageName, userHandle) (`LaunchableAppsMain.i()` 1:1)
+            if (la != null) {
+                try {
+                    List<LauncherActivityInfo> list = la.getActivityList(packageName, userHandle);
                     if (list != null && !list.isEmpty() && list.get(0) != null) {
                         cn = list.get(0).getComponentName();
                     }
+                } catch (Throwable ignored) {
                 }
-            } catch (Throwable ignored) {
             }
-            // Tier 2 in-process: PackageManager.queryIntentActivities
+            // Tier 2 in-process: PackageManager.queryIntentActivitiesAsUser
             if (cn == null) {
                 try {
                     PackageManager pm = systemContext.getPackageManager();
@@ -519,7 +681,19 @@ public final class DisplaySessionManager {
                         Intent query = new Intent(Intent.ACTION_MAIN)
                                 .addCategory(Intent.CATEGORY_LAUNCHER)
                                 .setPackage(packageName);
-                        List<ResolveInfo> resolved = pm.queryIntentActivities(query, 0);
+                        List<ResolveInfo> resolved = null;
+                        if (safeUserId > 0) {
+                            try {
+                                Method qAsUser = PackageManager.class.getMethod(
+                                        "queryIntentActivitiesAsUser", Intent.class, int.class, int.class);
+                                @SuppressWarnings("unchecked")
+                                List<ResolveInfo> list = (List<ResolveInfo>) qAsUser.invoke(pm, query, 0, safeUserId);
+                                resolved = list;
+                            } catch (Throwable ignored) {
+                            }
+                        } else {
+                            resolved = pm.queryIntentActivities(query, 0);
+                        }
                         if (resolved != null && !resolved.isEmpty()) {
                             ActivityInfo ai = resolved.get(0).activityInfo;
                             if (ai != null && ai.name != null) {
@@ -531,48 +705,254 @@ public final class DisplaySessionManager {
                 }
             }
         }
+
+        Bundle opts = null;
+        if (displayId > 0) {
+            ActivityOptions ao = ActivityOptions.makeBasic();
+            ao.setLaunchDisplayId(displayId);
+            opts = ao.toBundle();
+        }
+
         if (cn != null && systemContext != null) {
+            Intent launchIntent = new Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_LAUNCHER)
+                    .setComponent(cn)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            launchIntent.putExtra("android.intent.extra.auth_to_call_xspace", true);
             try {
-                Intent launchIntent = new Intent(Intent.ACTION_MAIN)
-                        .addCategory(Intent.CATEGORY_LAUNCHER)
-                        .setComponent(cn)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
-                launchIntent.putExtra("android.intent.extra.auth_to_call_xspace", true);
-                try {
-                    Method addMotoFlags = Intent.class.getMethod("addMotoFlags", int.class);
-                    addMotoFlags.invoke(launchIntent, 1);
-                } catch (NoSuchMethodException ignored) {
-                }
-                Bundle opts = null;
-                if (displayId > 0) {
-                    ActivityOptions ao = ActivityOptions.makeBasic();
-                    ao.setLaunchDisplayId(displayId);
-                    opts = ao.toBundle();
-                }
-                systemContext.startActivity(launchIntent, opts);
-                windowTopologyDirty = true;
-                return;
+                Method addMotoFlags = Intent.class.getMethod("addMotoFlags", int.class);
+                addMotoFlags.invoke(launchIntent, 1);
             } catch (Throwable ignored) {
             }
+
+            // Launch Tier A: IActivityTaskManager / IActivityManager startActivityAsUser (`S0.a.d()` 1:1 parity)
+            if (tryStartActivityAsUserInProcess(systemContext, launchIntent, opts, safeUserId)) {
+                notifyTopologyChanged();
+                return;
+            }
+
+            // Launch Tier B: Context.createContextAsUser(userHandle, 0).startActivity(launchIntent, opts)
+            try {
+                Context targetCtx = (safeUserId == 0)
+                        ? systemContext
+                        : (Context) Context.class.getMethod("createContextAsUser", UserHandle.class, int.class)
+                                .invoke(systemContext, userHandle, 0);
+                if (targetCtx != null) {
+                    targetCtx.startActivity(launchIntent, opts);
+                    notifyTopologyChanged();
+                    return;
+                }
+            } catch (Throwable ignored) {
+            }
+
+            // Launch Tier C: LauncherApps.startMainActivity(cn, userHandle, null, opts)
+            if (la != null) {
+                try {
+                    la.startMainActivity(cn, userHandle, null, opts);
+                    notifyTopologyChanged();
+                    return;
+                } catch (Throwable ignored) {
+                }
+            }
         }
+
+        // Launch Tier D: Shell `cmd activity start-activity --user <userId> --display <displayId> -n <flatComponent>`
         String resolvedComponent = (cn != null) ? cn.flattenToShortString() : activityOpt;
-        if (resolvedComponent == null || !resolvedComponent.contains("/")) {
-            String resolved = WireProtocol.execShellCapture(
-                    "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER " + packageName + " | tail -n 1");
-            if (resolved.contains("/")) {
-                resolvedComponent = resolved.trim();
+        if ((resolvedComponent == null || !resolvedComponent.contains("/")) && packageName != null && !packageName.isEmpty()) {
+            String safePkg = sanitizePackageToken(packageName);
+            if (!safePkg.isEmpty()) {
+                String resolved = WireProtocol.execShellCapture(
+                        "cmd package resolve-activity --user " + safeUserId
+                                + " --brief -c android.intent.category.LAUNCHER " + safePkg + " | tail -n 1");
+                if (resolved.contains("/")) {
+                    resolvedComponent = resolved.trim();
+                }
             }
         }
         if (resolvedComponent != null && resolvedComponent.contains("/")) {
             WireProtocol.execShellCapture(
-                    "am start --display " + displayId
+                    "cmd activity start-activity --user " + safeUserId
+                            + " --display " + Math.max(0, displayId)
                             + " --ez android.intent.extra.auth_to_call_xspace true"
-                            + " -n " + resolvedComponent + " >/dev/null 2>&1 &");
-        } else {
-            WireProtocol.execShellCapture(
-                    "monkey --pct-syskeys 0 -p " + packageName + " -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 &");
+                            + " -n '" + resolvedComponent.replace("'", "") + "' >/dev/null 2>&1 &");
+        } else if (packageName != null && !packageName.isEmpty()) {
+            String safePkg = sanitizePackageToken(packageName);
+            if (!safePkg.isEmpty()) {
+                WireProtocol.execShellCapture(
+                        "monkey --pct-syskeys 0 -p " + safePkg + " -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 &");
+            }
         }
+        notifyTopologyChanged();
+    }
+
+    /**
+     * Opens system App Info (`APPLICATION_DETAILS_SETTINGS` or `ACTION_SHOW_APP_INFO`) for `(packageName, userId)`
+     * onto `displayId` (`LaunchableAppsMain.j()` 1:1 parity).
+     */
+    public void openAppInfoOnDisplay(String packageName, String managerPackageOpt, int displayId, int userId) {
+        if (packageName == null || packageName.isEmpty()) return;
+        int safeUserId = Math.max(0, userId);
+        UserHandle userHandle = FileAndPackageEngine.userHandleForId(safeUserId);
+        Intent infoIntent;
+        if (managerPackageOpt == null || managerPackageOpt.isEmpty() || "-".equals(managerPackageOpt)) {
+            infoIntent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData(Uri.fromParts("package", packageName, null));
+        } else {
+            infoIntent = new Intent(Intent.ACTION_SHOW_APP_INFO)
+                    .setPackage(managerPackageOpt)
+                    .putExtra(Intent.EXTRA_PACKAGE_NAME, packageName);
+        }
+        infoIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        infoIntent.putExtra(Intent.EXTRA_USER, userHandle);
+
+        Bundle opts = null;
+        if (displayId > 0) {
+            ActivityOptions ao = ActivityOptions.makeBasic();
+            ao.setLaunchDisplayId(displayId);
+            opts = ao.toBundle();
+        }
+        if (tryStartActivityAsUserInProcess(systemContext, infoIntent, opts, 0)) {
+            notifyTopologyChanged();
+            return;
+        }
+        if (systemContext != null) {
+            try {
+                systemContext.startActivity(infoIntent, opts);
+                notifyTopologyChanged();
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        String safePkg = sanitizePackageToken(packageName);
+        if (!safePkg.isEmpty()) {
+            WireProtocol.execShellCapture(
+                    "cmd activity start-activity --user 0 --display " + Math.max(0, displayId)
+                            + " -a android.settings.APPLICATION_DETAILS_SETTINGS -d package:" + safePkg
+                            + " >/dev/null 2>&1 &");
+        }
+        notifyTopologyChanged();
+    }
+
+    private void notifyTopologyChanged() {
         windowTopologyDirty = true;
+        synchronized (monitorLock) {
+            monitorLock.notifyAll();
+        }
+    }
+
+    private static String sanitizePackageToken(String raw) {
+        if (raw == null) return "";
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '.' || c == '_') {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    private void ensureUserProfileUnpaused(UserHandle userHandle, int userId) {
+        if (systemContext == null || userHandle == null || userId <= 0) return;
+        try {
+            UserManager um = systemContext.getSystemService(UserManager.class);
+            if (um != null && um.isQuietModeEnabled(userHandle)) {
+                boolean requested = false;
+                try {
+                    requested = um.requestQuietModeEnabled(false, userHandle);
+                } catch (Throwable ignored) {
+                }
+                if (!requested) {
+                    try {
+                        Class<?> smCls = Class.forName("android.os.ServiceManager");
+                        IBinder b = (IBinder) smCls.getMethod("getService", String.class).invoke(null, "user");
+                        if (b != null) {
+                            Object ium = Class.forName("android.os.IUserManager$Stub")
+                                    .getMethod("asInterface", IBinder.class)
+                                    .invoke(null, b);
+                            for (Method m : ium.getClass().getMethods()) {
+                                if ("requestQuietModeEnabled".equals(m.getName())) {
+                                    Class<?>[] pts = m.getParameterTypes();
+                                    if (pts.length == 5 && pts[0] == String.class && pts[1] == boolean.class && pts[2] == int.class) {
+                                        m.invoke(ium, ShellAttributionContext.SHELL_PACKAGE, Boolean.FALSE, Integer.valueOf(userId), null, Integer.valueOf(0));
+                                        break;
+                                    } else if (pts.length == 4 && pts[0] == String.class && pts[1] == boolean.class && pts[2] == int.class) {
+                                        m.invoke(ium, ShellAttributionContext.SHELL_PACKAGE, Boolean.FALSE, Integer.valueOf(userId), null);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                for (int i = 0; i < 15; i++) {
+                    if (!um.isQuietModeEnabled(userHandle)) {
+                        break;
+                    }
+                    SystemClock.sleep(40L);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean tryStartActivityAsUserInProcess(Context ctx, Intent intent, Bundle opts, int userId) {
+        if (intent == null) return false;
+        String resolvedType = null;
+        if (ctx != null) {
+            try {
+                resolvedType = intent.resolveTypeIfNeeded(ctx.getContentResolver());
+            } catch (Throwable ignored) {
+            }
+        }
+        String[] serviceClasses = new String[]{
+                "android.app.ActivityTaskManager",
+                "android.app.ActivityManager"
+        };
+        for (String svcClass : serviceClasses) {
+            try {
+                Method getSvc = Class.forName(svcClass).getDeclaredMethod("getService");
+                getSvc.setAccessible(true);
+                Object svc = getSvc.invoke(null);
+                if (svc == null) continue;
+                for (Method m : svc.getClass().getMethods()) {
+                    if (!"startActivityAsUser".equals(m.getName())) continue;
+                    Class<?>[] pts = m.getParameterTypes();
+                    Object[] args = null;
+                    if (pts.length == 12
+                            && "android.app.IApplicationThread".equals(pts[0].getName())
+                            && pts[1] == String.class
+                            && pts[2] == String.class
+                            && pts[3] == Intent.class) {
+                        args = new Object[]{
+                                null, ShellAttributionContext.SHELL_PACKAGE, null, intent, resolvedType,
+                                null, null, Integer.valueOf(0), Integer.valueOf(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                null, opts, Integer.valueOf(Math.max(0, userId))
+                        };
+                    } else if (pts.length == 11
+                            && "android.app.IApplicationThread".equals(pts[0].getName())
+                            && pts[1] == String.class
+                            && pts[2] == Intent.class) {
+                        args = new Object[]{
+                                null, ShellAttributionContext.SHELL_PACKAGE, intent, resolvedType,
+                                null, null, Integer.valueOf(0), Integer.valueOf(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                null, opts, Integer.valueOf(Math.max(0, userId))
+                        };
+                    }
+                    if (args != null) {
+                        m.setAccessible(true);
+                        Object rcObj = m.invoke(svc, args);
+                        if (rcObj instanceof Integer && ((Integer) rcObj).intValue() >= 0) {
+                            return true;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
     }
 
     public void resizeVirtualDisplay(
@@ -610,6 +990,7 @@ public final class DisplaySessionManager {
                 resized.put("dpi", stream.dpi);
                 resized.put("is_virtual", true);
                 resized.put("vdm_backed", stream.vdmHandle != null);
+                resized.put("user_id", stream.userId);
                 writer.sendJson(resized);
             }
         } catch (Exception ignored) {
@@ -666,6 +1047,7 @@ public final class DisplaySessionManager {
                 sink.onDisplayResetInput(displayId);
             }
             old.stop();
+            notifyStreamsChanged();
             if (notify && writer != null) {
                 try {
                     JSONObject closed = new JSONObject();
@@ -688,18 +1070,23 @@ public final class DisplaySessionManager {
         }
         activeStreams.clear();
         keepAwakeController.releaseAll();
+        notifyStreamsChanged();
     }
 
     private void startTaskAndSecureMonitor() {
         Thread monitor = new Thread(() -> {
-            int tick = 0;
+            long lastKeepAwakeMaintainMs = 0L;
             while (true) {
                 try {
-                    Thread.sleep(1500L);
-                    if (activeStreams.isEmpty()) {
-                        continue;
+                    synchronized (monitorLock) {
+                        while (activeStreams.isEmpty()) {
+                            unregisterTaskStackListenerIfNeeded();
+                            monitorLock.wait();
+                        }
                     }
-                    if ((tick++ & 3) == 0) {
+                    long now = SystemClock.uptimeMillis();
+                    if (now - lastKeepAwakeMaintainMs >= 5000L) {
+                        lastKeepAwakeMaintainMs = now;
                         for (Integer dispId : activeStreams.keySet()) {
                             if (dispId != null && dispId >= 0) {
                                 keepAwakeController.maintainAwakeAsync(dispId);
@@ -707,11 +1094,16 @@ public final class DisplaySessionManager {
                         }
                     }
                     boolean taskChanged = pollFusionDisplayTasks();
-                    long now = SystemClock.uptimeMillis();
-                    if (taskChanged || windowTopologyDirty || (now - lastSecureCoverageCheckMs >= 8000L)) {
+                    long secureIntervalMs = taskStackListenerRegistered ? 20_000L : 8_000L;
+                    if (taskChanged || windowTopologyDirty || (now - lastSecureCoverageCheckMs >= secureIntervalMs)) {
                         windowTopologyDirty = false;
                         lastSecureCoverageCheckMs = now;
                         pollSecureWindowCoverage();
+                    }
+                    synchronized (monitorLock) {
+                        if (!activeStreams.isEmpty() && !windowTopologyDirty) {
+                            monitorLock.wait(2500L);
+                        }
                     }
                 } catch (Throwable ignored) {
                 }
@@ -744,6 +1136,8 @@ public final class DisplaySessionManager {
                 Field topActField = null;
                 Field actTypeField = null;
                 Field visibleField = null;
+                Field userIdField = null;
+                Field effectiveUidField = null;
                 for (Object task : (List<?>) listObj) {
                     if (task == null) continue;
                     if (dispField == null) {
@@ -753,6 +1147,8 @@ public final class DisplaySessionManager {
                         topActField = findField(tc, "topActivity");
                         actTypeField = findField(tc, "topActivityType");
                         visibleField = findField(tc, "isVisible");
+                        userIdField = findField(tc, "userId");
+                        effectiveUidField = findField(tc, "effectiveUid");
                     }
                     if (dispField == null) break;
                     int dId = dispField.getInt(task);
@@ -761,6 +1157,12 @@ public final class DisplaySessionManager {
                     if (!vis) continue;
                     int tId = taskIdField != null ? taskIdField.getInt(task) : -1;
                     int actType = actTypeField != null ? actTypeField.getInt(task) : 1;
+                    int taskUserId = 0;
+                    if (userIdField != null) {
+                        taskUserId = Math.max(0, userIdField.getInt(task));
+                    } else if (effectiveUidField != null) {
+                        taskUserId = Math.max(0, effectiveUidField.getInt(task) / 100000);
+                    }
                     String pkg = "";
                     String clsName = "";
                     if (topActField != null) {
@@ -774,7 +1176,7 @@ public final class DisplaySessionManager {
                             || (ShellAttributionContext.HELPER_PACKAGE.equals(pkg)
                                     && clsName.endsWith("FusionSecondaryHomeActivity"));
                     String state = isSecondaryHome ? "home" : (pkg.isEmpty() ? "empty" : "app");
-                    topByDisplay.put(dId, new TaskSnapshot(state, pkg, tId));
+                    topByDisplay.put(dId, new TaskSnapshot(state, pkg, tId, isSecondaryHome ? 0 : taskUserId));
                 }
             }
         } catch (Throwable ignored) {
@@ -789,11 +1191,11 @@ public final class DisplaySessionManager {
                 if (SystemClock.uptimeMillis() - s.createdAtUptimeMs < 2500L) {
                     continue;
                 }
-                snap = new TaskSnapshot("empty", "", -1);
+                snap = new TaskSnapshot("empty", "", -1, s.userId);
             } else if (s.pendingInsetRetry && s.forwardedTopInsetPx > 0 && "app".equals(snap.state)) {
                 s.scheduleForwardedTopInset(s.forwardedTopInsetPx);
             }
-            String sig = snap.state + "|" + snap.packageName + "|" + snap.taskId;
+            String sig = snap.state + "|" + snap.packageName + "|" + snap.taskId + "|" + snap.userId;
             if (!sig.equals(s.lastTaskSignature)) {
                 s.lastTaskSignature = sig;
                 anyChanged = true;
@@ -804,6 +1206,7 @@ public final class DisplaySessionManager {
                     ev.put("state", snap.state);
                     ev.put("package_name", snap.packageName);
                     ev.put("task_id", snap.taskId);
+                    ev.put("user_id", snap.userId);
                     sink.onControlEvent(ev);
                 } catch (Exception ignored) {
                 }
@@ -1062,11 +1465,13 @@ public final class DisplaySessionManager {
         final String state;
         final String packageName;
         final int taskId;
+        final int userId;
 
-        TaskSnapshot(String state, String packageName, int taskId) {
+        TaskSnapshot(String state, String packageName, int taskId, int userId) {
             this.state = state;
             this.packageName = packageName;
             this.taskId = taskId;
+            this.userId = Math.max(0, userId);
         }
     }
 
@@ -1290,14 +1695,15 @@ public final class DisplaySessionManager {
             }
 
             try {
-                UserManager um = shellCtx.getSystemService(UserManager.class);
-                if (um != null) {
-                    List<UserHandle> profiles = um.getUserProfiles();
-                    if (profiles != null && !profiles.isEmpty()) {
-                        Set<UserHandle> set = new HashSet<>(profiles);
-                        Object bu = builderCls.getMethod("setUsersWithMatchingAccounts", Set.class).invoke(builder, set);
-                        if (bu != null) builder = bu;
+                Set<UserHandle> set = new HashSet<>();
+                for (FileAndPackageEngine.UserProfileInfo p : FileAndPackageEngine.discoverUserProfiles(shellCtx)) {
+                    if (p != null && p.userHandle != null) {
+                        set.add(p.userHandle);
                     }
+                }
+                if (!set.isEmpty()) {
+                    Object bu = builderCls.getMethod("setUsersWithMatchingAccounts", Set.class).invoke(builder, set);
+                    if (bu != null) builder = bu;
                 }
             } catch (Throwable ignored) {
             }
@@ -1418,6 +1824,7 @@ public final class DisplaySessionManager {
     private static final class ActiveStream {
         volatile int displayId;
         final String packageName;
+        final int userId;
         volatile int srcWidth;
         volatile int srcHeight;
         volatile int width;
@@ -1468,6 +1875,7 @@ public final class DisplaySessionManager {
         ActiveStream(
                 int displayId,
                 String packageName,
+                int userId,
                 int srcWidth,
                 int srcHeight,
                 int width,
@@ -1480,6 +1888,7 @@ public final class DisplaySessionManager {
                 Handler insetHandler) {
             this.displayId = displayId;
             this.packageName = packageName;
+            this.userId = Math.max(0, userId);
             this.srcWidth = srcWidth;
             this.srcHeight = srcHeight;
             this.width = width;
@@ -1575,9 +1984,9 @@ public final class DisplaySessionManager {
             fmt.setInteger(MediaFormat.KEY_BIT_RATE, encBitrate);
             fmt.setInteger(MediaFormat.KEY_FRAME_RATE, encFps);
             fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10);
-            // 25ms static settle flush: ensures the final settled UI frame after a button click
-            // exits GraphicBufferSource/MediaCodec immediately instead of stranding in the encoder!
-            fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 25_000L);
+            // 100ms single settle repeat: flushes final settled UI frame without 25ms repeat churn
+            // now that Windows MFT runs at 0-frame DPB reorder lag.
+            fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L);
             if (!isExplicitSoftwareCodec) {
                 fmt.setFloat("max-fps-to-encoder", (float) encFps);
                 // Enforce ZERO B-frames & realtime priority across hardware tiers (`MirrorServerMain.B()` parity),
@@ -1706,6 +2115,7 @@ public final class DisplaySessionManager {
             this.encoder = null;
             this.encoderSurface = null;
             try { failedCodec.stop(); } catch (Throwable ignored) {}
+            try { failedCodec.reset(); } catch (Throwable ignored) {}
             try { failedCodec.release(); } catch (Throwable ignored) {}
 
             Surface newSurface = null;
@@ -1721,6 +2131,7 @@ public final class DisplaySessionManager {
                 }
                 requestSyncFrame();
             } catch (Throwable fallbackErr) {
+                releaseEncoderOnly();
                 System.err.println("[OpenMeld] Async encoder hot-fallback failed on display " + displayId + ": " + fallbackErr);
             } finally {
                 if (oldSurface != null && oldSurface != newSurface) {
@@ -1755,7 +2166,7 @@ public final class DisplaySessionManager {
          * (`CCodec` `NO_MEMORY` `0xfffffff4`) hot-fallback across concurrent multi-display sessions!
          */
         private Surface configureAndStartAsyncEncoderFromTier(final WireProtocol.Writer writer, final int startTier) throws Exception {
-            if (callbackThread == null) {
+            if (callbackThread == null || !callbackThread.isAlive() || callbackHandler == null) {
                 callbackThread = new HandlerThread("OpenMeld-Codec-" + (displayId >= 0 ? displayId : uniqueToken));
                 callbackThread.start();
                 callbackHandler = new Handler(callbackThread.getLooper());
@@ -1834,6 +2245,7 @@ public final class DisplaySessionManager {
                     lastErr = e;
                 }
             }
+            releaseEncoderOnly();
             throw (lastErr != null) ? lastErr : new IllegalStateException("All H.264 encoder tiers failed");
         }
 
@@ -2057,8 +2469,10 @@ public final class DisplaySessionManager {
             this.encoderSurface = null;
             if (oldEncoder != null) {
                 try { oldEncoder.stop(); } catch (Throwable ignored) {}
+                try { oldEncoder.reset(); } catch (Throwable ignored) {}
                 try { oldEncoder.release(); } catch (Throwable ignored) {}
             }
+            stopCallbackThreadQuietly();
 
             this.srcWidth = newW;
             this.srcHeight = newH;
@@ -2071,6 +2485,9 @@ public final class DisplaySessionManager {
                 virtualDisplay.setSurface(newSurface);
                 virtualDisplay.resize(this.width, this.height, this.dpi);
                 requestSyncFrame();
+            } catch (Exception resizeErr) {
+                releaseEncoderOnly();
+                throw resizeErr;
             } finally {
                 if (oldSurface != null && oldSurface != newSurface) {
                     try { oldSurface.release(); } catch (Throwable ignored) {}
@@ -2332,17 +2749,38 @@ public final class DisplaySessionManager {
             }
         }
 
+        private void stopCallbackThreadQuietly() {
+            if (callbackHandler != null) {
+                try { callbackHandler.removeCallbacksAndMessages(null); } catch (Throwable ignored) {}
+                callbackHandler = null;
+            }
+            if (callbackThread != null) {
+                HandlerThread ht = callbackThread;
+                callbackThread = null;
+                try {
+                    if (!ht.quitSafely()) {
+                        ht.quit();
+                    }
+                } catch (Throwable ignored) {
+                    try { ht.quit(); } catch (Throwable ignored2) {}
+                }
+            }
+        }
+
         private void releaseEncoderOnly() {
             running.set(false);
-            if (encoder != null) {
-                try { encoder.stop(); } catch (Throwable ignored) {}
-                try { encoder.release(); } catch (Throwable ignored) {}
-                encoder = null;
+            MediaCodec mc = encoder;
+            encoder = null;
+            if (mc != null) {
+                try { mc.stop(); } catch (Throwable ignored) {}
+                try { mc.reset(); } catch (Throwable ignored) {}
+                try { mc.release(); } catch (Throwable ignored) {}
             }
             if (encoderSurface != null) {
                 try { encoderSurface.release(); } catch (Throwable ignored) {}
                 encoderSurface = null;
             }
+            stopCallbackThreadQuietly();
         }
 
         synchronized void stop() {
@@ -2369,11 +2807,6 @@ public final class DisplaySessionManager {
                 surfaceControlDisplay = null;
             }
             releaseEncoderOnly();
-            if (callbackThread != null) {
-                callbackThread.quitSafely();
-                callbackThread = null;
-                callbackHandler = null;
-            }
         }
     }
 

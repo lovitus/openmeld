@@ -63,6 +63,7 @@ public sealed class CallOverlayWindow : Window
     public CallOverlayWindow()
     {
         Title = "OpenMeld 通话灵动岛";
+        Icon = FluentTheme.BrandAppIconImageSource;
         WindowStyle = WindowStyle.None;
         AllowsTransparency = true;
         Background = Brushes.Transparent;
