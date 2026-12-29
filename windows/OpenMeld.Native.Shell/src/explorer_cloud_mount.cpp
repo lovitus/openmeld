@@ -112,13 +112,19 @@ void UnregisterExplorerSidebarPin(const std::wstring& clsid) {
     RegDeleteTreeW(HKEY_CURRENT_USER, clsBase.c_str());
 }
 
+std::wstring EnsureExtendedLengthPath(const std::wstring& path) {
+    if (path.rfind(L"\\\\?\\", 0) == 0) return path;
+    return L"\\\\?\\" + path;
+}
+
 // Safely removes any stale/orphaned Cloud Files reparse placeholders from a previous crashed session
-// using FILE_FLAG_OPEN_REPARSE_POINT so cldflt.sys never blocks cleanup in user mode.
+// using DELETE | SYNCHRONIZE + FILE_FLAG_OPEN_REPARSE_POINT (1:1 AndroMeld Placeholders.DeleteCorrupt).
 void DeleteRawReparseItem(const std::wstring& path) {
-    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    std::wstring ext = EnsureExtendedLengthPath(path);
+    SetFileAttributesW(ext.c_str(), FILE_ATTRIBUTE_NORMAL);
     HANDLE h = CreateFileW(
-        path.c_str(),
-        DELETE,
+        ext.c_str(),
+        DELETE | SYNCHRONIZE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
@@ -170,14 +176,53 @@ std::wstring ExtractRelativePathFromCallback(const CloudMountContext* ctx, const
     if (pos != std::wstring::npos) {
         rel = norm.substr(pos + rootNoDrive.size());
     } else if (info->FileIdentity && info->FileIdentityLength >= sizeof(wchar_t)) {
-        rel = static_cast<const wchar_t*>(info->FileIdentity);
+        rel.assign(static_cast<const wchar_t*>(info->FileIdentity), info->FileIdentityLength / sizeof(wchar_t));
+        while (!rel.empty() && rel.back() == L'\0') rel.pop_back();
     }
     while (!rel.empty() && (rel.front() == L'\\' || rel.front() == L'/')) rel.erase(rel.begin());
     std::replace(rel.begin(), rel.end(), L'\\', L'/');
     return rel;
 }
 
+bool IsValidWindowsEntryName(const std::wstring& name) {
+    if (name.empty() || name == L"." || name == L"..") return false;
+    if (name.back() == L'.' || name.back() == L' ') return false;
+    for (wchar_t ch : name) {
+        if (ch < 32 || ch == L'<' || ch == L'>' || ch == L':' || ch == L'"'
+            || ch == L'/' || ch == L'\\' || ch == L'|' || ch == L'?' || ch == L'*') {
+            return false;
+        }
+    }
+    return true;
+}
+
+void CompleteTransferPlaceholders(
+    const CF_CALLBACK_INFO* callbackInfo,
+    LONGLONG totalCount,
+    NTSTATUS status,
+    CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS flags)
+{
+    CF_OPERATION_INFO opInfo{};
+    opInfo.StructSize = sizeof(opInfo);
+    opInfo.Type = CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS;
+    opInfo.ConnectionKey = callbackInfo->ConnectionKey;
+    opInfo.TransferKey = callbackInfo->TransferKey;
+    opInfo.RequestKey = callbackInfo->RequestKey;
+
+    CF_OPERATION_PARAMETERS opParams{};
+    opParams.ParamSize = static_cast<ULONG>(
+        offsetof(CF_OPERATION_PARAMETERS, TransferPlaceholders) + sizeof(opParams.TransferPlaceholders));
+    opParams.TransferPlaceholders.Flags = flags;
+    opParams.TransferPlaceholders.CompletionStatus = status;
+    opParams.TransferPlaceholders.PlaceholderTotalCount.QuadPart = totalCount;
+    opParams.TransferPlaceholders.PlaceholderArray = nullptr;
+    opParams.TransferPlaceholders.PlaceholderCount = 0;
+    CfExecute(&opInfo, &opParams);
+}
+
 // Triggered automatically by Windows Explorer whenever the user opens ANY unpopulated directory (e.g. DCIM, Camera, Download)!
+// 1:1 AndroMeld SyncRoot.TransferPlaceholders parity: transfers 1 placeholder per CfExecute call with RequestKey
+// so NTFS inserts each entry natively via its own volume $UpCase B-tree without ever corrupting $I30 metadata!
 void CALLBACK OnCfFetchPlaceholders(
     const CF_CALLBACK_INFO* callbackInfo,
     const CF_CALLBACK_PARAMETERS* /*callbackParameters*/)
@@ -185,18 +230,16 @@ void CALLBACK OnCfFetchPlaceholders(
     if (!callbackInfo) return;
     auto* ctx = reinterpret_cast<CloudMountContext*>(callbackInfo->CallbackContext);
 
-    CF_OPERATION_INFO opInfo{};
-    opInfo.StructSize = sizeof(opInfo);
-    opInfo.Type = CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS;
-    opInfo.ConnectionKey = callbackInfo->ConnectionKey;
-    opInfo.TransferKey = callbackInfo->TransferKey;
-
     if (!ctx || !ctx->fetchDirCb) {
-        CF_OPERATION_PARAMETERS opParams{};
-        opParams.ParamSize = static_cast<ULONG>(
-            offsetof(CF_OPERATION_PARAMETERS, TransferPlaceholders) + sizeof(opParams.TransferPlaceholders));
-        opParams.TransferPlaceholders.CompletionStatus = STATUS_UNSUCCESSFUL;
-        CfExecute(&opInfo, &opParams);
+        CompleteTransferPlaceholders(
+            callbackInfo, 0, STATUS_UNSUCCESSFUL, CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE);
+        return;
+    }
+
+    // If invoked by our own sync provider PID, complete immediately with 0 items (1:1 SyncRoot.FetchPlaceholdersAsync)
+    if (callbackInfo->ProcessInfo && callbackInfo->ProcessInfo->ProcessId == GetCurrentProcessId()) {
+        CompleteTransferPlaceholders(
+            callbackInfo, 0, STATUS_SUCCESS, CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE);
         return;
     }
 
@@ -204,11 +247,8 @@ void CALLBACK OnCfFetchPlaceholders(
     std::vector<wchar_t> tableBuf(256 * 1024, L'\0');
     int rc = ctx->fetchDirCb(relDir.c_str(), tableBuf.data(), static_cast<uint32_t>(tableBuf.size()));
     if (rc != 0) {
-        CF_OPERATION_PARAMETERS opParams{};
-        opParams.ParamSize = static_cast<ULONG>(
-            offsetof(CF_OPERATION_PARAMETERS, TransferPlaceholders) + sizeof(opParams.TransferPlaceholders));
-        opParams.TransferPlaceholders.CompletionStatus = STATUS_UNSUCCESSFUL;
-        CfExecute(&opInfo, &opParams);
+        CompleteTransferPlaceholders(
+            callbackInfo, 0, STATUS_UNSUCCESSFUL, CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE);
         return;
     }
 
@@ -231,8 +271,20 @@ void CALLBACK OnCfFetchPlaceholders(
         size_t t3 = line.find(L'\t', t2 + 1);
         if (t3 == std::wstring::npos) continue;
 
+        std::wstring name = line.substr(0, t1);
+        if (!IsValidWindowsEntryName(name)) continue;
+
+        bool dup = false;
+        for (const auto& existing : parsed) {
+            if (CompareStringOrdinal(existing.name.c_str(), -1, name.c_str(), -1, TRUE) == CSTR_EQUAL) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+
         ParsedEntry e{};
-        e.name = line.substr(0, t1);
+        e.name = std::move(name);
         e.isDir = (line.substr(t1 + 1, t2 - t1 - 1) == L"1");
         e.size = _wcstoui64(line.substr(t2 + 1, t3 - t2 - 1).c_str(), nullptr, 10);
         e.modMs = _wcstoi64(line.substr(t3 + 1).c_str(), nullptr, 10);
@@ -240,43 +292,66 @@ void CALLBACK OnCfFetchPlaceholders(
         parsed.push_back(std::move(e));
     }
 
-    // CRITICAL FOR NTFS $I30 B-TREE: CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS requires
-    // PlaceholderArray to be sorted in case-insensitive ordinal order (CompareStringOrdinal)!
-    std::sort(parsed.begin(), parsed.end(), [](const ParsedEntry& a, const ParsedEntry& b) {
-        return CompareStringOrdinal(a.name.c_str(), -1, b.name.c_str(), -1, TRUE) == CSTR_LESS_THAN;
-    });
+    if (parsed.empty()) {
+        CompleteTransferPlaceholders(
+            callbackInfo,
+            0,
+            STATUS_SUCCESS,
+            CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION);
+        return;
+    }
 
-    std::vector<CF_PLACEHOLDER_CREATE_INFO> infos;
-    infos.reserve(parsed.size());
-    for (const auto& e : parsed) {
+    const LONGLONG totalEntries = static_cast<LONGLONG>(parsed.size());
+    LONGLONG processedTotal = 0;
+
+    for (size_t i = 0; i < parsed.size(); ++i) {
+        const auto& e = parsed[i];
         LONGLONG ftTicks = (e.modMs * 10000LL) + 116444736000000000LL;
         LARGE_INTEGER ft{};
         ft.QuadPart = ftTicks;
 
         CF_PLACEHOLDER_CREATE_INFO ci{};
         ci.RelativeFileName = e.name.c_str();
-        ci.FileIdentity = e.identity.c_str();
-        ci.FileIdentityLength = static_cast<DWORD>((e.identity.size() + 1) * sizeof(wchar_t));
-        // For subdirectories, leave DISABLE_ON_DEMAND_POPULATION unset so opening child folders recursively invokes OnCfFetchPlaceholders!
-        ci.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC | CF_PLACEHOLDER_CREATE_FLAG_SUPERSEDE;
+        ci.FileIdentity = e.name.c_str();
+        ci.FileIdentityLength = static_cast<DWORD>(e.name.size() * sizeof(wchar_t));
+        ci.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
         ci.FsMetadata.BasicInfo.CreationTime = ft;
         ci.FsMetadata.BasicInfo.LastAccessTime = ft;
         ci.FsMetadata.BasicInfo.LastWriteTime = ft;
         ci.FsMetadata.BasicInfo.ChangeTime = ft;
         ci.FsMetadata.BasicInfo.FileAttributes = e.isDir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
         ci.FsMetadata.FileSize.QuadPart = e.isDir ? 0 : static_cast<LONGLONG>(e.size);
-        infos.push_back(ci);
+
+        CF_OPERATION_INFO opInfo{};
+        opInfo.StructSize = sizeof(opInfo);
+        opInfo.Type = CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS;
+        opInfo.ConnectionKey = callbackInfo->ConnectionKey;
+        opInfo.TransferKey = callbackInfo->TransferKey;
+        opInfo.RequestKey = callbackInfo->RequestKey;
+
+        bool isFinalComplete = (i + 1 == parsed.size()) && (processedTotal + 1 >= totalEntries);
+        CF_OPERATION_PARAMETERS opParams{};
+        opParams.ParamSize = static_cast<ULONG>(
+            offsetof(CF_OPERATION_PARAMETERS, TransferPlaceholders) + sizeof(opParams.TransferPlaceholders));
+        opParams.TransferPlaceholders.Flags = isFinalComplete
+            ? CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION
+            : CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE;
+        opParams.TransferPlaceholders.CompletionStatus = STATUS_SUCCESS;
+        opParams.TransferPlaceholders.PlaceholderTotalCount.QuadPart = totalEntries;
+        opParams.TransferPlaceholders.PlaceholderArray = &ci;
+        opParams.TransferPlaceholders.PlaceholderCount = 1;
+
+        CfExecute(&opInfo, &opParams);
+        processedTotal += static_cast<LONGLONG>(opParams.TransferPlaceholders.EntriesProcessed);
     }
 
-    CF_OPERATION_PARAMETERS opParams{};
-    opParams.ParamSize = static_cast<ULONG>(
-        offsetof(CF_OPERATION_PARAMETERS, TransferPlaceholders) + sizeof(opParams.TransferPlaceholders));
-    opParams.TransferPlaceholders.Flags = CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION;
-    opParams.TransferPlaceholders.CompletionStatus = STATUS_SUCCESS;
-    opParams.TransferPlaceholders.PlaceholderTotalCount.QuadPart = static_cast<LONGLONG>(infos.size());
-    opParams.TransferPlaceholders.PlaceholderArray = infos.empty() ? nullptr : infos.data();
-    opParams.TransferPlaceholders.PlaceholderCount = static_cast<DWORD>(infos.size());
-    CfExecute(&opInfo, &opParams);
+    if (processedTotal < totalEntries) {
+        CompleteTransferPlaceholders(
+            callbackInfo,
+            processedTotal,
+            STATUS_SUCCESS,
+            CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION);
+    }
 }
 
 void CALLBACK OnCfFetchData(
@@ -306,12 +381,15 @@ void CALLBACK OnCfFetchData(
         opInfo.Type = CF_OPERATION_TYPE_TRANSFER_DATA;
         opInfo.ConnectionKey = callbackInfo->ConnectionKey;
         opInfo.TransferKey = callbackInfo->TransferKey;
+        opInfo.RequestKey = callbackInfo->RequestKey;
 
         CF_OPERATION_PARAMETERS opParams{};
         opParams.ParamSize = static_cast<ULONG>(
             offsetof(CF_OPERATION_PARAMETERS, TransferData) + sizeof(opParams.TransferData));
         if (rc != 0 || (actualRead == 0 && ask > 0)) {
             opParams.TransferData.CompletionStatus = STATUS_UNSUCCESSFUL;
+            opParams.TransferData.Offset.QuadPart = static_cast<LONGLONG>(curOffset);
+            opParams.TransferData.Length.QuadPart = static_cast<LONGLONG>(remaining);
             CfExecute(&opInfo, &opParams);
             return;
         }
@@ -373,7 +451,8 @@ OM_API void* om_cf_mount_device_v2(
     policies.Hydration.Primary = CF_HYDRATION_POLICY_FULL;
     // CF_POPULATION_POLICY_FULL (2) invokes OnCfFetchPlaceholders recursively on every unpopulated directory placeholder!
     policies.Population.Primary = CF_POPULATION_POLICY_FULL;
-    policies.InSync = CF_INSYNC_POLICY_NONE;
+    policies.InSync = static_cast<CF_INSYNC_POLICY>(
+        CF_INSYNC_POLICY_TRACK_FILE_LAST_WRITE_TIME | CF_INSYNC_POLICY_PRESERVE_INSYNC_FOR_SYNC_ENGINE);
     policies.HardLink = CF_HARDLINK_POLICY_NONE;
 
     HRESULT hr = CfRegisterSyncRoot(local_root_path, &reg, &policies, CF_REGISTER_FLAG_NONE);
@@ -413,8 +492,8 @@ OM_API int om_cf_create_placeholder(
     CF_PLACEHOLDER_CREATE_INFO info{};
     info.RelativeFileName = relative_name;
     info.FileIdentity = relative_name;
-    info.FileIdentityLength = static_cast<DWORD>((wcslen(relative_name) + 1) * sizeof(wchar_t));
-    info.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC | CF_PLACEHOLDER_CREATE_FLAG_SUPERSEDE;
+    info.FileIdentityLength = static_cast<DWORD>(wcslen(relative_name) * sizeof(wchar_t));
+    info.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
     info.FsMetadata.BasicInfo.CreationTime = ft;
     info.FsMetadata.BasicInfo.LastAccessTime = ft;
     info.FsMetadata.BasicInfo.LastWriteTime = ft;
@@ -430,25 +509,16 @@ OM_API int om_cf_create_placeholder(
 OM_API int om_cf_enable_dir_population(const wchar_t* local_dir_path) {
     if (!local_dir_path || local_dir_path[0] == L'\0') return -1;
 
-    // Open directory attributes only (with WRITE_DAC fallback) + FILE_FLAG_BACKUP_SEMANTICS — NEVER hydrating!
+    std::wstring ext = EnsureExtendedLengthPath(local_dir_path);
+    // 1:1 AndroMeld Placeholders.Open: FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE (262272u)
     HANDLE hDir = CreateFileW(
-        local_dir_path,
-        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | WRITE_DAC,
+        ext.c_str(),
+        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS,
         nullptr);
-    if (hDir == INVALID_HANDLE_VALUE) {
-        hDir = CreateFileW(
-            local_dir_path,
-            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            nullptr);
-    }
     if (hDir == INVALID_HANDLE_VALUE) return -1;
 
     HRESULT hr = CfUpdatePlaceholder(

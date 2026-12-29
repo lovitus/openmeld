@@ -1257,7 +1257,6 @@ public sealed class MeldClientController : IDisposable
         NativeMethods.meld_fs_write_file(_engine, NativeMethods.Utf8Z(serial), NativeMethods.Utf8Z(remoteTestFile), testPayload, (UIntPtr)testPayload.Length);
 
         string localDownloadDir = Path.Combine(mountPath!, "Download");
-        EnableExplorerDirPopulation(localDownloadDir);
         string hydratedFile = Path.Combine(localDownloadDir, "openmeld_cf_verify.txt");
         string hydratedText = "";
         int subCount = 0;
