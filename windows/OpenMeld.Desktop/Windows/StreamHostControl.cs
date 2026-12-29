@@ -88,36 +88,19 @@ public sealed class StreamHostControl : HwndHost
 
     public void ApplyRoundedCornerRegion(double cornerRadiusDip)
     {
-        _appliedCornerRadiusDip = Math.Max(0.0, cornerRadiusDip);
-        RefreshWin32RoundedRegion();
+        // Note: Do NOT apply legacy GDI SetWindowRgn(CreateRoundRectRgn) to OpenMeldStreamSurfaceWnd!
+        // A non-rectangular GDI HRGN on a DXGI_SWAP_EFFECT_FLIP_DISCARD + ALLOW_TEARING child HWND
+        // forces Windows DWM out of hardware DirectFlip/Independent Flip and blanks DWM/PrintWindow capture.
+        // Outer rounded bezel framing is handled cleanly by _phoneBezelFrame.CornerRadius in WPF.
+        if (_appliedCornerRadiusDip > 0.0 && _hwnd != IntPtr.Zero)
+        {
+            try { NativeMethods.SetWindowRgn(_hwnd, IntPtr.Zero, true); } catch { }
+        }
+        _appliedCornerRadiusDip = 0.0;
     }
 
     private void RefreshWin32RoundedRegion()
     {
-        if (_hwnd == IntPtr.Zero) return;
-        try
-        {
-            if (_appliedCornerRadiusDip <= 0.5)
-            {
-                NativeMethods.SetWindowRgn(_hwnd, IntPtr.Zero, true);
-                return;
-            }
-            if (NativeMethods.GetClientRect(_hwnd, out var rc) && rc.Width > 8 && rc.Height > 8)
-            {
-                var dpi = VisualTreeHelper.GetDpi(this);
-                double scale = dpi.DpiScaleX > 0.1 ? dpi.DpiScaleX : 1.0;
-                int diamPx = Math.Max(2, (int)Math.Round(_appliedCornerRadiusDip * 2.0 * scale));
-                IntPtr hRgn = NativeMethods.CreateRoundRectRgn(0, 0, rc.Width + 1, rc.Height + 1, diamPx, diamPx);
-                if (hRgn != IntPtr.Zero)
-                {
-                    if (NativeMethods.SetWindowRgn(_hwnd, hRgn, true) == 0)
-                    {
-                        NativeMethods.DeleteObject(hRgn);
-                    }
-                }
-            }
-        }
-        catch { }
     }
 
     public void SetRightClickMode(int mode)

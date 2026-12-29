@@ -320,13 +320,13 @@ public sealed class AndroidStreamWindow : Window
         {
             Style = FluentTheme.TryGetStyle("FluentCapsuleButton"),
             Height = 22,
-            Padding = new Thickness(7, 1, 7, 1),
+            Padding = new Thickness(6, 1, 6, 1),
             Background = new SolidColorBrush(Color.FromArgb(20, 255, 255, 255)),
             BorderBrush = new SolidColorBrush(Color.FromArgb(28, 255, 255, 255)),
             Content = _resBadgeText,
             ToolTip = "当前高清视频流分辨率（点击立即刷新关键帧）",
             Focusable = false,
-            Margin = new Thickness(0, 0, 5, 0)
+            Margin = new Thickness(0, 0, 4, 0)
         };
         WindowChrome.SetIsHitTestVisibleInChrome(resPillBtn, true);
         resPillBtn.Click += (_, _) =>
@@ -344,12 +344,12 @@ public sealed class AndroidStreamWindow : Window
             _imeCapsuleBtn = new Button
             {
                 Style = FluentTheme.TryGetStyle("FluentCapsuleButton"),
-                Width = 30,
+                Width = 27,
                 Padding = new Thickness(0),
-                Content = FluentTheme.Icon(FluentIconKind.Keyboard, 13.5, FluentTheme.AccentBrush),
+                Content = FluentTheme.Icon(FluentIconKind.Keyboard, 13.0, FluentTheme.AccentBrush),
                 ToolTip = "电脑输入法直通已开启（点击可切换为手机屏幕软键盘）",
                 Focusable = false,
-                Margin = new Thickness(0, 0, 5, 0)
+                Margin = new Thickness(0, 0, 4, 0)
             };
             WindowChrome.SetIsHitTestVisibleInChrome(_imeCapsuleBtn, true);
             _imeCapsuleBtn.Click += (_, _) => ToggleImeBridge();
@@ -358,12 +358,12 @@ public sealed class AndroidStreamWindow : Window
             _moreMenuBtn = new Button
             {
                 Style = FluentTheme.TryGetStyle("FluentCapsuleButton"),
-                Width = 32,
+                Width = 28,
                 Padding = new Thickness(0),
-                Content = FluentTheme.Icon(FluentIconKind.MoreHorizontal, 14.5, FluentTheme.TextPrimaryBrush),
+                Content = FluentTheme.Icon(FluentIconKind.MoreHorizontal, 14.0, FluentTheme.TextPrimaryBrush),
                 ToolTip = "更多窗口控制（缩放、兼容分辨率、切换应用、导航快捷键、游戏键位映射、剪贴板、截图、录屏、音频、置顶、全屏）",
                 Focusable = false,
-                Margin = new Thickness(0, 0, 6, 0)
+                Margin = new Thickness(0, 0, 4, 0)
             };
             WindowChrome.SetIsHitTestVisibleInChrome(_moreMenuBtn, true);
             _moreMenuBtn.Click += (_, _) => OpenMoreOptionsFlyout(_moreMenuBtn);
@@ -374,6 +374,7 @@ public sealed class AndroidStreamWindow : Window
         var minBtn = new Button
         {
             Style = FluentTheme.TryGetStyle("FluentCaptionButton"),
+            Width = 34,
             Height = _headerBar.Height,
             Content = FluentTheme.Icon(FluentIconKind.Minimize, 11.5, FluentTheme.TextSecondaryBrush),
             ToolTip = "最小化",
@@ -386,6 +387,7 @@ public sealed class AndroidStreamWindow : Window
         _maxRestoreCaptionBtn = new Button
         {
             Style = FluentTheme.TryGetStyle("FluentCaptionButton"),
+            Width = 34,
             Height = _headerBar.Height,
             Content = FluentTheme.Icon(FluentIconKind.Maximize, 11.0, FluentTheme.TextSecondaryBrush),
             ToolTip = "最大化",
@@ -399,6 +401,7 @@ public sealed class AndroidStreamWindow : Window
         var closeBtn = new Button
         {
             Style = FluentTheme.TryGetStyle("FluentCloseButton"),
+            Width = 36,
             Height = _headerBar.Height,
             Content = FluentTheme.Icon(FluentIconKind.Close, 11.5, FluentTheme.TextSecondaryBrush),
             ToolTip = "关闭",
