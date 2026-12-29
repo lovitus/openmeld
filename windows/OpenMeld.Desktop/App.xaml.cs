@@ -23,6 +23,7 @@ public partial class App : Application
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        FluentTheme.ApplyGlobalResources(Resources);
 
         var controller = MeldClientController.Instance;
         controller.Initialize();

@@ -38,6 +38,7 @@ OM_API void*    om_surface_create(
     OmSurfaceEventCallback event_cb);
 OM_API HWND     om_surface_get_hwnd(void* handle);
 OM_API int      om_surface_submit_h264(void* handle, const uint8_t* nal_data, uint32_t nal_len, int64_t pts_us);
+OM_API void     om_surface_set_stream_size(void* handle, int stream_width, int stream_height);
 OM_API void     om_surface_resize(void* handle, int view_width, int view_height);
 OM_API void     om_surface_set_android_caret(void* handle, float android_x, float android_y, float android_h);
 OM_API int      om_surface_capture_bgra(void* handle, uint8_t* out_bgra, uint32_t capacity, int32_t* out_w, int32_t* out_h);

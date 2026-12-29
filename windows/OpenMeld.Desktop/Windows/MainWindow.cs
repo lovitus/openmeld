@@ -8,6 +8,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Shell;
 using System.Windows.Threading;
 using OpenMeld.Desktop.Interop;
 using OpenMeld.Desktop.Services;
@@ -54,7 +55,7 @@ public sealed class MainWindow : Window
     // Header & Navigation
     private readonly Border _outerFrame;
     private readonly Button _flyoutModeBtn;
-    private readonly ComboBox _deviceCombo = new() { Height = 28, VerticalContentAlignment = VerticalAlignment.Center };
+    private readonly ComboBox _deviceCombo = new() { Height = 32, VerticalContentAlignment = VerticalAlignment.Center };
     private readonly TextBlock _statusDotText = new() { Text = "● 未连接", FontSize = 11, Foreground = TextSecondary, VerticalAlignment = VerticalAlignment.Center };
     private readonly ContentControl _deviceRightAccessory = new() { VerticalAlignment = VerticalAlignment.Center };
     private readonly List<Button> _tabButtons = new();
@@ -120,15 +121,25 @@ public sealed class MainWindow : Window
     public MainWindow()
     {
         Title = "OpenMeld";
-        Width = 368;
+        Width = 372;
         Height = 696;
-        MinWidth = 352;
+        MinWidth = 356;
         MaxWidth = 420;
         MinHeight = 540;
         AllowDrop = true;
         Background = BgCanvas;
         Foreground = TextPrimary;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        WindowStyle = WindowStyle.SingleBorderWindow;
+        ResizeMode = ResizeMode.CanMinimize;
+        WindowChrome.SetWindowChrome(this, new WindowChrome
+        {
+            CaptionHeight = 40,
+            CornerRadius = new CornerRadius(11),
+            GlassFrameThickness = new Thickness(1),
+            ResizeBorderThickness = new Thickness(4),
+            UseAeroCaptionButtons = false
+        });
 
         // Pre-initialize MediaCard & HandoffCard references before building tab pages
         _mediaPlayPauseBtn = MakeIconPillButton("⏯", "播放 / 暂停", () =>
@@ -158,33 +169,80 @@ public sealed class MainWindow : Window
         mainLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 2: DeviceSwitcher
         mainLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 3: PageHost
 
-        // Row 0: Sleek Brand & Quick Action Header
-        var headerDock = new DockPanel { Margin = new Thickness(14, 10, 14, 6) };
+        // Row 0: Unified 40px Custom WindowChrome Header (zero redundant double OS titlebar!)
+        var headerBar = new Border
+        {
+            Height = 40,
+            Background = FluentTheme.HeaderBrush,
+            BorderBrush = BorderSubtle,
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(12, 0, 0, 0),
+            Margin = new Thickness(0, 0, 0, 6)
+        };
+        var headerDock = new DockPanel();
         var quickIcons = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        quickIcons.Children.Add(MakeIconPillButton("📱", "打开手机主屏镜像 (Phone Screen)", OpenMainScreenForSelectedDevice));
-        quickIcons.Children.Add(MakeIconPillButton("📷", "打开手机高清摄像头监视器", () => OpenLiveCameraMonitor(frontFacing: false)));
-        _flyoutModeBtn = MakeIconPillButton("🗗", "切换托盘悬浮窗 / 独立桌面窗口", () =>
+
+        var phoneQuickBtn = MakeVectorHeaderButton(FluentIconKind.Phone, "打开手机主屏镜像 (Phone Screen)", OpenMainScreenForSelectedDevice);
+        var camQuickBtn = MakeVectorHeaderButton(FluentIconKind.Camera, "打开手机高清摄像头监视器", () => OpenLiveCameraMonitor(frontFacing: false));
+        _flyoutModeBtn = MakeVectorHeaderButton(FluentIconKind.FlyoutDock, "切换托盘悬浮窗 / 独立桌面窗口", () =>
         {
             if (_isFlyoutMode) PresentStandaloneWindow();
             else ToggleTrayFlyout(forceShowFlyout: true);
         });
+        quickIcons.Children.Add(phoneQuickBtn);
+        quickIcons.Children.Add(camQuickBtn);
         quickIcons.Children.Add(_flyoutModeBtn);
+
+        var minCapBtn = new Button
+        {
+            Style = FluentTheme.TryGetStyle("FluentCaptionButton"),
+            Width = 36,
+            Height = 40,
+            Content = FluentTheme.Icon(FluentIconKind.Minimize, 11.0, TextSecondary),
+            ToolTip = "最小化"
+        };
+        WindowChrome.SetIsHitTestVisibleInChrome(minCapBtn, true);
+        minCapBtn.Click += (_, _) => WindowState = WindowState.Minimized;
+        quickIcons.Children.Add(minCapBtn);
+
+        var closeCapBtn = new Button
+        {
+            Style = FluentTheme.TryGetStyle("FluentCloseButton"),
+            Width = 40,
+            Height = 40,
+            Content = FluentTheme.Icon(FluentIconKind.Close, 11.0, TextSecondary),
+            ToolTip = "收起到系统托盘"
+        };
+        WindowChrome.SetIsHitTestVisibleInChrome(closeCapBtn, true);
+        closeCapBtn.Click += (_, _) => Close();
+        quickIcons.Children.Add(closeCapBtn);
+
         DockPanel.SetDock(quickIcons, Dock.Right);
         headerDock.Children.Add(quickIcons);
 
-        var brandRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var brandRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false
+        };
+        var logoIcon = FluentTheme.Icon(FluentIconKind.AppLogo, 15.5, AccentBlue);
+        logoIcon.Margin = new Thickness(0, 0, 7, 0);
+        brandRow.Children.Add(logoIcon);
         brandRow.Children.Add(new TextBlock
         {
             Text = "OpenMeld",
-            FontSize = 17.5,
+            FontSize = 14.5,
             FontWeight = FontWeights.Bold,
             Foreground = TextPrimary,
+            VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 8, 0)
         });
         brandRow.Children.Add(_statusDotText);
         headerDock.Children.Add(brandRow);
-        Grid.SetRow(headerDock, 0);
-        mainLayout.Children.Add(headerDock);
+        headerBar.Child = headerDock;
+        Grid.SetRow(headerBar, 0);
+        mainLayout.Children.Add(headerBar);
 
         // Row 1: 5-Tab Segmented TabStrip (应用 | 通知 | 存储 | 设备 | 设置)
         var tabBarBorder = new Border
@@ -232,8 +290,8 @@ public sealed class MainWindow : Window
         Grid.SetColumn(_deviceCombo, 0);
         switcherGrid.Children.Add(_deviceCombo);
 
-        var reconnectBtn = MakeIconPillButton("⚡", "连接或刷新当前设备", () => ConnectSelectedDevice(fetchApps: true));
-        reconnectBtn.Margin = new Thickness(5, 0, 0, 0);
+        var reconnectBtn = MakeVectorPillButton(FluentIconKind.Bolt, "连接或刷新当前设备", () => ConnectSelectedDevice(fetchApps: true));
+        reconnectBtn.Margin = new Thickness(6, 0, 0, 0);
         Grid.SetColumn(reconnectBtn, 1);
         switcherGrid.Children.Add(reconnectBtn);
 
@@ -295,7 +353,7 @@ public sealed class MainWindow : Window
         {
             Background = BgCanvas,
             BorderBrush = BorderSubtle,
-            BorderThickness = new Thickness(0),
+            BorderThickness = new Thickness(1),
             Child = overlayContainer
         };
         Content = _outerFrame;
@@ -406,13 +464,14 @@ public sealed class MainWindow : Window
         _isFlyoutMode = flyout;
         if (flyout)
         {
+            WindowChrome.SetWindowChrome(this, null);
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.NoResize;
             Topmost = true;
             ShowInTaskbar = false;
             _outerFrame.BorderThickness = new Thickness(1);
             _outerFrame.CornerRadius = new CornerRadius(12);
-            _flyoutModeBtn.Content = "📌";
+            _flyoutModeBtn.Content = FluentTheme.Icon(FluentIconKind.Pin, 13.0, AccentBlue);
             _flyoutModeBtn.ToolTip = "固定为普通桌面窗口 (失焦不收起)";
         }
         else
@@ -421,11 +480,19 @@ public sealed class MainWindow : Window
             ShowInTaskbar = true;
             WindowStyle = WindowStyle.SingleBorderWindow;
             ResizeMode = ResizeMode.CanMinimize;
-            Width = 368;
+            WindowChrome.SetWindowChrome(this, new WindowChrome
+            {
+                CaptionHeight = 40,
+                CornerRadius = new CornerRadius(11),
+                GlassFrameThickness = new Thickness(1),
+                ResizeBorderThickness = new Thickness(4),
+                UseAeroCaptionButtons = false
+            });
+            Width = 372;
             Height = 696;
-            _outerFrame.BorderThickness = new Thickness(0);
+            _outerFrame.BorderThickness = new Thickness(1);
             _outerFrame.CornerRadius = new CornerRadius(0);
-            _flyoutModeBtn.Content = "🗗";
+            _flyoutModeBtn.Content = FluentTheme.Icon(FluentIconKind.FlyoutDock, 13.0, TextPrimary);
             _flyoutModeBtn.ToolTip = "切换为托盘悬浮面板 (Tray Flyout)";
         }
     }
@@ -459,6 +526,7 @@ public sealed class MainWindow : Window
     {
         var btn = new Button
         {
+            Style = FluentTheme.TryGetStyle("FluentTabButton"),
             Content = label,
             FontSize = 12,
             Padding = new Thickness(4, 6, 4, 6),
@@ -493,18 +561,30 @@ public sealed class MainWindow : Window
         if (_activeTabIndex == 0)
         {
             bool fusion = MeldPreferences.Instance.FusionModeEnabled;
-            var btn = MakeMiniTagButton(
-                fusion ? "🪟 融合窗" : "📱 主屏开",
-                "切换点击应用图标时的默认打开方式 (独立融合窗口 vs 手机主屏)",
-                () => MeldPreferences.Instance.FusionModeEnabled = !MeldPreferences.Instance.FusionModeEnabled);
-            btn.Background = fusion
-                ? new SolidColorBrush(Color.FromArgb(70, 59, 130, 246))
-                : new SolidColorBrush(Color.FromArgb(35, 255, 255, 255));
+            var btn = new Button
+            {
+                Style = FluentTheme.TryGetStyle("FluentCapsuleButton"),
+                Height = 30,
+                Padding = new Thickness(9, 3, 9, 3),
+                Content = FluentTheme.IconLabel(
+                    fusion ? FluentIconKind.WindowFusion : FluentIconKind.Phone,
+                    fusion ? "融合窗" : "主屏开",
+                    12.5,
+                    Brushes.White,
+                    4.5,
+                    11.5),
+                ToolTip = "切换点击应用图标时的默认打开方式 (独立融合窗口 vs 手机主屏)",
+                Background = fusion
+                    ? new SolidColorBrush(Color.FromArgb(95, 59, 130, 246))
+                    : new SolidColorBrush(Color.FromArgb(35, 255, 255, 255)),
+                BorderBrush = fusion ? AccentBlue : BorderSubtle
+            };
+            btn.Click += (_, _) => MeldPreferences.Instance.FusionModeEnabled = !MeldPreferences.Instance.FusionModeEnabled;
             _deviceRightAccessory.Content = btn;
         }
         else if (_activeTabIndex == 1)
         {
-            _clearAllNotifsBtn = MakeMiniTagButton("🧹 清空", "连按两次清空全部通知列表", OnClearAllNotificationsTapped);
+            _clearAllNotifsBtn = MakeMiniTagButton("清空通知", "连按两次清空全部通知列表", OnClearAllNotificationsTapped);
             _deviceRightAccessory.Content = _clearAllNotifsBtn;
         }
         else
@@ -524,21 +604,20 @@ public sealed class MainWindow : Window
         searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        _appSearchBox.Background = BgSurface;
         _appSearchBox.Foreground = TextPrimary;
         _appSearchBox.CaretBrush = Brushes.White;
-        _appSearchBox.BorderBrush = BorderSubtle;
         _appSearchBox.ToolTip = "搜索应用，或直接输入网址、手机号、文字一键发送到手机";
         _appSearchBox.TextChanged += (_, _) => RenderAppsGrid();
-        Grid.SetColumn(_appSearchBox, 0);
-        searchGrid.Children.Add(_appSearchBox);
+        var searchContainer = FluentTheme.CreateSearchInputBox(_appSearchBox, "搜索应用、网址或手机号...");
+        Grid.SetColumn(searchContainer, 0);
+        searchGrid.Children.Add(searchContainer);
 
-        var rightTools = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) };
+        var rightTools = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(7, 0, 0, 0) };
         _showSystemAppsCheck.Checked += (_, _) => RenderAppsGrid();
         _showSystemAppsCheck.Unchecked += (_, _) => RenderAppsGrid();
         rightTools.Children.Add(_showSystemAppsCheck);
-        var refreshBtn = MakeIconPillButton("🔄", "刷新应用列表与高清图标", RequestInstalledApps);
-        refreshBtn.Margin = new Thickness(4, 0, 0, 0);
+        var refreshBtn = MakeVectorPillButton(FluentIconKind.Refresh, "刷新应用列表与高清图标", RequestInstalledApps);
+        refreshBtn.Margin = new Thickness(5, 0, 0, 0);
         rightTools.Children.Add(refreshBtn);
         Grid.SetColumn(rightTools, 1);
         searchGrid.Children.Add(rightTools);
@@ -825,22 +904,11 @@ public sealed class MainWindow : Window
 
         var tileBtn = new Button
         {
-            Height = 74,
-            Margin = new Thickness(2),
-            Padding = new Thickness(2),
-            Background = Brushes.Transparent,
-            BorderThickness = new Thickness(0),
+            Style = FluentTheme.TryGetStyle("FluentTileButton"),
+            Height = 76,
+            Margin = new Thickness(2.5),
             ToolTip = $"{label}\n{pkg}",
-            Cursor = Cursors.Hand,
-            Content = new Border
-            {
-                CornerRadius = new CornerRadius(10),
-                Background = BgSurface,
-                BorderBrush = BorderSubtle,
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(3, 5, 3, 4),
-                Child = tileStack
-            }
+            Content = tileStack
         };
 
         tileBtn.Click += (_, _) =>
@@ -865,13 +933,13 @@ public sealed class MainWindow : Window
         };
 
         var ctx = new ContextMenu();
-        var mFusion = new MenuItem { Header = "🪟 在独立融合窗口打开 (Fusion)" };
+        var mFusion = new MenuItem { Header = "在独立融合窗口打开 (Fusion)" };
         mFusion.Click += (_, _) => OpenAppInMeldWindow(pkg, label, bmpIcon);
 
-        var mNewSlot = new MenuItem { Header = "🪟 新建多开融合窗口槽位" };
+        var mNewSlot = new MenuItem { Header = "新建多开融合窗口槽位" };
         mNewSlot.Click += (_, _) => OpenAppInMeldWindow(pkg, label, bmpIcon, forceNewSlot: true);
 
-        var mMain = new MenuItem { Header = "📱 在手机物理主屏启动" };
+        var mMain = new MenuItem { Header = "在手机物理主屏启动" };
         mMain.Click += (_, _) =>
         {
             if (!string.IsNullOrEmpty(SelectedSerial))
@@ -881,10 +949,10 @@ public sealed class MainWindow : Window
             }
         };
 
-        var mPin = new MenuItem { Header = isPinned ? "📌 取消顶部固定" : "📌 固定到顶部常用栏" };
+        var mPin = new MenuItem { Header = isPinned ? "取消顶部固定" : "固定到顶部常用栏" };
         mPin.Click += (_, _) => MeldPreferences.Instance.TogglePinned(pkg);
 
-        var mStartMenu = new MenuItem { Header = "🖥 同步应用快捷方式至 Windows 开始菜单" };
+        var mStartMenu = new MenuItem { Header = "同步应用快捷方式至 Windows 开始菜单" };
         mStartMenu.Click += (_, _) =>
         {
             if (!string.IsNullOrEmpty(SelectedSerial) && _cachedApps.Count > 0)
@@ -991,7 +1059,7 @@ public sealed class MainWindow : Window
             _mediaCard.Visibility = Visibility.Collapsed;
             _emptyNotificationsHint.Visibility = Visibility.Visible;
             _clearAllConfirmArmedUntil = DateTimeOffset.MinValue;
-            if (_clearAllNotifsBtn != null) _clearAllNotifsBtn.Content = "🧹 清空";
+            if (_clearAllNotifsBtn != null) _clearAllNotifsBtn.Content = "清空通知";
         }
         else
         {
@@ -1001,7 +1069,7 @@ public sealed class MainWindow : Window
             {
                 if (DateTimeOffset.UtcNow > _clearAllConfirmArmedUntil && _clearAllNotifsBtn != null)
                 {
-                    _clearAllNotifsBtn.Content = "🧹 清空";
+                    _clearAllNotifsBtn.Content = "清空通知";
                 }
             }));
         }
@@ -1113,7 +1181,7 @@ public sealed class MainWindow : Window
 
         if (!string.IsNullOrEmpty(pkg))
         {
-            var openBtn = MakeSubtleButton("🪟 打开", () => OpenAppInMeldWindow(pkg, appName, bmpIcon));
+            var openBtn = MakeSubtleButton("融合窗打开", () => OpenAppInMeldWindow(pkg, appName, bmpIcon));
             openBtn.FontSize = 11.5;
             openBtn.Padding = new Thickness(9, 4, 9, 4);
             actionsWrap.Children.Add(openBtn);
@@ -1398,7 +1466,7 @@ public sealed class MainWindow : Window
         {
             var mapCard = CreateCard(new Thickness(12));
             var mapStack = new StackPanel();
-            mapStack.Children.Add(SectionTitle("🗺 空间矩形树图 (Squarified Treemap — 点击定位文件)"));
+            mapStack.Children.Add(SectionTitle("空间矩形树图 (Squarified Treemap — 点击定位文件)"));
 
             const double mapW = 300.0;
             const double mapH = 192.0;
@@ -1809,12 +1877,12 @@ public sealed class MainWindow : Window
             });
 
             var btnRow = new WrapPanel();
-            btnRow.Children.Add(MakePrimaryButton("📱 手机投屏", () =>
+            btnRow.Children.Add(MakePrimaryButton("手机投屏", () =>
             {
                 SelectDeviceInCombo(serial);
                 OpenMainScreenForSelectedDevice();
             }));
-            btnRow.Children.Add(MakeSubtleButton("🧩 小组件", () =>
+            btnRow.Children.Add(MakeSubtleButton("桌面小组件", () =>
             {
                 SelectDeviceInCombo(serial);
                 SwitchTab(4);
@@ -1822,7 +1890,7 @@ public sealed class MainWindow : Window
             }));
             if (!isConnected)
             {
-                btnRow.Children.Add(MakeSubtleButton("⚡ 连接", () =>
+                btnRow.Children.Add(MakeSubtleButton("连接设备", () =>
                 {
                     SelectDeviceInCombo(serial);
                     ConnectSelectedDevice(true);
@@ -1890,7 +1958,7 @@ public sealed class MainWindow : Window
         var winCard = CreateCard(new Thickness(12));
         winCard.Margin = new Thickness(0, 0, 0, 9);
         var winStack = new StackPanel();
-        winStack.Children.Add(SectionTitle("🪟 融合多窗与触控输入"));
+        winStack.Children.Add(SectionTitle("融合多窗与触控输入"));
 
         var fusionCheck = MakeSettingCheckBox("融合多窗模式 (点击应用独立成窗运行)", prefs.FusionModeEnabled, v => prefs.FusionModeEnabled = v);
         winStack.Children.Add(fusionCheck);
@@ -1967,9 +2035,9 @@ public sealed class MainWindow : Window
         tStack.Children.Add(SectionTitle("📷 摄像头 · Win+D 桌面小组件 · APK 安装器"));
 
         var toolBtns = new WrapPanel();
-        toolBtns.Children.Add(MakePrimaryButton("🎥 后置高清镜头", () => OpenLiveCameraMonitor(false)));
-        toolBtns.Children.Add(MakeSubtleButton("🤳 前置镜头", () => OpenLiveCameraMonitor(true)));
-        toolBtns.Children.Add(MakeSubtleButton("📦 检查 APK/XAPK...", () =>
+        toolBtns.Children.Add(MakePrimaryButton("后置高清镜头", () => OpenLiveCameraMonitor(false)));
+        toolBtns.Children.Add(MakeSubtleButton("前置镜头", () => OpenLiveCameraMonitor(true)));
+        toolBtns.Children.Add(MakeSubtleButton("检查 APK/XAPK...", () =>
         {
             var dlg = new Microsoft.Win32.OpenFileDialog
             {
@@ -1977,7 +2045,7 @@ public sealed class MainWindow : Window
             };
             if (dlg.ShowDialog() == true) PackageWindow.Open(dlg.FileName, SelectedSerial);
         }));
-        toolBtns.Children.Add(MakeSubtleButton("🧩 拉取桌面小组件", () =>
+        toolBtns.Children.Add(MakeSubtleButton("拉取桌面小组件", () =>
         {
             if (!string.IsNullOrEmpty(SelectedSerial))
             {
@@ -2010,7 +2078,7 @@ public sealed class MainWindow : Window
         // 4. Android Use MCP Config & Diagnostics Log
         var mcpCard = CreateCard(new Thickness(12));
         var mcpStack = new StackPanel();
-        mcpStack.Children.Add(SectionTitle("🤖 Android Use — AI 控机 MCP Server"));
+        mcpStack.Children.Add(SectionTitle("Android Use — AI 控机 MCP Server"));
         _mcpConfigBox.Background = BgCanvas;
         _mcpConfigBox.Foreground = TextSecondary;
         _mcpConfigBox.BorderBrush = BorderSubtle;
@@ -2168,15 +2236,13 @@ public sealed class MainWindow : Window
         string serial = SelectedSerial;
         if (string.IsNullOrEmpty(serial)) return;
         string displayName = MeldPreferences.Instance.GetDeviceDisplayName(serial, serial);
-        var win = new AndroidStreamWindow(serial, 0, false, $"{displayName} — 手机主屏镜像");
+        var win = new AndroidStreamWindow(
+            serial,
+            0,
+            isMeldVirtualApp: false,
+            title: $"{displayName} — 手机主屏",
+            autoRequestOpenOnLoaded: true);
         win.Show();
-        MeldClientController.Instance.SendControl(serial, new
-        {
-            type = "open_main_display",
-            max_size = 1600,
-            bitrate_bps = 8_000_000,
-            max_fps = 60
-        });
     }
 
     public void OpenAppInMeldWindow(string packageName, string label, ImageSource? appIcon = null, bool forceNewSlot = false)
@@ -2189,19 +2255,50 @@ public sealed class MainWindow : Window
     public void OpenAppInMeldWindowForDevice(string serial, string packageName, string label, ImageSource? appIcon = null, bool forceNewSlot = false)
     {
         if (string.IsNullOrEmpty(serial) || string.IsNullOrEmpty(packageName)) return;
-        var win = new AndroidStreamWindow(serial, -1, true, $"{label} — OpenMeld", packageName, appIcon);
-        var vp = win.ComputeCurrentFusionViewport(out bool pinsDensity);
+        string resolvedLabel = ResolveFriendlyAppLabel(packageName, label);
+        ImageSource? resolvedIcon = appIcon ?? ResolveCachedAppIcon(packageName);
+        string devName = MeldPreferences.Instance.GetDeviceDisplayName(serial, serial);
+        var win = new AndroidStreamWindow(
+            serial,
+            -1,
+            isMeldVirtualApp: true,
+            title: $"{resolvedLabel} — {devName}",
+            packageName: packageName,
+            appIcon: resolvedIcon,
+            autoRequestOpenOnLoaded: true);
         win.Show();
-        MeldClientController.Instance.SendControl(serial, new
+    }
+
+    private string ResolveFriendlyAppLabel(string packageName, string? fallback)
+    {
+        if (!string.IsNullOrWhiteSpace(fallback) && !string.Equals(fallback, packageName, StringComparison.OrdinalIgnoreCase))
         {
-            type = "open_meld_app_display",
-            package_name = packageName,
-            width = vp.Width,
-            height = vp.Height,
-            dpi = vp.DensityDpi,
-            bitrate_bps = 8_000_000,
-            pins_density = pinsDensity
-        });
+            return fallback;
+        }
+        foreach (var app in _cachedApps)
+        {
+            string? p = app?["package_name"]?.GetValue<string>();
+            if (string.Equals(p, packageName, StringComparison.Ordinal))
+            {
+                string? l = app?["label"]?.GetValue<string>();
+                if (!string.IsNullOrWhiteSpace(l)) return l;
+            }
+        }
+        return string.IsNullOrWhiteSpace(fallback) ? packageName : fallback;
+    }
+
+    private ImageSource? ResolveCachedAppIcon(string packageName)
+    {
+        foreach (var app in _cachedApps)
+        {
+            string? p = app?["package_name"]?.GetValue<string>();
+            if (string.Equals(p, packageName, StringComparison.Ordinal))
+            {
+                string? b64 = app?["icon_png_b64"]?.GetValue<string>();
+                return MeldClientController.Instance.GetOrDecodeAppIcon(packageName, b64);
+            }
+        }
+        return MeldClientController.Instance.GetOrDecodeAppIcon(packageName, null);
     }
 
     private void OpenLiveCameraMonitor(bool frontFacing)
@@ -2270,11 +2367,12 @@ public sealed class MainWindow : Window
                     string lbl = node["label"]?.GetValue<string>() ?? pkg;
                     if (!string.IsNullOrEmpty(pkg)
                         && !pkg.Contains("launcher", StringComparison.OrdinalIgnoreCase)
-                        && !pkg.Contains("systemui", StringComparison.OrdinalIgnoreCase))
+                        && !pkg.Contains("systemui", StringComparison.OrdinalIgnoreCase)
+                        && !pkg.Contains("openmeld.helper", StringComparison.OrdinalIgnoreCase))
                     {
                         _currentHandoffPackage = pkg;
-                        _currentHandoffLabel = string.IsNullOrWhiteSpace(lbl) ? pkg : lbl;
-                        _handoffText.Text = $"✨ 手机正在使用：{_currentHandoffLabel}";
+                        _currentHandoffLabel = ResolveFriendlyAppLabel(pkg, lbl);
+                        _handoffText.Text = $"手机正在使用：{_currentHandoffLabel}";
                         _handoffCard.Visibility = Visibility.Visible;
                     }
                     break;
@@ -2468,6 +2566,37 @@ public sealed class MainWindow : Window
         return cb;
     }
 
+    private static Button MakeVectorHeaderButton(FluentIconKind icon, string tooltip, Action onClick)
+    {
+        var b = new Button
+        {
+            Style = FluentTheme.TryGetStyle("FluentCapsuleButton"),
+            Width = 30,
+            Height = 26,
+            Padding = new Thickness(0),
+            Content = FluentTheme.Icon(icon, 13.0, TextPrimary),
+            ToolTip = tooltip,
+            Margin = new Thickness(3, 0, 3, 0)
+        };
+        WindowChrome.SetIsHitTestVisibleInChrome(b, true);
+        b.Click += (_, _) => onClick();
+        return b;
+    }
+
+    private static Button MakeVectorPillButton(FluentIconKind icon, string tooltip, Action onClick)
+    {
+        var b = new Button
+        {
+            Width = 32,
+            Height = 30,
+            Padding = new Thickness(0),
+            Content = FluentTheme.Icon(icon, 13.5, TextPrimary),
+            ToolTip = tooltip
+        };
+        b.Click += (_, _) => onClick();
+        return b;
+    }
+
     private static Button MakeIconPillButton(string icon, string tooltip, Action onClick)
     {
         var b = new Button
@@ -2475,13 +2604,9 @@ public sealed class MainWindow : Window
             Content = icon,
             ToolTip = tooltip,
             Foreground = TextPrimary,
-            Background = new SolidColorBrush(Color.FromArgb(35, 255, 255, 255)),
-            BorderBrush = BorderSubtle,
-            BorderThickness = new Thickness(1),
             FontSize = 12,
-            Padding = new Thickness(7, 3, 7, 3),
-            Margin = new Thickness(3, 0, 0, 0),
-            Cursor = Cursors.Hand
+            Padding = new Thickness(8, 4, 8, 4),
+            Margin = new Thickness(3, 0, 0, 0)
         };
         b.Click += (_, _) => onClick();
         return b;
@@ -2491,16 +2616,13 @@ public sealed class MainWindow : Window
     {
         var b = new Button
         {
+            Style = FluentTheme.TryGetStyle("FluentCapsuleButton"),
             Content = text,
             ToolTip = tooltip,
-            Foreground = Brushes.White,
-            Background = new SolidColorBrush(Color.FromArgb(45, 255, 255, 255)),
-            BorderBrush = BorderSubtle,
-            BorderThickness = new Thickness(1),
+            Height = 28,
             FontSize = 11,
             FontWeight = FontWeights.SemiBold,
-            Padding = new Thickness(8, 3, 8, 3),
-            Cursor = Cursors.Hand
+            Padding = new Thickness(9, 3, 9, 3)
         };
         b.Click += (_, _) => onClick();
         return b;
@@ -2510,15 +2632,11 @@ public sealed class MainWindow : Window
     {
         var b = new Button
         {
+            Style = FluentTheme.TryGetStyle("FluentPrimaryButton"),
             Content = text,
-            Foreground = Brushes.White,
-            Background = AccentBlue,
-            BorderThickness = new Thickness(0),
-            FontWeight = FontWeights.SemiBold,
             FontSize = 12,
-            Padding = new Thickness(11, 5, 11, 5),
-            Margin = new Thickness(0, 0, 6, 4),
-            Cursor = Cursors.Hand
+            Padding = new Thickness(12, 6, 12, 6),
+            Margin = new Thickness(0, 0, 6, 4)
         };
         b.Click += (_, _) => onClick();
         return b;
@@ -2529,14 +2647,9 @@ public sealed class MainWindow : Window
         var b = new Button
         {
             Content = text,
-            Foreground = TextPrimary,
-            Background = new SolidColorBrush(Color.FromArgb(38, 255, 255, 255)),
-            BorderBrush = BorderSubtle,
-            BorderThickness = new Thickness(1),
             FontSize = 12,
             Padding = new Thickness(10, 5, 10, 5),
-            Margin = new Thickness(0, 0, 6, 4),
-            Cursor = Cursors.Hand
+            Margin = new Thickness(0, 0, 6, 4)
         };
         b.Click += (_, _) => onClick();
         return b;

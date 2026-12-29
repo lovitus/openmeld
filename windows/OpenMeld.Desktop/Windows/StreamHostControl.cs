@@ -109,9 +109,28 @@ public sealed class StreamHostControl : HwndHost
         return new Rect(0, 0, aw, ah);
     }
 
-    public unsafe void SubmitH264Nal(byte[] nalBytes, long ptsUs)
+    /// <summary>
+    /// Returns the exact Win32 physical client pixel dimensions of the underlying child HWND.
+    /// </summary>
+    public (int WidthPx, int HeightPx) GetPhysicalClientSize()
+    {
+        if (_hwnd != IntPtr.Zero && NativeMethods.GetClientRect(_hwnd, out var rc) && rc.Width > 0 && rc.Height > 0)
+        {
+            return (rc.Width, rc.Height);
+        }
+        var dpi = VisualTreeHelper.GetDpi(this);
+        double sx = dpi.DpiScaleX > 0.1 ? dpi.DpiScaleX : 1.0;
+        double sy = dpi.DpiScaleY > 0.1 ? dpi.DpiScaleY : 1.0;
+        return ((int)Math.Round(Math.Max(0.0, ActualWidth) * sx), (int)Math.Round(Math.Max(0.0, ActualHeight) * sy));
+    }
+
+    public unsafe void SubmitH264Nal(byte[] nalBytes, long ptsUs, int streamWidth = 0, int streamHeight = 0)
     {
         if (_surfaceHandle == IntPtr.Zero || nalBytes.Length == 0) return;
+        if (streamWidth > 0 && streamHeight > 0)
+        {
+            try { NativeMethods.om_surface_set_stream_size(_surfaceHandle, streamWidth, streamHeight); } catch { }
+        }
         fixed (byte* ptr = nalBytes)
         {
             NativeMethods.om_surface_submit_h264(_surfaceHandle, (IntPtr)ptr, (uint)nalBytes.Length, ptsUs);
@@ -136,12 +155,22 @@ public sealed class StreamHostControl : HwndHost
     protected override void OnWindowPositionChanged(Rect rcBoundingBox)
     {
         base.OnWindowPositionChanged(rcBoundingBox);
-        if (_surfaceHandle != IntPtr.Zero && rcBoundingBox.Width > 16 && rcBoundingBox.Height > 16)
+        if (_surfaceHandle != IntPtr.Zero && _hwnd != IntPtr.Zero)
         {
-            var dpi = VisualTreeHelper.GetDpi(this);
-            int physW = Math.Max(64, (int)Math.Round(rcBoundingBox.Width * dpi.DpiScaleX));
-            int physH = Math.Max(64, (int)Math.Round(rcBoundingBox.Height * dpi.DpiScaleY));
-            NativeMethods.om_surface_resize(_surfaceHandle, physW, physH);
+            // NOTE: WPF HwndHost.OnWindowPositionChanged receives rcBoundingBox ALREADY in physical device pixels,
+            // and base.OnWindowPositionChanged resizes _hwnd via SetWindowPos. Querying GetClientRect(_hwnd) directly
+            // guarantees 1:1 physical pixel alignment with Win32 WM_LBUTTONDOWN / WM_MOUSEMOVE on ALL DPI scales!
+            if (NativeMethods.GetClientRect(_hwnd, out var clientRc) && clientRc.Width > 16 && clientRc.Height > 16)
+            {
+                NativeMethods.om_surface_resize(_surfaceHandle, clientRc.Width, clientRc.Height);
+            }
+            else if (rcBoundingBox.Width > 16 && rcBoundingBox.Height > 16)
+            {
+                NativeMethods.om_surface_resize(
+                    _surfaceHandle,
+                    Math.Max(64, (int)Math.Round(rcBoundingBox.Width)),
+                    Math.Max(64, (int)Math.Round(rcBoundingBox.Height)));
+            }
         }
     }
 

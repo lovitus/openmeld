@@ -310,6 +310,8 @@ struct OmStreamSurface {
     uint32_t visibleH = 1280;
     uint32_t planeW = 960;
     uint32_t planeH = 1280;
+    uint32_t streamHintW = 0;
+    uint32_t streamHintH = 0;
     RECT displayRect{ 0, 0, 960, 1280 };
     DXGI_COLOR_SPACE_TYPE colorSpace = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
     bool isBt601 = false;
@@ -338,11 +340,19 @@ struct OmStreamSurface {
     std::atomic<int> rightClickMode{ 0 }; // 0 = 600ms Long-Press (default), 1 = Android BACK (4)
 
     bool pointerDown = false;
+    bool pointerDragging = false;
+    int pointerDownClientX = 0;
+    int pointerDownClientY = 0;
+    float pointerDownAx = 0.0f;
+    float pointerDownAy = 0.0f;
     LONGLONG pointerDownQpc = 0;
 
     bool hoverActive = false;
     bool trackingMouseLeave = false;
     LONGLONG hoverStartQpc = 0;
+    ULONGLONG lastHoverTickMs = 0;
+    int lastHoverAx = -1;
+    int lastHoverAy = -1;
 
     bool rightPressActive = false;
     bool rightButtonPhysicallyDown = false;
@@ -874,8 +884,19 @@ struct OmStreamSurface {
                         }
                     }
 
-                    visibleW = static_cast<uint32_t>(displayRect.right - displayRect.left);
-                    visibleH = static_cast<uint32_t>(displayRect.bottom - displayRect.top);
+                    if (streamHintW > 0 && streamHintH > 0) {
+                        uint32_t mbHintW = (streamHintW + 15u) & ~15u;
+                        uint32_t mbHintH = (streamHintH + 15u) & ~15u;
+                        uint32_t mbFw    = (fw + 15u) & ~15u;
+                        uint32_t mbFh    = (fh + 15u) & ~15u;
+                        if (streamHintW <= fw && streamHintH <= fh && mbHintW == mbFw && mbHintH == mbFh) {
+                            displayRect.right  = (std::min)(displayRect.right,  displayRect.left + static_cast<LONG>(streamHintW));
+                            displayRect.bottom = (std::min)(displayRect.bottom, displayRect.top  + static_cast<LONG>(streamHintH));
+                        }
+                    }
+
+                    visibleW = static_cast<uint32_t>((std::max)(1L, displayRect.right - displayRect.left));
+                    visibleH = static_cast<uint32_t>((std::max)(1L, displayRect.bottom - displayRect.top));
 
                     // BT.709 (HD >= 1280 or >= 921600 px) vs BT.601 + Studio (16..235) vs Full (0..255) range
                     UINT32 defaultMatrix = (fw >= 1280u || fh >= 1280u || (static_cast<uint64_t>(fw) * fh) >= 921600ULL)
@@ -1152,8 +1173,11 @@ struct OmStreamSurface {
             if (scan.hasSps) cachedSps = std::move(scan.spsNal);
             if (scan.hasPps) cachedPps = std::move(scan.ppsNal);
 
-            // Config-only packet (SPS/PPS without slice): cache parameter sets and gate until IDR keyframe
+            // Config-only packet (SPS/PPS without slice): flush MFT on mid-stream resize, cache parameter sets, and gate until IDR
             if ((scan.hasSps || scan.hasPps) && !scan.hasIdr && !scan.hasNonIdrSlice) {
+                if (hasDecodedAnyFrame && decoder) {
+                    decoder->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                }
                 awaitingKeyFrame = true;
                 recoveredFromFailure = false;
                 return 0;
@@ -1545,6 +1569,52 @@ struct OmStreamSurface {
         return -1;
     }
 
+    void SetStreamSizeHint(int w, int h) {
+        if (w <= 0 || h <= 0) return;
+        PendingSurfaceNotifications notify{};
+        {
+            std::lock_guard<std::recursive_mutex> lk(mtx);
+            uint32_t uw = static_cast<uint32_t>(w);
+            uint32_t uh = static_cast<uint32_t>(h);
+            streamHintW = uw;
+            streamHintH = uh;
+
+            if (!hasDecodedAnyFrame) {
+                visibleW = uw;
+                visibleH = uh;
+                displayRect = RECT{ 0, 0, static_cast<LONG>(uw), static_cast<LONG>(uh) };
+            } else {
+                uint32_t mbHintW = (uw + 15u) & ~15u;
+                uint32_t mbHintH = (uh + 15u) & ~15u;
+                uint32_t mbPw    = (planeW + 15u) & ~15u;
+                uint32_t mbPh    = (planeH + 15u) & ~15u;
+                if (uw <= planeW && uh <= planeH && mbHintW == mbPw && mbHintH == mbPh) {
+                    LONG newRight  = displayRect.left + static_cast<LONG>(uw);
+                    LONG newBottom = displayRect.top  + static_cast<LONG>(uh);
+                    if (newRight != displayRect.right || newBottom != displayRect.bottom) {
+                        displayRect.right  = newRight;
+                        displayRect.bottom = newBottom;
+                        visibleW = uw;
+                        visibleH = uh;
+                        EnsurePictureSurfaceLocked();
+                        if (hasValidPicture) {
+                            FillPaddingLocked();
+                            RenderCurrentTextureLocked();
+                        }
+                        if (visibleW != lastReportedW || visibleH != lastReportedH) {
+                            lastReportedW = visibleW;
+                            lastReportedH = visibleH;
+                            notify.resolutionChanged = true;
+                            notify.resW = visibleW;
+                            notify.resH = visibleH;
+                        }
+                    }
+                }
+            }
+        }
+        DispatchNotifications(notify);
+    }
+
     void ResizeViewport(int w, int h) {
         std::lock_guard<std::recursive_mutex> lk(mtx);
         int nw = (std::max)(64, w);
@@ -1605,6 +1675,13 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             break;
 
+        case WM_SETFOCUS:
+            ImmAssociateContextEx(hwnd, nullptr, IACE_DEFAULT);
+            if (surf) {
+                surf->SyncImeWindowToAndroidCaret();
+            }
+            break;
+
         case WM_KILLFOCUS:
             if (surf) {
                 surf->imeComposing = false;
@@ -1661,16 +1738,31 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_LBUTTONDOWN:
         case WM_LBUTTONDBLCLK:
             SetFocus(hwnd);
+            ImmAssociateContextEx(hwnd, nullptr, IACE_DEFAULT);
             if (surf && surf->eventCb) {
+                int cx = GET_X_LPARAM(lParam);
+                int cy = GET_Y_LPARAM(lParam);
                 float ax = 0.0f, ay = 0.0f;
                 // Ignore clicks outside the aspect-fitted video rectangle; never hijack left-edge taps!
-                if (!surf->MapClientPointToAndroid(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), ax, ay, /*clampToRect=*/false)) {
+                if (!surf->MapClientPointToAndroid(cx, cy, ax, ay, /*clampToRect=*/false)) {
                     return 0;
                 }
                 surf->FinishActiveRightPress();
                 surf->hoverActive = false;
                 SetCapture(hwnd);
                 surf->pointerDown = true;
+                surf->pointerDragging = false;
+                surf->pointerDownClientX = cx;
+                surf->pointerDownClientY = cy;
+                surf->pointerDownAx = ax;
+                surf->pointerDownAy = ay;
+                {
+                    // Anchor fallback IME caret right at the tapped coordinate until Android reports exact CursorAnchorInfo
+                    std::lock_guard<std::recursive_mutex> lk(surf->mtx);
+                    surf->androidCaretX = ax;
+                    surf->androidCaretY = ay;
+                }
+                surf->SyncImeWindowToAndroidCaret();
                 LARGE_INTEGER qpc{};
                 QueryPerformanceCounter(&qpc);
                 surf->pointerDownQpc = qpc.QuadPart;
@@ -1684,6 +1776,15 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 int cx = GET_X_LPARAM(lParam);
                 int cy = GET_Y_LPARAM(lParam);
                 if (surf->pointerDown) {
+                    if (!surf->pointerDragging) {
+                        int dx = cx - surf->pointerDownClientX;
+                        int dy = cy - surf->pointerDownClientY;
+                        // 4px physical mouse click-jitter deadzone so crisp desktop clicks never turn into cancelled scroll/drags
+                        if (dx * dx + dy * dy <= 16) {
+                            return 0;
+                        }
+                        surf->pointerDragging = true;
+                    }
                     float ax = 0.0f, ay = 0.0f;
                     surf->MapClientPointToAndroid(cx, cy, ax, ay, /*clampToRect=*/true);
                     surf->lastTimingUs.store(ElapsedMicrosSince(surf->pointerDownQpc));
@@ -1700,17 +1801,28 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     }
                     float ax = 0.0f, ay = 0.0f;
                     if (surf->MapClientPointToAndroid(cx, cy, ax, ay, /*clampToRect=*/false)) {
+                        int iax = static_cast<int>(ax);
+                        int iay = static_cast<int>(ay);
+                        ULONGLONG nowTick = GetTickCount64();
                         if (!surf->hoverActive) {
                             surf->hoverActive = true;
                             LARGE_INTEGER qpc{};
                             QueryPerformanceCounter(&qpc);
                             surf->hoverStartQpc = qpc.QuadPart;
+                        } else if ((iax == surf->lastHoverAx && iay == surf->lastHoverAy)
+                                   || (nowTick - surf->lastHoverTickMs < 16ULL)) {
+                            return 0;
                         }
+                        surf->lastHoverAx = iax;
+                        surf->lastHoverAy = iay;
+                        surf->lastHoverTickMs = nowTick;
                         surf->lastTimingUs.store(ElapsedMicrosSince(surf->hoverStartQpc));
                         // Emit Mouse Hover (kind = 5, action = 2 -> ACTION_HOVER_MOVE / SOURCE_MOUSE)
                         surf->eventCb(OM_SURFACE_EVENT_FAST_INPUT, 5, 2, 1, ax, ay, 0, 0, 0, 0, 0, 0, nullptr);
                     } else {
                         surf->hoverActive = false;
+                        surf->lastHoverAx = -1;
+                        surf->lastHoverAy = -1;
                     }
                 }
             }
@@ -1719,10 +1831,15 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_LBUTTONUP:
             if (surf && surf->pointerDown) {
                 ReleaseCapture();
+                bool wasDragging = surf->pointerDragging;
                 surf->pointerDown = false;
+                surf->pointerDragging = false;
                 if (surf->eventCb) {
-                    float ax = 0.0f, ay = 0.0f;
-                    surf->MapClientPointToAndroid(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), ax, ay, /*clampToRect=*/true);
+                    float ax = surf->pointerDownAx;
+                    float ay = surf->pointerDownAy;
+                    if (wasDragging) {
+                        surf->MapClientPointToAndroid(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), ax, ay, /*clampToRect=*/true);
+                    }
                     surf->lastTimingUs.store(ElapsedMicrosSince(surf->pointerDownQpc));
                     surf->eventCb(OM_SURFACE_EVENT_FAST_INPUT, 0, 1, 1, ax, ay, 0, 0, 0, 0, 0, 0, nullptr);
                 }
@@ -2038,6 +2155,10 @@ OM_API HWND om_surface_get_hwnd(void* handle) {
 
 OM_API int om_surface_submit_h264(void* handle, const uint8_t* nal_data, uint32_t nal_len, int64_t pts_us) {
     return handle ? static_cast<OmStreamSurface*>(handle)->SubmitNal(nal_data, nal_len, pts_us) : -1;
+}
+
+OM_API void om_surface_set_stream_size(void* handle, int stream_width, int stream_height) {
+    if (handle) static_cast<OmStreamSurface*>(handle)->SetStreamSizeHint(stream_width, stream_height);
 }
 
 OM_API void om_surface_resize(void* handle, int view_width, int view_height) {

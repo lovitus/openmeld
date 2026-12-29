@@ -246,6 +246,9 @@ public static class NativeMethods
     public static extern int om_surface_submit_h264(IntPtr handle, IntPtr nalData, uint nalLen, long ptsUs);
 
     [DllImport(ShellDll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void om_surface_set_stream_size(IntPtr handle, int streamWidth, int streamHeight);
+
+    [DllImport(ShellDll, CallingConvention = CallingConvention.Cdecl)]
     public static extern void om_surface_resize(IntPtr handle, int viewWidth, int viewHeight);
 
     [DllImport(ShellDll, CallingConvention = CallingConvention.Cdecl)]
@@ -397,6 +400,9 @@ public static class NativeMethods
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetFocus();
+
+    [DllImport("user32.dll")]
+    public static extern bool GetClientRect(IntPtr hWnd, out Win32Rect lpRect);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool AddClipboardFormatListener(IntPtr hwnd);

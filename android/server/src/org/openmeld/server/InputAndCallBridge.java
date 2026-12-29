@@ -154,23 +154,38 @@ public final class InputAndCallBridge {
         long now = SystemClock.uptimeMillis();
         switch (kind) {
             case 0: // Touch (single or multi-slot via pointerCount >= 2 as slot id if desired)
+                if (action == 0 && displayManager != null) {
+                    displayManager.pokeDisplayInteractiveOnInput(displayId);
+                }
                 exitHoverIfActive(displayId, x1, y1, now);
                 handleTouchPointer(displayId, 0, action, x1, y1, timingUs, now);
                 break;
             case 1: // Smooth Trackpad / Wheel Scroll
+                if (displayManager != null) {
+                    displayManager.pokeDisplayInteractiveOnInput(displayId);
+                }
                 injectScroll(displayId, x1, y1, scrollX, scrollY, now);
                 break;
             case 2: // KeyEvent
+                if (action == 0 && displayManager != null) {
+                    displayManager.pokeDisplayInteractiveOnInput(displayId);
+                }
                 int keyAction = (action == 0) ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP;
                 KeyEvent kev = new KeyEvent(now, now, keyAction, keycode, 0, metaState,
                         KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
                 inject(kev, displayId);
                 break;
             case 3: // Stateful 2-Finger Pinch-to-Zoom
+                if (action == 0 && displayManager != null) {
+                    displayManager.pokeDisplayInteractiveOnInput(displayId);
+                }
                 exitHoverIfActive(displayId, x1, y1, now);
                 handlePinchGesture(displayId, action, x1, y1, x2, y2, timingUs, now);
                 break;
             case 4: // 4-Phase System Edge Gesture (1=LeftEdgeBack, 2=BottomNav, 3=TopNotif)
+                if (action == 0 && displayManager != null) {
+                    displayManager.pokeDisplayInteractiveOnInput(displayId);
+                }
                 exitHoverIfActive(displayId, x1, y1, now);
                 handleSystemEdgeGesture(displayId, pointerCount, action, x1, y1, timingUs, now);
                 break;
@@ -326,6 +341,8 @@ public final class InputAndCallBridge {
             }
             hoveringDisplayId = displayId;
             injectMouseHoverEvent(displayId, MotionEvent.ACTION_HOVER_ENTER, x, y, now);
+        } else if (Math.abs(x - lastHoverX) < 1.0f && Math.abs(y - lastHoverY) < 1.0f) {
+            return;
         }
         lastHoverX = x;
         lastHoverY = y;

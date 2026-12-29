@@ -1,0 +1,1017 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Shapes;
+
+namespace OpenMeld.Desktop.Windows;
+
+public enum FluentIconKind
+{
+    AppLogo,
+    Phone,
+    WindowFusion,
+    Camera,
+    FlyoutDock,
+    Pin,
+    Back,
+    Home,
+    Recents,
+    MoreHorizontal,
+    Rotate,
+    Moon,
+    Sun,
+    Keyboard,
+    Screenshot,
+    Record,
+    Stop,
+    Fullscreen,
+    Volume,
+    VolumeOff,
+    Bolt,
+    Refresh,
+    Search,
+    Sparkles,
+    Trash,
+    Folder,
+    Package,
+    Edit,
+    Copy,
+    Globe,
+    Call,
+    Plus,
+    Minus,
+    Minimize,
+    Maximize,
+    Restore,
+    Close
+}
+
+/// <summary>
+/// Pure WPF Fluent Design System theme &amp; crisp vector Path icon library working identically on
+/// Windows 10 (19041+) and Windows 11 without external NuGet bloat or missing Unicode 13+ emoji glyphs.
+/// </summary>
+public static class FluentTheme
+{
+    public static readonly SolidColorBrush CanvasBrush = Freeze(new SolidColorBrush(Color.FromRgb(12, 16, 24)));
+    public static readonly SolidColorBrush HeaderBrush = Freeze(new SolidColorBrush(Color.FromRgb(16, 22, 34)));
+    public static readonly SolidColorBrush SurfaceBrush = Freeze(new SolidColorBrush(Color.FromRgb(21, 28, 43)));
+    public static readonly SolidColorBrush CardBrush = Freeze(new SolidColorBrush(Color.FromRgb(26, 35, 53)));
+    public static readonly SolidColorBrush ElevatedBrush = Freeze(new SolidColorBrush(Color.FromRgb(35, 47, 70)));
+    public static readonly SolidColorBrush BorderBrushSubtle = Freeze(new SolidColorBrush(Color.FromArgb(46, 148, 163, 184)));
+    public static readonly SolidColorBrush BorderBrushStrong = Freeze(new SolidColorBrush(Color.FromArgb(78, 148, 163, 184)));
+    public static readonly SolidColorBrush AccentBrush = Freeze(new SolidColorBrush(Color.FromRgb(59, 130, 246)));
+    public static readonly SolidColorBrush AccentSoftBrush = Freeze(new SolidColorBrush(Color.FromArgb(56, 59, 130, 246)));
+    public static readonly SolidColorBrush SuccessBrush = Freeze(new SolidColorBrush(Color.FromRgb(34, 197, 94)));
+    public static readonly SolidColorBrush DangerBrush = Freeze(new SolidColorBrush(Color.FromRgb(239, 68, 68)));
+    public static readonly SolidColorBrush TextPrimaryBrush = Freeze(new SolidColorBrush(Color.FromRgb(245, 247, 250)));
+    public static readonly SolidColorBrush TextSecondaryBrush = Freeze(new SolidColorBrush(Color.FromRgb(148, 163, 184)));
+    public static readonly SolidColorBrush TextMutedBrush = Freeze(new SolidColorBrush(Color.FromRgb(100, 116, 139)));
+
+    private static T Freeze<T>(T freezable) where T : Freezable
+    {
+        if (freezable.CanFreeze) freezable.Freeze();
+        return freezable;
+    }
+
+    private const string ThemeXaml = """
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- Crisp Tooltip -->
+    <Style TargetType="{x:Type ToolTip}">
+        <Setter Property="Background" Value="#F2161E2E"/>
+        <Setter Property="Foreground" Value="#F5F7FA"/>
+        <Setter Property="BorderBrush" Value="#4094A3B8"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Padding" Value="9,5"/>
+        <Setter Property="FontSize" Value="11.5"/>
+        <Setter Property="HasDropShadow" Value="True"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type ToolTip}">
+                    <Border Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            Padding="{TemplateBinding Padding}"
+                            CornerRadius="7">
+                        <ContentPresenter/>
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Slim Modern Pill ScrollBar -->
+    <Style TargetType="{x:Type ScrollBar}">
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Width" Value="7"/>
+        <Setter Property="MinWidth" Value="7"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type ScrollBar}">
+                    <Grid Background="Transparent" Width="7" Margin="0,2">
+                        <Track x:Name="PART_Track" IsDirectionReversed="True">
+                            <Track.Thumb>
+                                <Thumb>
+                                    <Thumb.Template>
+                                        <ControlTemplate TargetType="{x:Type Thumb}">
+                                            <Border x:Name="ThumbBar"
+                                                    CornerRadius="3.5"
+                                                    Width="5"
+                                                    Background="#4494A3B8"/>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="ThumbBar" Property="Background" Value="#8094A3B8"/>
+                                                </Trigger>
+                                                <Trigger Property="IsDragging" Value="True">
+                                                    <Setter TargetName="ThumbBar" Property="Background" Value="#AA3B82F6"/>
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </Thumb.Template>
+                                </Thumb>
+                            </Track.Thumb>
+                        </Track>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Default Rounded Subtle Button -->
+    <Style TargetType="{x:Type Button}">
+        <Setter Property="Foreground" Value="#F5F7FA"/>
+        <Setter Property="Background" Value="#24FFFFFF"/>
+        <Setter Property="BorderBrush" Value="#2E94A3B8"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Padding" Value="10,5"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type Button}">
+                    <Border x:Name="Bd"
+                            CornerRadius="8"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            Padding="{TemplateBinding Padding}"
+                            SnapsToDevicePixels="True">
+                        <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                          RecognizesAccessKey="True"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#38FFFFFF"/>
+                            <Setter TargetName="Bd" Property="BorderBrush" Value="#5594A3B8"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#1AFFFFFF"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="Bd" Property="Opacity" Value="0.45"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Fluent Primary Accent Button -->
+    <Style x:Key="FluentPrimaryButton" TargetType="{x:Type Button}">
+        <Setter Property="Foreground" Value="#FFFFFF"/>
+        <Setter Property="Background" Value="#3B82F6"/>
+        <Setter Property="BorderBrush" Value="#35FFFFFF"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Padding" Value="12,6"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type Button}">
+                    <Border x:Name="Bd"
+                            CornerRadius="8"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            Padding="{TemplateBinding Padding}"
+                            SnapsToDevicePixels="True">
+                        <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                          RecognizesAccessKey="True"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#2563EB"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#1D4ED8"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="Bd" Property="Opacity" Value="0.45"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Fluent Titlebar Capsule Button (1:1 AndroMeld TitlebarCapsule) -->
+    <Style x:Key="FluentCapsuleButton" TargetType="{x:Type Button}">
+        <Setter Property="Foreground" Value="#F1F5F9"/>
+        <Setter Property="Background" Value="#1FFFFFFF"/>
+        <Setter Property="BorderBrush" Value="#2AFFFFFF"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Padding" Value="9,3"/>
+        <Setter Property="Height" Value="24"/>
+        <Setter Property="FontSize" Value="11.5"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type Button}">
+                    <Border x:Name="Bd"
+                            CornerRadius="12"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            Padding="{TemplateBinding Padding}"
+                            SnapsToDevicePixels="True">
+                        <ContentPresenter HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#34FFFFFF"/>
+                            <Setter TargetName="Bd" Property="BorderBrush" Value="#48FFFFFF"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#48FFFFFF"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Fluent Side-Rail Vector Icon Button (1:1 PhoneScreenWindow RailButton) -->
+    <Style x:Key="FluentRailButton" TargetType="{x:Type Button}">
+        <Setter Property="Foreground" Value="#E2E8F0"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Width" Value="36"/>
+        <Setter Property="Height" Value="34"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type Button}">
+                    <Border x:Name="Bd"
+                            CornerRadius="9"
+                            Background="{TemplateBinding Background}"
+                            SnapsToDevicePixels="True">
+                        <ContentPresenter HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#28FFFFFF"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#3EFFFFFF"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Fluent Segmented Tab Button -->
+    <Style x:Key="FluentTabButton" TargetType="{x:Type Button}">
+        <Setter Property="Foreground" Value="#94A3B8"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Padding" Value="6,6"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type Button}">
+                    <Border x:Name="Bd"
+                            CornerRadius="7"
+                            Background="{TemplateBinding Background}"
+                            Padding="{TemplateBinding Padding}"
+                            SnapsToDevicePixels="True">
+                        <ContentPresenter HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="IsMouseOver" Value="True"/>
+                                <Condition Property="FontWeight" Value="Normal"/>
+                            </MultiTrigger.Conditions>
+                            <Setter TargetName="Bd" Property="Background" Value="#18FFFFFF"/>
+                            <Setter Property="Foreground" Value="#E2E8F0"/>
+                        </MultiTrigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- AppTile Hover Button -->
+    <Style x:Key="FluentTileButton" TargetType="{x:Type Button}">
+        <Setter Property="Background" Value="#151C2B"/>
+        <Setter Property="BorderBrush" Value="#2694A3B8"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type Button}">
+                    <Border x:Name="Bd"
+                            CornerRadius="11"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            Padding="3,6,3,5"
+                            SnapsToDevicePixels="True">
+                        <ContentPresenter HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#202B42"/>
+                            <Setter TargetName="Bd" Property="BorderBrush" Value="#663B82F6"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#182236"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Window Caption Minimize/Maximize Button -->
+    <Style x:Key="FluentCaptionButton" TargetType="{x:Type Button}">
+        <Setter Property="Foreground" Value="#CBD5E1"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Width" Value="42"/>
+        <Setter Property="Height" Value="34"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="IsTabStop" Value="False"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type Button}">
+                    <Border x:Name="Bd" Background="{TemplateBinding Background}">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#22FFFFFF"/>
+                            <Setter Property="Foreground" Value="#FFFFFF"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#35FFFFFF"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Window Caption Close Button (Native Red Hover) -->
+    <Style x:Key="FluentCloseButton" TargetType="{x:Type Button}">
+        <Setter Property="Foreground" Value="#CBD5E1"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Width" Value="44"/>
+        <Setter Property="Height" Value="34"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="IsTabStop" Value="False"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type Button}">
+                    <Border x:Name="Bd" Background="{TemplateBinding Background}">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#E81123"/>
+                            <Setter Property="Foreground" Value="#FFFFFF"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#C50F1F"/>
+                            <Setter Property="Foreground" Value="#FFFFFF"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Dark Rounded TextBox -->
+    <Style TargetType="{x:Type TextBox}">
+        <Setter Property="Background" Value="#141B29"/>
+        <Setter Property="Foreground" Value="#F5F7FA"/>
+        <Setter Property="CaretBrush" Value="#60A5FA"/>
+        <Setter Property="SelectionBrush" Value="#3B82F6"/>
+        <Setter Property="BorderBrush" Value="#3294A3B8"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Padding" Value="9,6"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type TextBox}">
+                    <Border x:Name="Bd"
+                            CornerRadius="8"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            SnapsToDevicePixels="True">
+                        <ScrollViewer x:Name="PART_ContentHost"
+                                      Focusable="False"
+                                      HorizontalScrollBarVisibility="Hidden"
+                                      VerticalScrollBarVisibility="Hidden"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bd" Property="BorderBrush" Value="#5894A3B8"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="Bd" Property="BorderBrush" Value="#3B82F6"/>
+                            <Setter TargetName="Bd" Property="Background" Value="#182132"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Dark Rounded CheckBox -->
+    <Style TargetType="{x:Type CheckBox}">
+        <Setter Property="Foreground" Value="#E2E8F0"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type CheckBox}">
+                    <Grid Background="Transparent">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Border x:Name="Box"
+                                Width="16"
+                                Height="16"
+                                CornerRadius="4.5"
+                                VerticalAlignment="Center"
+                                Background="#151C2B"
+                                BorderBrush="#5594A3B8"
+                                BorderThickness="1.2">
+                            <Path x:Name="Mark"
+                                  Data="M 3,8.2 L 6.4,11.5 L 13,4.5"
+                                  Stroke="#FFFFFF"
+                                  StrokeThickness="1.8"
+                                  StrokeStartLineCap="Round"
+                                  StrokeEndLineCap="Round"
+                                  StrokeLineJoin="Round"
+                                  Visibility="Collapsed"/>
+                        </Border>
+                        <ContentPresenter Grid.Column="1"
+                                          Margin="7,0,0,0"
+                                          VerticalAlignment="Center"
+                                          RecognizesAccessKey="True"/>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Box" Property="BorderBrush" Value="#94A3B8"/>
+                        </Trigger>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="Box" Property="Background" Value="#3B82F6"/>
+                            <Setter TargetName="Box" Property="BorderBrush" Value="#3B82F6"/>
+                            <Setter TargetName="Mark" Property="Visibility" Value="Visible"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Dark Fluent ComboBoxItem & Zero-Clip ComboBox -->
+    <Style TargetType="{x:Type ComboBoxItem}">
+        <Setter Property="Foreground" Value="#F1F5F9"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Padding" Value="10,6"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type ComboBoxItem}">
+                    <Border x:Name="Bd"
+                            CornerRadius="6"
+                            Margin="3,1"
+                            Padding="{TemplateBinding Padding}"
+                            Background="{TemplateBinding Background}">
+                        <ContentPresenter VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsHighlighted" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#2A3B59"/>
+                        </Trigger>
+                        <Trigger Property="IsSelected" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#333B82F6"/>
+                            <Setter Property="Foreground" Value="#FFFFFF"/>
+                            <Setter Property="FontWeight" Value="SemiBold"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style TargetType="{x:Type ComboBox}">
+        <Setter Property="Foreground" Value="#F5F7FA"/>
+        <Setter Property="Background" Value="#141C2B"/>
+        <Setter Property="BorderBrush" Value="#3894A3B8"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="MinHeight" Value="32"/>
+        <Setter Property="Padding" Value="10,4,28,4"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type ComboBox}">
+                    <Grid SnapsToDevicePixels="True">
+                        <ToggleButton x:Name="ToggleButton"
+                                      Focusable="False"
+                                      ClickMode="Press"
+                                      IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                            <ToggleButton.Template>
+                                <ControlTemplate TargetType="{x:Type ToggleButton}">
+                                    <Border x:Name="Bd"
+                                            CornerRadius="8"
+                                            Background="{Binding Background, RelativeSource={RelativeSource AncestorType=ComboBox}}"
+                                            BorderBrush="{Binding BorderBrush, RelativeSource={RelativeSource AncestorType=ComboBox}}"
+                                            BorderThickness="{Binding BorderThickness, RelativeSource={RelativeSource AncestorType=ComboBox}}">
+                                        <Path HorizontalAlignment="Right"
+                                              VerticalAlignment="Center"
+                                              Margin="0,0,10,0"
+                                              Data="M 0,0 L 4.5,4.5 L 9,0"
+                                              Stroke="#94A3B8"
+                                              StrokeThickness="1.6"
+                                              StrokeStartLineCap="Round"
+                                              StrokeEndLineCap="Round"
+                                              StrokeLineJoin="Round"/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="Bd" Property="Background" Value="#1C273C"/>
+                                            <Setter TargetName="Bd" Property="BorderBrush" Value="#6694A3B8"/>
+                                        </Trigger>
+                                        <Trigger Property="IsChecked" Value="True">
+                                            <Setter TargetName="Bd" Property="BorderBrush" Value="#3B82F6"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </ToggleButton.Template>
+                        </ToggleButton>
+
+                        <ContentPresenter x:Name="ContentSite"
+                                          IsHitTestVisible="False"
+                                          Content="{TemplateBinding SelectionBoxItem}"
+                                          ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                          ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}"
+                                          Margin="{TemplateBinding Padding}"
+                                          VerticalAlignment="Center"
+                                          HorizontalAlignment="Left"/>
+
+                        <Popup x:Name="Popup"
+                               Placement="Bottom"
+                               IsOpen="{TemplateBinding IsDropDownOpen}"
+                               AllowsTransparency="True"
+                               Focusable="False"
+                               PopupAnimation="Fade">
+                            <Grid MinWidth="{TemplateBinding ActualWidth}"
+                                  MaxHeight="{TemplateBinding MaxDropDownHeight}"
+                                  Margin="0,4,0,8">
+                                <Border CornerRadius="9"
+                                        Background="#F8172033"
+                                        BorderBrush="#4894A3B8"
+                                        BorderThickness="1"
+                                        Padding="2,3">
+                                    <Border.Effect>
+                                        <DropShadowEffect BlurRadius="14" ShadowDepth="4" Opacity="0.38" Color="#000000"/>
+                                    </Border.Effect>
+                                    <ScrollViewer SnapsToDevicePixels="True"
+                                                  VerticalScrollBarVisibility="Auto"
+                                                  HorizontalScrollBarVisibility="Disabled">
+                                        <StackPanel IsItemsHost="True"
+                                                    KeyboardNavigation.DirectionalNavigation="Contained"/>
+                                    </ScrollViewer>
+                                </Border>
+                            </Grid>
+                        </Popup>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Sleek Dark Floating ContextMenu & MenuItem -->
+    <Style TargetType="{x:Type Separator}">
+        <Setter Property="Height" Value="1"/>
+        <Setter Property="Margin" Value="6,4"/>
+        <Setter Property="Background" Value="#2A94A3B8"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type Separator}">
+                    <Border Height="1" Background="{TemplateBinding Background}"/>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style TargetType="{x:Type ContextMenu}">
+        <Setter Property="Background" Value="#F6161F30"/>
+        <Setter Property="Foreground" Value="#F5F7FA"/>
+        <Setter Property="BorderBrush" Value="#4894A3B8"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Padding" Value="4"/>
+        <Setter Property="HasDropShadow" Value="True"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type ContextMenu}">
+                    <Border Margin="6,4,10,10"
+                            CornerRadius="10"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            Padding="{TemplateBinding Padding}">
+                        <Border.Effect>
+                            <DropShadowEffect BlurRadius="16" ShadowDepth="4" Opacity="0.42" Color="#000000"/>
+                        </Border.Effect>
+                        <StackPanel IsItemsHost="True"
+                                    KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style TargetType="{x:Type MenuItem}">
+        <Setter Property="Foreground" Value="#F1F5F9"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="Padding" Value="10,6"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type MenuItem}">
+                    <Grid SnapsToDevicePixels="True">
+                        <Border x:Name="Bd"
+                                CornerRadius="6"
+                                Margin="1"
+                                Padding="{TemplateBinding Padding}"
+                                Background="{TemplateBinding Background}">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="20"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="16"/>
+                                </Grid.ColumnDefinitions>
+
+                                <Path x:Name="CheckMark"
+                                      Grid.Column="0"
+                                      Data="M 2,7 L 5.5,10.5 L 12,3.5"
+                                      Stroke="#60A5FA"
+                                      StrokeThickness="1.8"
+                                      StrokeStartLineCap="Round"
+                                      StrokeEndLineCap="Round"
+                                      StrokeLineJoin="Round"
+                                      VerticalAlignment="Center"
+                                      HorizontalAlignment="Left"
+                                      Visibility="Collapsed"/>
+
+                                <ContentPresenter Grid.Column="0"
+                                                  x:Name="IconHost"
+                                                  ContentSource="Icon"
+                                                  Width="15"
+                                                  Height="15"
+                                                  VerticalAlignment="Center"
+                                                  HorizontalAlignment="Left"/>
+
+                                <ContentPresenter Grid.Column="1"
+                                                  ContentSource="Header"
+                                                  RecognizesAccessKey="True"
+                                                  VerticalAlignment="Center"
+                                                  Margin="2,0,12,0"/>
+
+                                <TextBlock Grid.Column="2"
+                                           Text="{TemplateBinding InputGestureText}"
+                                           Foreground="#94A3B8"
+                                           FontSize="11"
+                                           VerticalAlignment="Center"
+                                           Margin="8,0,4,0"/>
+
+                                <Path x:Name="SubArrow"
+                                      Grid.Column="3"
+                                      Data="M 4,2 L 9,7 L 4,12"
+                                      Stroke="#94A3B8"
+                                      StrokeThickness="1.5"
+                                      StrokeStartLineCap="Round"
+                                      StrokeEndLineCap="Round"
+                                      StrokeLineJoin="Round"
+                                      VerticalAlignment="Center"
+                                      HorizontalAlignment="Right"
+                                      Visibility="Collapsed"/>
+                            </Grid>
+                        </Border>
+
+                        <Popup x:Name="PART_Popup"
+                               AllowsTransparency="True"
+                               Focusable="False"
+                               IsOpen="{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}"
+                               Placement="Right"
+                               PopupAnimation="Fade">
+                            <Border Margin="2,0,10,10"
+                                    CornerRadius="10"
+                                    Background="#F8161F30"
+                                    BorderBrush="#4894A3B8"
+                                    BorderThickness="1"
+                                    Padding="4">
+                                <Border.Effect>
+                                    <DropShadowEffect BlurRadius="16" ShadowDepth="4" Opacity="0.42" Color="#000000"/>
+                                </Border.Effect>
+                                <StackPanel IsItemsHost="True"
+                                            KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                            </Border>
+                        </Popup>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="CheckMark" Property="Visibility" Value="Visible"/>
+                            <Setter TargetName="IconHost" Property="Visibility" Value="Collapsed"/>
+                        </Trigger>
+                        <Trigger Property="Role" Value="SubmenuHeader">
+                            <Setter TargetName="SubArrow" Property="Visibility" Value="Visible"/>
+                        </Trigger>
+                        <Trigger Property="IsHighlighted" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#2A3B59"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Foreground" Value="#64748B"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+</ResourceDictionary>
+""";
+
+    public static void ApplyGlobalResources(ResourceDictionary appResources)
+    {
+        try
+        {
+            if (XamlReader.Parse(ThemeXaml) is ResourceDictionary dict)
+            {
+                appResources.MergedDictionaries.Add(dict);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    public static Style? TryGetStyle(string key) =>
+        Application.Current?.TryFindResource(key) as Style;
+
+    /// <summary>
+    /// Creates a crisp, resolution-independent 16x16 vector icon rendered identically on Windows 10 and Windows 11.
+    /// </summary>
+    public static FrameworkElement Icon(FluentIconKind kind, double size = 14.0, Brush? brush = null)
+    {
+        Brush strokeOrFill = brush ?? TextPrimaryBrush;
+        var (data, filled, strokeWidth) = GetIconPathSpec(kind);
+        var path = new Path
+        {
+            Data = Geometry.Parse(data),
+            Stretch = Stretch.None,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            StrokeLineJoin = PenLineJoin.Round,
+            SnapsToDevicePixels = false
+        };
+        if (filled)
+        {
+            path.Fill = strokeOrFill;
+        }
+        else
+        {
+            path.Stroke = strokeOrFill;
+            path.StrokeThickness = strokeWidth;
+        }
+
+        var canvas = new Canvas { Width = 16, Height = 16 };
+        canvas.Children.Add(path);
+        return new Viewbox
+        {
+            Width = size,
+            Height = size,
+            Stretch = Stretch.Uniform,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Child = canvas
+        };
+    }
+
+    public static StackPanel IconLabel(FluentIconKind kind, string label, double iconSize = 13.5, Brush? brush = null, double gap = 5.5, double fontSize = 12.0)
+    {
+        Brush fg = brush ?? TextPrimaryBrush;
+        var row = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center
+        };
+        var ic = Icon(kind, iconSize, fg);
+        ic.Margin = new Thickness(0, 0, gap, 0);
+        row.Children.Add(ic);
+        row.Children.Add(new TextBlock
+        {
+            Text = label,
+            FontSize = fontSize,
+            Foreground = fg,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        return row;
+    }
+
+    public static Grid CreateSearchInputBox(TextBox innerTextBox, string placeholder)
+    {
+        innerTextBox.Height = 32;
+        innerTextBox.Padding = new Thickness(28, 5, 8, 5);
+        innerTextBox.VerticalContentAlignment = VerticalAlignment.Center;
+
+        var watermark = new TextBlock
+        {
+            Text = placeholder,
+            Foreground = TextMutedBrush,
+            FontSize = 12,
+            IsHitTestVisible = false,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(30, 0, 8, 0)
+        };
+
+        var searchIcon = Icon(FluentIconKind.Search, 13.5, TextSecondaryBrush);
+        searchIcon.HorizontalAlignment = HorizontalAlignment.Left;
+        searchIcon.VerticalAlignment = VerticalAlignment.Center;
+        searchIcon.Margin = new Thickness(9, 0, 0, 0);
+        searchIcon.IsHitTestVisible = false;
+
+        var hostGrid = new Grid { Height = 32 };
+        hostGrid.Children.Add(innerTextBox);
+        hostGrid.Children.Add(watermark);
+        hostGrid.Children.Add(searchIcon);
+
+        void SyncWatermark()
+        {
+            watermark.Visibility = string.IsNullOrEmpty(innerTextBox.Text)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        }
+
+        innerTextBox.TextChanged += (_, _) => SyncWatermark();
+        SyncWatermark();
+        return hostGrid;
+    }
+
+    private static (string PathData, bool Filled, double StrokeWidth) GetIconPathSpec(FluentIconKind kind) =>
+        kind switch
+        {
+            FluentIconKind.AppLogo => (
+                "M 2.5,4.5 C 2.5,3.4 3.4,2.5 4.5,2.5 L 9.5,2.5 C 10.6,2.5 11.5,3.4 11.5,4.5 L 11.5,9.5 C 11.5,10.6 10.6,11.5 9.5,11.5 L 4.5,11.5 C 3.4,11.5 2.5,10.6 2.5,9.5 Z M 6.5,4.5 L 12,4.5 C 13.1,4.5 14,5.4 14,6.5 L 14,12 C 14,13.1 13.1,14 12,14 L 6.5,14 C 5.4,14 4.5,13.1 4.5,12",
+                false, 1.5),
+            FluentIconKind.Phone => (
+                "M 4.5,1.8 L 11.5,1.8 C 12.2,1.8 12.8,2.4 12.8,3.1 L 12.8,12.9 C 12.8,13.6 12.2,14.2 11.5,14.2 L 4.5,14.2 C 3.8,14.2 3.2,13.6 3.2,12.9 L 3.2,3.1 C 3.2,2.4 3.8,1.8 4.5,1.8 Z M 6.8,12.2 L 9.2,12.2",
+                false, 1.45),
+            FluentIconKind.WindowFusion => (
+                "M 2,4.2 C 2,3.3 2.7,2.6 3.6,2.6 L 10.2,2.6 C 11.1,2.6 11.8,3.3 11.8,4.2 L 11.8,10.2 C 11.8,11.1 11.1,11.8 10.2,11.8 L 3.6,11.8 C 2.7,11.8 2,11.1 2,10.2 Z M 5.4,11.8 L 5.4,12.4 C 5.4,13.2 6.0,13.8 6.8,13.8 L 12.6,13.8 C 13.4,13.8 14.0,13.2 14.0,12.4 L 14.0,6.6 C 14.0,5.8 13.4,5.2 12.6,5.2 L 11.8,5.2",
+                false, 1.4),
+            FluentIconKind.Camera => (
+                "M 2,5.2 C 2,4.4 2.6,3.8 3.4,3.8 L 5,3.8 L 6,2.5 L 10,2.5 L 11,3.8 L 12.6,3.8 C 13.4,3.8 14,4.4 14,5.2 L 14,12.2 C 14,13 13.4,13.6 12.6,13.6 L 3.4,13.6 C 2.6,13.6 2,13 2,12.2 Z M 8,6.2 A 2.4,2.4 0 1 1 7.99,6.2",
+                false, 1.4),
+            FluentIconKind.FlyoutDock => (
+                "M 2.2,3.2 L 13.8,3.2 L 13.8,12.8 L 2.2,12.8 Z M 9.5,3.2 L 9.5,12.8",
+                false, 1.4),
+            FluentIconKind.Pin => (
+                "M 5.2,2.5 L 10.8,2.5 L 10.2,7.2 L 12,9 L 4,9 L 5.8,7.2 Z M 8,9 L 8,14",
+                false, 1.4),
+            FluentIconKind.Back => (
+                "M 10.2,3.0 L 5.0,8.0 L 10.2,13.0",
+                false, 1.7),
+            FluentIconKind.Home => (
+                "M 8,2.5 L 13.8,7.4 L 12.3,7.4 L 12.3,13.4 L 3.7,13.4 L 3.7,7.4 L 2.2,7.4 Z",
+                false, 1.45),
+            FluentIconKind.Recents => (
+                "M 3,4.2 L 10.8,4.2 L 10.8,12 L 3,12 Z M 5.4,4.2 L 5.4,2.6 L 13.2,2.6 L 13.2,10.2 L 10.8,10.2",
+                false, 1.4),
+            FluentIconKind.MoreHorizontal => (
+                "M 4,8 A 1.25,1.25 0 1 1 3.99,8 Z M 8,8 A 1.25,1.25 0 1 1 7.99,8 Z M 12,8 A 1.25,1.25 0 1 1 11.99,8 Z",
+                true, 0),
+            FluentIconKind.Rotate => (
+                "M 12.8,5.2 A 5.2,5.2 0 1 0 13.1,9.5 M 13.2,2.4 L 13.2,5.5 L 10.1,5.5",
+                false, 1.5),
+            FluentIconKind.Moon => (
+                "M 11.8,10.6 A 5.2,5.2 0 0 1 5.4,4.2 A 5.2,5.2 0 1 0 11.8,10.6 Z",
+                false, 1.45),
+            FluentIconKind.Sun => (
+                "M 8,5 A 3,3 0 1 1 7.99,5 M 8,1.6 L 8,3.1 M 8,12.9 L 8,14.4 M 1.6,8 L 3.1,8 M 12.9,8 L 14.4,8 M 3.5,3.5 L 4.6,4.6 M 11.4,11.4 L 12.5,12.5 M 12.5,3.5 L 11.4,4.6 M 4.6,11.4 L 3.5,12.5",
+                false, 1.4),
+            FluentIconKind.Keyboard => (
+                "M 1.8,4.2 L 14.2,4.2 L 14.2,11.8 L 1.8,11.8 Z M 4.2,6.6 L 5.2,6.6 M 7.5,6.6 L 8.5,6.6 M 10.8,6.6 L 11.8,6.6 M 4.8,9.5 L 11.2,9.5",
+                false, 1.4),
+            FluentIconKind.Screenshot => (
+                "M 2.5,5.5 L 2.5,3 L 5,3 M 11,3 L 13.5,3 L 13.5,5.5 M 13.5,10.5 L 13.5,13 L 11,13 M 5,13 L 2.5,13 L 2.5,10.5 M 8,5.8 A 2.2,2.2 0 1 1 7.99,5.8",
+                false, 1.45),
+            FluentIconKind.Record => (
+                "M 8,3.5 A 4.5,4.5 0 1 1 7.99,3.5 Z",
+                true, 0),
+            FluentIconKind.Stop => (
+                "M 4.2,4.2 L 11.8,4.2 L 11.8,11.8 L 4.2,11.8 Z",
+                true, 0),
+            FluentIconKind.Fullscreen => (
+                "M 2.5,6 L 2.5,2.5 L 6,2.5 M 10,2.5 L 13.5,2.5 L 13.5,6 M 13.5,10 L 13.5,13.5 L 10,13.5 M 6,13.5 L 2.5,13.5 L 2.5,10",
+                false, 1.5),
+            FluentIconKind.Volume => (
+                "M 2.5,6.2 L 5.2,6.2 L 8.8,3.2 L 8.8,12.8 L 5.2,9.8 L 2.5,9.8 Z M 11.2,5.6 A 3.4,3.4 0 0 1 11.2,10.4 M 12.8,3.8 A 5.8,5.8 0 0 1 12.8,12.2",
+                false, 1.4),
+            FluentIconKind.VolumeOff => (
+                "M 2.5,6.2 L 5.2,6.2 L 8.8,3.2 L 8.8,12.8 L 5.2,9.8 L 2.5,9.8 Z M 11,6 L 14,10 M 14,6 L 11,10",
+                false, 1.45),
+            FluentIconKind.Bolt => (
+                "M 9.2,1.8 L 3.8,8.8 L 7.8,8.8 L 6.8,14.2 L 12.2,7.2 L 8.2,7.2 Z",
+                false, 1.4),
+            FluentIconKind.Refresh => (
+                "M 13,5.2 A 5.2,5.2 0 1 0 13.2,9.6 M 13.3,2.3 L 13.3,5.4 L 10.2,5.4",
+                false, 1.5),
+            FluentIconKind.Search => (
+                "M 7.2,2.5 A 4.7,4.7 0 1 1 7.19,2.5 M 10.6,10.6 L 13.8,13.8",
+                false, 1.5),
+            FluentIconKind.Sparkles => (
+                "M 8,2 L 9.4,6.6 L 14,8 L 9.4,9.4 L 8,14 L 6.6,9.4 L 2,8 L 6.6,6.6 Z",
+                false, 1.35),
+            FluentIconKind.Trash => (
+                "M 3,4.2 L 13,4.2 M 6,4.2 L 6,2.6 L 10,2.6 L 10,4.2 M 4.4,4.2 L 5,13.4 L 11,13.4 L 11.6,4.2",
+                false, 1.4),
+            FluentIconKind.Folder => (
+                "M 2,4.2 L 6.4,4.2 L 7.8,5.8 L 14,5.8 L 14,12.8 L 2,12.8 Z",
+                false, 1.4),
+            FluentIconKind.Package => (
+                "M 8,1.8 L 13.6,4.8 L 13.6,11.2 L 8,14.2 L 2.4,11.2 L 2.4,4.8 Z M 2.4,4.8 L 8,7.8 L 13.6,4.8 M 8,7.8 L 8,14.2",
+                false, 1.35),
+            FluentIconKind.Edit => (
+                "M 10.8,2.6 L 13.4,5.2 L 5.6,13 L 2.6,13.4 L 3,10.4 Z",
+                false, 1.4),
+            FluentIconKind.Copy => (
+                "M 5.2,5.2 L 13.2,5.2 L 13.2,13.2 L 5.2,13.2 Z M 2.8,10.8 L 2.8,2.8 L 10.8,2.8",
+                false, 1.4),
+            FluentIconKind.Globe => (
+                "M 8,2 A 6,6 0 1 1 7.99,2 M 2,8 L 14,8 M 8,2 C 9.8,4 9.8,12 8,14 C 6.2,12 6.2,4 8,2",
+                false, 1.35),
+            FluentIconKind.Call => (
+                "M 3.2,3.4 L 5.8,2.6 L 7.2,5.6 L 5.6,6.8 C 6.4,8.5 7.5,9.6 9.2,10.4 L 10.4,8.8 L 13.4,10.2 L 12.6,12.8 C 8.4,13.6 2.4,7.6 3.2,3.4 Z",
+                false, 1.35),
+            FluentIconKind.Plus => (
+                "M 8,3.2 L 8,12.8 M 3.2,8 L 12.8,8",
+                false, 1.6),
+            FluentIconKind.Minus => (
+                "M 3.2,8 L 12.8,8",
+                false, 1.6),
+            FluentIconKind.Minimize => (
+                "M 3.5,8 L 12.5,8",
+                false, 1.35),
+            FluentIconKind.Maximize => (
+                "M 3.5,3.5 L 12.5,3.5 L 12.5,12.5 L 3.5,12.5 Z",
+                false, 1.25),
+            FluentIconKind.Restore => (
+                "M 3.2,5.4 L 10.6,5.4 L 10.6,12.8 L 3.2,12.8 Z M 5.4,5.4 L 5.4,3.2 L 12.8,3.2 L 12.8,10.6 L 10.6,10.6",
+                false, 1.2),
+            _ => ( // Close
+                "M 3.6,3.6 L 12.4,12.4 M 12.4,3.6 L 3.6,12.4",
+                false, 1.35)
+        };
+}
