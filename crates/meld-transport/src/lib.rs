@@ -731,16 +731,30 @@ impl AdbBridge {
             }
         }
 
-        // Restart privileged server cleanly in an isolated session
-        let launch_script = format!(
-            "pkill -f '[o]rg.openmeld.server.OpenMeldServer' >/dev/null 2>&1 || true; \
-             (CLASSPATH={REMOTE_DEX_PATH} nohup app_process / {SERVER_MAIN_CLASS} --port {lan_listen_port} >/data/local/tmp/openmeld-server.log 2>&1 </dev/null &); \
-             am startservice -n org.openmeld.helper/.MeldBridgeService >/dev/null 2>&1 || true"
-        );
-        self.smart_shell_v2(serial, &launch_script, &[], Duration::from_secs(10))
-            .await?;
+        // 1) Terminate any previous OpenMeldServer instance in an isolated shell call
+        //    so `pkill -f` never matches the launch clause in the same `sh -c` `/proc/<pid>/cmdline`.
+        let _ = self
+            .smart_shell_v2(
+                serial,
+                "pkill -f '[o]rg.openmeld.server.OpenMeldServer' >/dev/null 2>&1 || true",
+                &[],
+                Duration::from_secs(5),
+            )
+            .await;
 
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        // 2) Launch OpenMeldServer in its own detached session (`setsid` with `nohup` fallback),
+        //    kick companion MeldBridgeService, and wait until `@openmeld` abstract socket is bound.
+        let launch_script = format!(
+            "if command -v setsid >/dev/null 2>&1; then \
+                 CLASSPATH={REMOTE_DEX_PATH} setsid app_process / {SERVER_MAIN_CLASS} --port {lan_listen_port} >/data/local/tmp/openmeld-server.log 2>&1 </dev/null & \
+             else \
+                 (CLASSPATH={REMOTE_DEX_PATH} nohup app_process / {SERVER_MAIN_CLASS} --port {lan_listen_port} >/data/local/tmp/openmeld-server.log 2>&1 </dev/null &); \
+             fi; \
+             am startservice -n org.openmeld.helper/.MeldBridgeService >/dev/null 2>&1 || true; \
+             i=0; while [ $i -lt 50 ]; do grep -q ' @openmeld$' /proc/net/unix 2>/dev/null && exit 0; sleep 0.1; i=$((i+1)); done; exit 0"
+        );
+        self.smart_shell_v2(serial, &launch_script, &[], Duration::from_secs(12))
+            .await?;
 
         self.smart_forward_port(serial, "localabstract:openmeld")
             .await

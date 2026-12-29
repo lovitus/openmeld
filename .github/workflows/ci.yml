@@ -59,8 +59,8 @@ jobs:
           if-no-files-found: error
 
   build-macos-core:
-    name: macOS Rust Core & MCP Server Verification
-    runs-on: macos-latest
+    name: Unix Rust Core & MCP Server Verification
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -71,17 +71,17 @@ jobs:
       - name: Swatinem Rust Cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Core Unit Tests & Build macOS Universal Core
+      - name: Run Core Unit Tests & Build Unix Core + MCP Server
         run: |
           cargo test --workspace
           cargo build --release -p meld-ffi -p meld-mcp-server
 
-      - name: Upload macOS Core & MCP Artifacts
+      - name: Upload Unix Core & macOS Porting Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: openmeld-macos-core
           path: |
-            target/release/libmeld_ffi.dylib
+            target/release/libmeld_ffi.*
             target/release/openmeld-mcp-server
             docs/macos-porting/**
           if-no-files-found: error

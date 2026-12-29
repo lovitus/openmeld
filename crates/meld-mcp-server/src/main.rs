@@ -228,6 +228,7 @@ async fn main() -> Result<()> {
         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let in_flight: Arc<Mutex<HashMap<String, watch::Sender<bool>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let mut spawned_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     let mut first_payload = true;
     let mut local_use_content_length = false;
@@ -369,7 +370,8 @@ async fn main() -> Result<()> {
                 let fb_c = fallback_sessions.clone();
                 let inflight_c = in_flight.clone();
 
-                tokio::spawn(async move {
+                spawned_tasks.retain(|h| !h.is_finished());
+                let jh = tokio::spawn(async move {
                     let outcome = tokio::select! {
                         _ = async {
                             while !*cancel_rx.borrow_and_update() {
@@ -407,6 +409,7 @@ async fn main() -> Result<()> {
                         }
                     }
                 });
+                spawned_tasks.push(jh);
             }
             _ => {
                 let resp = json!({
@@ -419,10 +422,14 @@ async fn main() -> Result<()> {
         }
     }
 
-    {
+    if shutdown_requested.load(Ordering::SeqCst) {
         let active = in_flight.lock();
         for tx in active.values() {
             let _ = tx.send(true);
+        }
+    } else {
+        for jh in spawned_tasks {
+            let _ = jh.await;
         }
     }
 
