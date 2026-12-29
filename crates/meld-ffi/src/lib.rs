@@ -1052,10 +1052,13 @@ pub extern "C" fn meld_stop_web_host(handle: *mut MeldEngine) -> c_int {
 mod tests {
     use super::*;
 
+    static FFI_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn ffi_lifecycle_and_generators_have_zero_leaked_allocations() {
+        let _guard = FFI_TEST_LOCK.lock();
         let baseline = meld_debug_live_allocations();
-        let eng = meld_engine_create(0);
+        let eng = meld_engine_create(37183);
         assert!(!eng.is_null());
 
         let qr_ptr = meld_generate_wireless_adb_qr_json(eng);
@@ -1083,8 +1086,9 @@ mod tests {
 
     #[test]
     fn meld_post_control_json_and_fast_input_dispatch_with_zero_heap_return_allocations() {
+        let _guard = FFI_TEST_LOCK.lock();
         let baseline = meld_debug_live_allocations();
-        let eng = meld_engine_create(0);
+        let eng = meld_engine_create(37184);
         assert!(!eng.is_null());
         let after_create = meld_debug_live_allocations();
 
