@@ -591,5 +591,11 @@ public class CoreTests
         Assert.Equal(1440, vpMax.Width);
         Assert.Equal(780, vpMax.Height);
         Assert.Equal(96, vpMax.DensityDpi); // 192 * (1440 / 2880) = 96 -> 1440 / (96/160) = 2400dp preserved!
+
+        // Single-step resize from 360x722 surface -> 458x722 surface (460x760 window @ 100% scale, 1.5x supersample) produces 686x1082 edge-to-edge
+        var vpStep = MirrorViewport.ForWindow(458 * 1.5, 722 * 1.5, rasterizationScale: 1.5, zoom: 1.0, sessionMaxSize: 1440);
+        Assert.Equal(686, vpStep.Width);
+        Assert.Equal(1082, vpStep.Height);
+        Assert.Equal(192, vpStep.DensityDpi);
     }
 }

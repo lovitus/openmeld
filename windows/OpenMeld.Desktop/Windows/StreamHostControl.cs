@@ -20,12 +20,15 @@ public sealed class StreamHostControl : HwndHost
     private NativeMethods.OmSurfaceEventCallback? _pinnedEventCb;
     private int _lastStreamWidth;
     private int _lastStreamHeight;
+    private int _lastPhysicalClientWidth;
+    private int _lastPhysicalClientHeight;
 
     public event Action<byte, byte, byte, float, float, float, float, float, float, int, int, uint>? FastInputGenerated;
     public event Action<string>? ImeComposingChanged;
     public event Action<string>? ImeTextCommitted;
     public event Action? PasteRequested;
     public event Action<int, int>? VideoResolutionChanged;
+    public event Action<int, int>? PhysicalClientSizeChanged;
     public event Action? SyncFrameNeeded;
     public event Action<float>? LumaUpdated;
 
@@ -33,6 +36,8 @@ public sealed class StreamHostControl : HwndHost
     {
         _lastStreamWidth = 0;
         _lastStreamHeight = 0;
+        _lastPhysicalClientWidth = 0;
+        _lastPhysicalClientHeight = 0;
         _pinnedEventCb = OnNativeSurfaceEvent;
         _surfaceHandle = NativeMethods.om_surface_create(hwndParent.Handle, 640, 960, _pinnedEventCb);
         _hwnd = NativeMethods.om_surface_get_hwnd(_surfaceHandle);
@@ -53,6 +58,8 @@ public sealed class StreamHostControl : HwndHost
         _pinnedEventCb = null;
         _lastStreamWidth = 0;
         _lastStreamHeight = 0;
+        _lastPhysicalClientWidth = 0;
+        _lastPhysicalClientHeight = 0;
     }
 
     protected override bool TabIntoCore(TraversalRequest request)
@@ -210,16 +217,28 @@ public sealed class StreamHostControl : HwndHost
             // NOTE: WPF HwndHost.OnWindowPositionChanged receives rcBoundingBox ALREADY in physical device pixels,
             // and base.OnWindowPositionChanged resizes _hwnd via SetWindowPos. Querying GetClientRect(_hwnd) directly
             // guarantees 1:1 physical pixel alignment with Win32 WM_LBUTTONDOWN / WM_MOUSEMOVE on ALL DPI scales!
+            int newW = 0;
+            int newH = 0;
             if (NativeMethods.GetClientRect(_hwnd, out var clientRc) && clientRc.Width > 16 && clientRc.Height > 16)
             {
-                NativeMethods.om_surface_resize(_surfaceHandle, clientRc.Width, clientRc.Height);
+                newW = clientRc.Width;
+                newH = clientRc.Height;
             }
             else if (rcBoundingBox.Width > 16 && rcBoundingBox.Height > 16)
             {
-                NativeMethods.om_surface_resize(
-                    _surfaceHandle,
-                    Math.Max(64, (int)Math.Round(rcBoundingBox.Width)),
-                    Math.Max(64, (int)Math.Round(rcBoundingBox.Height)));
+                newW = Math.Max(64, (int)Math.Round(rcBoundingBox.Width));
+                newH = Math.Max(64, (int)Math.Round(rcBoundingBox.Height));
+            }
+
+            if (newW > 16 && newH > 16)
+            {
+                NativeMethods.om_surface_resize(_surfaceHandle, newW, newH);
+                if (newW != _lastPhysicalClientWidth || newH != _lastPhysicalClientHeight)
+                {
+                    _lastPhysicalClientWidth = newW;
+                    _lastPhysicalClientHeight = newH;
+                    PhysicalClientSizeChanged?.Invoke(newW, newH);
+                }
             }
             if (_appliedCornerRadiusDip > 0.5)
             {

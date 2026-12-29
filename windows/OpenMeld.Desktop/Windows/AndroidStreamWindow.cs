@@ -73,6 +73,7 @@ public sealed class AndroidStreamWindow : Window
     private bool _appConfirmedOnVirtualDisplay;
     private readonly FusionLaunchRecovery _launchRecovery = new();
     private MirrorViewport? _pendingResizeTarget;
+    private (MirrorViewport Viewport, bool PinsDensity)? _lastSentFusionViewport;
     private DateTimeOffset _lastLiveResizeSentAt = DateTimeOffset.MinValue;
     private readonly DispatcherTimer _resizeThrottleTimer;
     private readonly DispatcherTimer _zoomCommitTimer;
@@ -547,6 +548,13 @@ public sealed class AndroidStreamWindow : Window
         {
             Dispatcher.BeginInvoke(() => OnDecodedResolutionUpdated(vw, vh));
         };
+        _streamHost.PhysicalClientSizeChanged += (_, _) =>
+        {
+            if (_isMeldVirtualApp && _displayId > 0 && !_programmaticSizing && WindowState != WindowState.Minimized)
+            {
+                ScheduleThrottledFusionResize();
+            }
+        };
 
         if (_isMeldVirtualApp)
         {
@@ -640,6 +648,10 @@ public sealed class AndroidStreamWindow : Window
             UpdateMaximizedChromePadding();
             UpdatePhoneRoundedStageMask();
             SyncOverlayPosition();
+            if (_isMeldVirtualApp && _displayId > 0 && !_programmaticSizing && WindowState != WindowState.Minimized)
+            {
+                ScheduleThrottledFusionResize();
+            }
         };
 
         Loaded += (_, _) =>
@@ -1174,6 +1186,8 @@ public sealed class AndroidStreamWindow : Window
         }
 
         var vp = ComputeCurrentFusionViewport(out bool pinsDensity);
+        _lastSentFusionViewport = (vp, pinsDensity);
+        _resBadgeText.Text = $"{vp.Width}×{vp.Height}";
         MeldClientController.Instance.SendControl(_serial, new
         {
             type = "open_meld_app_display",
@@ -1661,6 +1675,8 @@ public sealed class AndroidStreamWindow : Window
         if (_isMeldVirtualApp && !string.IsNullOrEmpty(_packageName))
         {
             var vp = ComputeCurrentFusionViewport(out bool pinsDensity);
+            _lastSentFusionViewport = (vp, pinsDensity);
+            _resBadgeText.Text = $"{vp.Width}×{vp.Height}";
             MeldClientController.Instance.SendControl(_serial, new
             {
                 type = "open_meld_app_display",
@@ -1694,18 +1710,31 @@ public sealed class AndroidStreamWindow : Window
         double scaleX = dpiInfo.DpiScaleX > 0.1 ? dpiInfo.DpiScaleX : 1.0;
         double scaleY = dpiInfo.DpiScaleY > 0.1 ? dpiInfo.DpiScaleY : 1.0;
 
+        double expectedPxW = _streamHost.ActualWidth >= 64 ? _streamHost.ActualWidth * scaleX : 0.0;
+        double expectedPxH = _streamHost.ActualHeight >= 64 ? _streamHost.ActualHeight * scaleY : 0.0;
         var (clientPxW, clientPxH) = _streamHost.GetPhysicalClientSize();
+
         double physW;
         double physH;
-        if (clientPxW >= 96 && clientPxH >= 96)
+        if (expectedPxW >= 64 && expectedPxH >= 64
+            && (clientPxW < 96 || clientPxH < 96
+                || Math.Abs(clientPxW - expectedPxW) > 2.0
+                || Math.Abs(clientPxH - expectedPxH) > 2.0))
+        {
+            // During WPF SizeChanged (before HwndHost's deferred LayoutUpdated SetWindowPos resizes _hwnd),
+            // GetClientRect(_hwnd) still holds the old Win32 dimensions; use the freshly arranged WPF size!
+            physW = expectedPxW;
+            physH = expectedPxH;
+        }
+        else if (clientPxW >= 96 && clientPxH >= 96)
         {
             physW = clientPxW;
             physH = clientPxH;
         }
         else
         {
-            double surfDipW = _streamHost.ActualWidth > 64 ? _streamHost.ActualWidth : Math.Max(288.0 * _zoom, Width - 2.0);
-            double surfDipH = _streamHost.ActualHeight > 64 ? _streamHost.ActualHeight : Math.Max(288.0 * _zoom, Height - FusionHeaderHeightDip - 2.0);
+            double surfDipW = _streamHost.ActualWidth >= 64 ? _streamHost.ActualWidth : Math.Max(288.0 * _zoom, Width - 2.0);
+            double surfDipH = _streamHost.ActualHeight >= 64 ? _streamHost.ActualHeight : Math.Max(288.0 * _zoom, Height - FusionHeaderHeightDip - 2.0);
             physW = surfDipW * scaleX;
             physH = surfDipH * scaleY;
         }
@@ -2015,12 +2044,16 @@ public sealed class AndroidStreamWindow : Window
 
     private void ScheduleThrottledFusionResize()
     {
-        if (!_isMeldVirtualApp || _displayId <= 0) return;
+        if (!_isMeldVirtualApp || _displayId <= 0 || WindowState == WindowState.Minimized) return;
         var elapsed = DateTimeOffset.UtcNow - _lastLiveResizeSentAt;
         if (elapsed >= TimeSpan.FromMilliseconds(LiveResizeThrottleMs))
         {
             _resizeThrottleTimer.Stop();
             RequestMeldDisplayResizeToMatchSurface();
+            // Arm a lightweight trailing verification check so single-step MoveWindow / Aero Snap / Maximize
+            // converges 100% to the settled post-LayoutUpdated Win32 HwndHost client rect with zero pillarbox bars.
+            _resizeThrottleTimer.Interval = TimeSpan.FromMilliseconds(LiveResizeThrottleMs);
+            _resizeThrottleTimer.Start();
         }
         else if (!_resizeThrottleTimer.IsEnabled)
         {
@@ -2031,15 +2064,23 @@ public sealed class AndroidStreamWindow : Window
 
     private void RequestMeldDisplayResizeToMatchSurface(bool force = false)
     {
-        if (!_isMeldVirtualApp || _displayId <= 0 || _streamHost.ActualWidth < 64 || _streamHost.ActualHeight < 64) return;
+        if (!_isMeldVirtualApp || _displayId <= 0 || WindowState == WindowState.Minimized || _streamHost.ActualWidth < 64 || _streamHost.ActualHeight < 64) return;
         var vp = ComputeCurrentFusionViewport(out bool pinsDensity);
-        if (!force && Math.Abs(vp.Width - _remoteWidth) < 4 && Math.Abs(vp.Height - _remoteHeight) < 4)
+
+        var baseline = _lastSentFusionViewport?.Viewport ?? new MirrorViewport(_remoteWidth, _remoteHeight, vp.DensityDpi);
+        bool samePins = !_lastSentFusionViewport.HasValue || _lastSentFusionViewport.Value.PinsDensity == pinsDensity;
+        if (!force
+            && samePins
+            && Math.Abs(vp.Width - baseline.Width) < 4
+            && Math.Abs(vp.Height - baseline.Height) < 4
+            && Math.Abs(vp.DensityDpi - baseline.DensityDpi) < 2)
         {
             _stageOverlay?.HideResizeBadge();
             return;
         }
 
         _lastLiveResizeSentAt = DateTimeOffset.UtcNow;
+        _lastSentFusionViewport = (vp, pinsDensity);
         _pendingResizeTarget = vp;
         _resBadgeText.Text = $"{vp.Width}×{vp.Height}";
 
@@ -2479,6 +2520,7 @@ public sealed class AndroidStreamWindow : Window
             int id = node["display_id"]?.GetValue<int>() ?? 0;
             int w = node["width"]?.GetValue<int>() ?? 0;
             int h = node["height"]?.GetValue<int>() ?? 0;
+            int openedDpi = node["dpi"]?.GetValue<int>() ?? 0;
 
             if (_isMeldVirtualApp && _displayId < 0 && openedPkg == _packageName)
             {
@@ -2490,9 +2532,16 @@ public sealed class AndroidStreamWindow : Window
                 Dispatcher.BeginInvoke(() =>
                 {
                     _stageOverlay?.HideRelaunchVeil();
-                    if (w > 0 && h > 0) OnDecodedResolutionUpdated(w, h);
+                    if (w > 0 && h > 0)
+                    {
+                        int effDpi = openedDpi > 0 ? openedDpi : (_lastSentFusionViewport?.Viewport.DensityDpi ?? 192);
+                        bool effPins = _lastSentFusionViewport?.PinsDensity ?? MeldPreferences.Instance.IsCompatibilityEnabledForApp(AppKey);
+                        _lastSentFusionViewport = (new MirrorViewport(w, h, effDpi), effPins);
+                        OnDecodedResolutionUpdated(w, h);
+                    }
                     MeldClientController.Instance.SendControl(_serial, new { type = "set_forwarded_insets", display_id = id, top_px = 0 });
                     MeldClientController.Instance.SendControl(_serial, new { type = "set_display_night_mode", display_id = id, dark_mode = _darkModeSyncEnabled });
+                    UpdateLayout();
                     RequestMeldDisplayResizeToMatchSurface();
                     _streamHost.FocusNativeSurface();
                 });
