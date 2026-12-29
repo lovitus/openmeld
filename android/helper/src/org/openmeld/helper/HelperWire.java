@@ -52,6 +52,11 @@ public final class HelperWire {
                 try {
                     sock.connect(new LocalSocketAddress("openmeld_helper", LocalSocketAddress.Namespace.ABSTRACT));
                     activeOut = new DataOutputStream(sock.getOutputStream());
+                    JSONObject connectedEv = new JSONObject();
+                    connectedEv.put("type", "_helper_wire_connected");
+                    for (MessageListener l : LISTENERS) {
+                        try { l.onServerJson(connectedEv); } catch (Exception ignored) {}
+                    }
                     DataInputStream in = new DataInputStream(sock.getInputStream());
                     while (true) {
                         short magic;
@@ -78,7 +83,7 @@ public final class HelperWire {
                     activeOut = null;
                     try { sock.close(); } catch (IOException ignored) {}
                 }
-                try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+                try { Thread.sleep(250); } catch (InterruptedException ignored) {}
             }
         }, "OpenMeld-HelperIPC");
         t.setDaemon(true);

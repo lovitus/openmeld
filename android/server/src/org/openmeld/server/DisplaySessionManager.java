@@ -324,7 +324,18 @@ public final class DisplaySessionManager {
         }
     }
 
+    private static void ensureDeviceAwakeForInteractiveSession() {
+        try {
+            String wake = WireProtocol.execShellCapture("dumpsys power | grep mWakefulness=");
+            if (!wake.contains("Awake")) {
+                WireProtocol.execShellCapture("input keyevent 224 >/dev/null 2>&1; wm dismiss-keyguard >/dev/null 2>&1 || true");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     public synchronized void openMainDisplay(WireProtocol.Writer writer, int maxSize, int bitrate, int maxFps) throws Exception {
+        ensureDeviceAwakeForInteractiveSession();
         closeDisplay(0, writer, false);
         this.mainMirrorWriter = writer;
         this.lastMainMaxSize = maxSize > 0 ? maxSize : SCALED_MAX_CAP;
@@ -370,6 +381,7 @@ public final class DisplaySessionManager {
             int dpi,
             int bitrate,
             boolean pinsDensity) throws Exception {
+        ensureDeviceAwakeForInteractiveSession();
         int[] geom = computeFusionGeometry(width, height, dpi, pinsDensity);
         int outW = geom[0], outH = geom[1], outDpi = geom[2];
 

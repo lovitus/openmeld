@@ -1,6 +1,7 @@
 package org.openmeld.server;
 
 import android.content.ClipData;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.net.LocalServerSocket;
@@ -497,8 +498,12 @@ public final class OpenMeldServer {
         if (!imeBridgeEnabled || helperClient == null || !helperImeAnyBound) {
             return false;
         }
+        // Note: Android's InputMethodService.onStartInput() often reports displayId == 0 before its 0-px input window
+        // moves to a secondary VirtualDisplay (even with setDisplayImePolicy(vdId, LOCAL)), while holding the live
+        // InputConnection for the focused editor on targetDisplayId!
         return helperBoundImeDisplays.contains(targetDisplayId)
                 || helperLastImeDisplayId == targetDisplayId
+                || helperBoundImeDisplays.contains(0)
                 || targetDisplayId == 0;
     }
 
@@ -874,10 +879,26 @@ public final class OpenMeldServer {
 
     private void setLinkBrowserEnabled(final boolean enabled) {
         new Thread(() -> {
+            // CRITICAL: Always pass PackageManager.DONT_KILL_APP (1) / --dont-kill so toggling MeldLinkBrowserActivity
+            // NEVER kills org.openmeld.helper (which hosts MeldInputMethodService, MainActivity, and HelperWire)!
+            try {
+                if (systemContext != null) {
+                    PackageManager pm = systemContext.getPackageManager();
+                    ComponentName cn = new ComponentName(
+                            ShellAttributionContext.HELPER_PACKAGE,
+                            ShellAttributionContext.HELPER_PACKAGE + ".MeldLinkBrowserActivity");
+                    int newState = enabled
+                            ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                            : PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
+                    pm.setComponentEnabledSetting(cn, newState, PackageManager.DONT_KILL_APP);
+                    return;
+                }
+            } catch (Throwable ignored) {
+            }
             try {
                 String state = enabled ? "enable" : "disable";
                 WireProtocol.execShellCapture(
-                        "pm " + state + " --user 0 " + ShellAttributionContext.HELPER_PACKAGE
+                        "pm " + state + " --user 0 --dont-kill " + ShellAttributionContext.HELPER_PACKAGE
                                 + "/.MeldLinkBrowserActivity >/dev/null 2>&1 || true");
             } catch (Throwable ignored) {
             }

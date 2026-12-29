@@ -24,6 +24,7 @@ public final class ImeWatchdogMain {
     public static final File WATCHDOG_LOCK_FILE = new File(LOCK_DIR, "watchdog.lock");
     public static final String MELD_IME_ID = "org.openmeld.helper/.MeldInputMethodService";
     private static final long HEARTBEAT_TIMEOUT_MS = 20_000L;
+    private static volatile boolean watchdogSpawnedInThisProcess = false;
 
     public static final class LeaseInfo {
         public final int pid;
@@ -86,6 +87,7 @@ public final class ImeWatchdogMain {
                 ? prevIme
                 : (existing != null ? existing.prevIme : null);
         LEASE_FILE.delete();
+        watchdogSpawnedInThisProcess = false;
         if (targetIme != null && !targetIme.isEmpty() && !MELD_IME_ID.equals(targetIme)) {
             restoreImeWithRetry(targetIme);
         }
@@ -142,6 +144,9 @@ public final class ImeWatchdogMain {
     }
 
     private static void ensureWatchdogProcessRunning() {
+        if (watchdogSpawnedInThisProcess) {
+            return;
+        }
         String classPath = System.getProperty("java.class.path", "");
         if (classPath.isEmpty()) {
             return;
@@ -157,6 +162,7 @@ public final class ImeWatchdogMain {
             pb.redirectOutput(new File("/dev/null"));
             pb.redirectError(new File("/dev/null"));
             pb.start();
+            watchdogSpawnedInThisProcess = true;
         } catch (Throwable ignored) {
         }
     }

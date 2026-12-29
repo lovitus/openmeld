@@ -284,6 +284,16 @@ public final class MeldInputMethodService extends InputMethodService implements 
     @Override
     public void onServerJson(final JSONObject msg) {
         final String type = msg.optString("type", "");
+        if ("_helper_wire_connected".equals(type)) {
+            mainHandler.post(() -> {
+                InputConnection ic = getCurrentInputConnection();
+                EditorInfo ei = getCurrentInputEditorInfo();
+                boolean bound = (ic != null && ei != null && (ei.inputType & EditorInfo.TYPE_MASK_CLASS) != 0);
+                editorActive = bound;
+                notifyBindingState(bound);
+            });
+            return;
+        }
         if (!type.startsWith("ime_") && !"set_ime_bridge_enabled".equals(type) && !"clipboard_update".equals(type)) {
             return;
         }
