@@ -1120,7 +1120,7 @@ public static class FluentTheme
     {
         Brush strokeOrFill = brush ?? TextPrimaryBrush;
         var (data, filled, strokeWidth) = GetIconPathSpec(kind);
-        var path = new Path
+        var path = new System.Windows.Shapes.Path
         {
             Data = Geometry.Parse(data),
             Stretch = Stretch.None,
