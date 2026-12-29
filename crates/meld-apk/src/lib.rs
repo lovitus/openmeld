@@ -2005,10 +2005,18 @@ mod tests {
     }
 
     fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-        let mut v = Vec::with_capacity(2 + body.len());
+        let mut v = Vec::with_capacity(4 + body.len());
         v.push(tag);
-        assert!(body.len() < 128);
-        v.push(body.len() as u8);
+        if body.len() < 128 {
+            v.push(body.len() as u8);
+        } else if body.len() < 256 {
+            v.push(0x81);
+            v.push(body.len() as u8);
+        } else {
+            assert!(body.len() <= u16::MAX as usize);
+            v.push(0x82);
+            v.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        }
         v.extend_from_slice(body);
         v
     }
