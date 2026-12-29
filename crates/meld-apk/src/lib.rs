@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -15,6 +15,18 @@ pub struct PermissionDetail {
     pub description_zh: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageSignerInfo {
+    #[serde(default)]
+    pub scheme: String, // "v1" | "v2" | "v3" | "v3.1"
+    #[serde(default)]
+    pub subject_summary: String,
+    #[serde(default)]
+    pub sha256_fingerprint: String,
+    #[serde(default)]
+    pub md5_fingerprint: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackageMetadata {
     pub container_format: String, // "APK" | "APKS" | "APKM" | "XAPK"
@@ -25,12 +37,23 @@ pub struct PackageMetadata {
     pub min_sdk: Option<u32>,
     pub target_sdk: Option<u32>,
     pub supported_abis: Vec<String>,
-    pub supports_16kb_pages: bool,
+    /// `None` for pure DEX packages (no native `.so` libraries — inherently 16 KB compatible),
+    /// `Some(true)` when native `.so` libraries exist and all 64-bit ELF `PT_LOAD` segments align to `>= 16384`,
+    /// `Some(false)` when at least one 64-bit ELF `PT_LOAD` segment has `p_align < 16384`.
+    pub supports_16kb_pages: Option<bool>,
     pub permissions: Vec<PermissionDetail>,
     pub split_apk_names: Vec<String>,
     pub obb_files: Vec<String>,
     pub signature_sha256: Option<String>,
     pub sha256_fingerprint: Option<String>,
+    #[serde(default)]
+    pub md5_fingerprint: Option<String>,
+    #[serde(default)]
+    pub signer_subject: Option<String>,
+    #[serde(default)]
+    pub signature_scheme: Option<String>,
+    #[serde(default)]
+    pub signers: Vec<PackageSignerInfo>,
     pub icon_png_b64: Option<String>,
     pub total_uncompressed_bytes: u64,
 }
@@ -60,9 +83,10 @@ impl PackageMetadata {
                 self.supported_abis
             ));
         }
-        if !self.supports_16kb_pages {
+        if self.supports_16kb_pages == Some(false) {
             warnings.push(
-                "部分 64 位原生库 (.so) ELF PT_LOAD 段未按 16 KB (0x4000) 对齐，在 16 KB 页大小 Android 15+ 设备上可能无法运行".to_string(),
+                "部分 64 位原生库 (.so) ELF PT_LOAD 段未按 16 KB (0x4000) 对齐，在 16 KB 页大小 Android 15+ 设备上可能无法运行"
+                    .to_string(),
             );
         }
         (ok, warnings)
@@ -73,18 +97,65 @@ pub fn inspect_package_file(path: &Path) -> Result<PackageMetadata> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
-        .unwrap_or("apk")
+        .unwrap_or("")
         .to_ascii_lowercase();
     if ext == "aab" {
         return Err(anyhow!(
             "Android App Bundle (.aab) is an authoring format and cannot be installed directly"
         ));
     }
-    let file = File::open(path).with_context(|| format!("failed to open package {:?}", path))?;
+    let mut file = File::open(path).with_context(|| format!("failed to open package {:?}", path))?;
 
     match ext.as_str() {
         "apks" | "apkm" | "xapk" => inspect_bundle_archive(file, &ext.to_ascii_uppercase()),
-        _ => inspect_single_apk(file, "APK"),
+        "apk" => inspect_single_apk(file, "APK"),
+        _ => {
+            // Extensionless or temp path (e.g. Explorer --package-reader temp file): sniff ZIP entries!
+            let sniffed = sniff_zip_container_format(&mut file)?;
+            file.seek(SeekFrom::Start(0))?;
+            if sniffed == "APK" {
+                inspect_single_apk(file, "APK")
+            } else {
+                inspect_bundle_archive(file, &sniffed)
+            }
+        }
+    }
+}
+
+fn sniff_zip_container_format<R: Read + Seek>(reader: &mut R) -> Result<String> {
+    let mut zip = ZipArchive::new(reader).context("invalid package ZIP archive")?;
+    let mut has_root_manifest = false;
+    let mut has_nested_apk = false;
+    let mut has_xapk_manifest = false;
+    let mut has_apkm_info = false;
+
+    for i in 0..zip.len() {
+        if let Ok(entry) = zip.by_index_raw(i) {
+            let name = entry.name();
+            if name.eq_ignore_ascii_case("AndroidManifest.xml") {
+                has_root_manifest = true;
+            } else if name.to_ascii_lowercase().ends_with(".apk") {
+                has_nested_apk = true;
+            } else if name.eq_ignore_ascii_case("manifest.json") {
+                has_xapk_manifest = true;
+            } else if name.eq_ignore_ascii_case("info.json") {
+                has_apkm_info = true;
+            }
+        }
+    }
+
+    if has_root_manifest {
+        Ok("APK".to_string())
+    } else if has_nested_apk {
+        if has_xapk_manifest {
+            Ok("XAPK".to_string())
+        } else if has_apkm_info {
+            Ok("APKM".to_string())
+        } else {
+            Ok("APKS".to_string())
+        }
+    } else {
+        Err(anyhow!("archive contains neither AndroidManifest.xml nor split .apk entries"))
     }
 }
 
@@ -178,7 +249,6 @@ pub fn check_elf64_16kb_page_alignment(elf_bytes: &[u8]) -> bool {
 }
 
 fn read_so_prefix_for_elf_headers<R: Read>(entry: &mut R) -> Result<Vec<u8>> {
-    // ELF64 EhDr + PhDr table almost always resides in the first 64 KiB; if e_phoff lies further, extend read dynamically.
     let mut buf = vec![0u8; 65536];
     let mut filled = 0usize;
     while filled < buf.len() {
@@ -220,25 +290,42 @@ fn read_so_prefix_for_elf_headers<R: Read>(entry: &mut R) -> Result<Vec<u8>> {
 fn inspect_split_apk_native_libs<R: Read + Seek>(
     reader: R,
     abis: &mut BTreeSet<String>,
-) -> Result<bool> {
+) -> Result<(bool, bool)> {
     let mut zip = ZipArchive::new(reader).context("invalid split APK zip")?;
+    let mut saw_so = false;
     let mut aligned_16kb = true;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
-        let name = entry.name().to_string();
+        let name = entry.name().replace('\\', "/");
         if let Some(rest) = name.strip_prefix("lib/") {
             if let Some((abi, file_rest)) = rest.split_once('/') {
                 abis.insert(abi.to_string());
-                if file_rest.ends_with(".so") && (abi == "arm64-v8a" || abi == "x86_64") {
-                    let prefix = read_so_prefix_for_elf_headers(&mut entry)?;
-                    if !check_elf64_16kb_page_alignment(&prefix) {
-                        aligned_16kb = false;
+                if file_rest.ends_with(".so") {
+                    saw_so = true;
+                    if abi == "arm64-v8a" || abi == "x86_64" {
+                        let prefix = read_so_prefix_for_elf_headers(&mut entry)?;
+                        if !check_elf64_16kb_page_alignment(&prefix) {
+                            aligned_16kb = false;
+                        }
                     }
                 }
             }
         }
     }
-    Ok(aligned_16kb)
+    Ok((saw_so, aligned_16kb))
+}
+
+fn score_split_apk_name(name: &str) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    if lower == "base.apk" || lower.ends_with("/base.apk") {
+        0
+    } else if lower.contains("base-") || lower == "base-master.apk" {
+        1
+    } else if !lower.contains("split") && !lower.contains("config.") {
+        2
+    } else {
+        3
+    }
 }
 
 fn inspect_bundle_archive<R: Read + Seek>(
@@ -246,27 +333,19 @@ fn inspect_bundle_archive<R: Read + Seek>(
     format_label: &str,
 ) -> Result<PackageMetadata> {
     let mut outer = ZipArchive::new(reader).context("invalid bundle zip archive")?;
-    let mut split_apk_names = Vec::new();
+    let mut apk_entries: Vec<(u8, String, Vec<u8>)> = Vec::new();
     let mut obb_files = Vec::new();
     let mut abis = BTreeSet::new();
-    let mut base_apk_bytes: Option<Vec<u8>> = None;
     let mut bundle_icon_png: Option<Vec<u8>> = None;
     let mut xapk_manifest_json: Option<serde_json::Value> = None;
     let mut total_bytes = 0u64;
-    let mut splits_16kb_ok = true;
 
     for i in 0..outer.len() {
         let mut entry = outer.by_index(i)?;
         total_bytes += entry.size();
-        let name = entry.name().to_string();
-        if name.ends_with(".apk") {
-            let lower = name.to_ascii_lowercase();
-            let is_base = lower == "base.apk"
-                || lower.ends_with("/base.apk")
-                || lower == "base-master.apk"
-                || (base_apk_bytes.is_none()
-                    && !lower.contains("config.")
-                    && !lower.contains("split_config."));
+        let name = entry.name().replace('\\', "/");
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".apk") {
             for known_abi in [
                 "arm64_v8a",
                 "arm64-v8a",
@@ -281,23 +360,17 @@ fn inspect_bundle_archive<R: Read + Seek>(
             }
             let mut buf = Vec::with_capacity(entry.size() as usize);
             entry.read_to_end(&mut buf)?;
-            if is_base {
-                base_apk_bytes = Some(buf);
-            } else if let Ok(split_ok) = inspect_split_apk_native_libs(Cursor::new(buf), &mut abis)
-            {
-                if !split_ok {
-                    splits_16kb_ok = false;
-                }
-            }
-            split_apk_names.push(name);
-        } else if name.ends_with(".obb") {
+            apk_entries.push((score_split_apk_name(&name), name, buf));
+        } else if lower.ends_with(".obb") {
             obb_files.push(name);
-        } else if name.eq_ignore_ascii_case("icon.png") && entry.size() < 2 * 1024 * 1024 {
+        } else if (lower == "icon.png" || lower.ends_with("/icon.png"))
+            && entry.size() < 4 * 1024 * 1024
+        {
             let mut png = Vec::with_capacity(entry.size() as usize);
-            if entry.read_to_end(&mut png).is_ok() && !png.is_empty() {
+            if entry.read_to_end(&mut png).is_ok() && validate_png_bytes(&png) {
                 bundle_icon_png = Some(png);
             }
-        } else if name.ends_with("manifest.json") || name.ends_with("info.json") {
+        } else if lower.ends_with("manifest.json") || lower.ends_with("info.json") {
             let mut txt = String::new();
             let _ = entry.read_to_string(&mut txt);
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
@@ -306,42 +379,466 @@ fn inspect_bundle_archive<R: Read + Seek>(
         }
     }
 
-    let base_bytes = base_apk_bytes.ok_or_else(|| anyhow!("bundle contains no base .apk entry"))?;
-    let mut meta = inspect_single_apk(Cursor::new(base_bytes), format_label)?;
+    if apk_entries.is_empty() {
+        return Err(anyhow!("bundle contains no installable .apk entries"));
+    }
+
+    apk_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let split_apk_names: Vec<String> = apk_entries.iter().map(|(_, n, _)| n.clone()).collect();
+
+    let mut base_meta: Option<PackageMetadata> = None;
+    let mut saw_any_so = false;
+    let mut all_splits_16kb_ok = true;
+    let mut split_icons_archive_fallback: Option<Vec<u8>> = None;
+
+    for (_, _, apk_bytes) in apk_entries {
+        if base_meta.is_none() {
+            if let Ok(meta) = inspect_single_apk(Cursor::new(&apk_bytes), format_label) {
+                if let Some(opt) = meta.supports_16kb_pages {
+                    saw_any_so = true;
+                    if !opt {
+                        all_splits_16kb_ok = false;
+                    }
+                }
+                base_meta = Some(meta);
+                continue;
+            }
+        }
+        if let Ok((split_saw_so, split_ok)) =
+            inspect_split_apk_native_libs(Cursor::new(&apk_bytes), &mut abis)
+        {
+            if split_saw_so {
+                saw_any_so = true;
+            }
+            if !split_ok {
+                all_splits_16kb_ok = false;
+            }
+        }
+        if split_icons_archive_fallback.is_none() {
+            if let Ok(mut z) = ZipArchive::new(Cursor::new(&apk_bytes)) {
+                split_icons_archive_fallback = find_best_fallback_png_in_zip(&mut z);
+            }
+        }
+    }
+
+    let mut meta = base_meta.ok_or_else(|| anyhow!("failed to parse base APK inside bundle"))?;
     meta.split_apk_names = split_apk_names;
     meta.obb_files = obb_files;
     meta.total_uncompressed_bytes = total_bytes;
-    meta.supports_16kb_pages = meta.supports_16kb_pages && splits_16kb_ok;
+    meta.supports_16kb_pages = if saw_any_so {
+        Some(all_splits_16kb_ok)
+    } else {
+        None
+    };
+
     for a in abis {
         if !meta.supported_abis.contains(&a) {
             meta.supported_abis.push(a);
         }
     }
-    if meta.icon_png_b64.is_none() {
-        if let Some(png) = bundle_icon_png {
+    sort_canonical_abis(&mut meta.supported_abis);
+
+    if let Some(png) = bundle_icon_png {
+        meta.icon_png_b64 = Some(base64::engine::general_purpose::STANDARD.encode(png));
+    } else if meta.icon_png_b64.is_none() {
+        if let Some(png) = split_icons_archive_fallback {
             meta.icon_png_b64 = Some(base64::engine::general_purpose::STANDARD.encode(png));
         }
     }
+
     if let Some(json) = xapk_manifest_json {
-        if meta.app_label.is_none() {
-            meta.app_label = json.get("name").and_then(|v| v.as_str()).map(String::from);
+        if meta.app_label.as_deref().unwrap_or("").is_empty()
+            || meta
+                .app_label
+                .as_deref()
+                .map_or(false, |l| l.starts_with("@0x"))
+        {
+            if let Some(name) = json
+                .get("name")
+                .or_else(|| json.get("app_name"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                meta.app_label = Some(name.to_string());
+            }
         }
         if meta.package_name.is_empty() {
-            if let Some(pkg) = json.get("package_name").and_then(|v| v.as_str()) {
+            if let Some(pkg) = json
+                .get("package_name")
+                .or_else(|| json.get("pname"))
+                .and_then(|v| v.as_str())
+            {
                 meta.package_name = pkg.to_string();
             }
         }
+        if meta.version_name.is_none() {
+            meta.version_name = json
+                .get("version_name")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+        }
+        if meta.version_code.is_none() {
+            meta.version_code = json
+                .get("version_code")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+                .map(|n| n as u32);
+        }
+        if meta.min_sdk.is_none() {
+            meta.min_sdk = json
+                .get("min_sdk_version")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+                .map(|n| n as u32);
+        }
+        if meta.target_sdk.is_none() {
+            meta.target_sdk = json
+                .get("target_sdk_version")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+                .map(|n| n as u32);
+        }
     }
+
     Ok(meta)
 }
 
-fn format_sha256_colon_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest
+fn sort_canonical_abis(abis: &mut [String]) {
+    let priority = ["arm64-v8a", "armeabi-v7a", "x86_64", "x86"];
+    abis.sort_by(|a, b| {
+        let pa = priority
+            .iter()
+            .position(|&x| x == a.as_str())
+            .unwrap_or(usize::MAX);
+        let pb = priority
+            .iter()
+            .position(|&x| x == b.as_str())
+            .unwrap_or(usize::MAX);
+        pa.cmp(&pb).then_with(|| a.cmp(b))
+    });
+}
+
+// ==================== Pure Safe Rust RFC 1321 MD5 & SHA-256 Fingerprints ====================
+
+/// Pure safe Rust RFC 1321 MD5 digest (used solely for APK signer certificate fingerprint display,
+/// matching `OpenMeld` package signer MD5 fingerprint formatting with zero extra crate deps).
+pub fn md5_digest(data: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
+        5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            let o = i * 4;
+            *word = u32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
+        }
+
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+fn format_colon_hex(bytes: &[u8]) -> String {
+    bytes
         .iter()
         .map(|b| format!("{b:02X}"))
         .collect::<Vec<_>>()
         .join(":")
+}
+
+fn format_sha256_colon_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    format_colon_hex(&digest)
+}
+
+fn format_md5_colon_hex(bytes: &[u8]) -> String {
+    let digest = md5_digest(bytes);
+    format_colon_hex(&digest)
+}
+
+// ==================== ASN.1 DER/BER X.509 & PKCS#7 Certificate Inspector ====================
+
+fn asn1_read_tlv(data: &[u8], pos: usize) -> Option<(u8, usize, usize, usize)> {
+    let tag = *data.get(pos)?;
+    let mut cur = pos + 1;
+    let first_len = *data.get(cur)?;
+    cur += 1;
+
+    if first_len == 0x80 {
+        // Indefinite BER length: scan for EOC (0x00, 0x00)
+        let content_start = cur;
+        let mut scan = cur;
+        while scan + 1 < data.len() {
+            if data[scan] == 0 && data[scan + 1] == 0 {
+                return Some((tag, content_start, scan - content_start, scan + 2));
+            }
+            if let Some((_, _, _, next)) = asn1_read_tlv(data, scan) {
+                if next > scan {
+                    scan = next;
+                    continue;
+                }
+            }
+            break;
+        }
+        return None;
+    }
+
+    let content_len = if (first_len & 0x80) == 0 {
+        first_len as usize
+    } else {
+        let num_octets = (first_len & 0x7F) as usize;
+        if num_octets == 0 || num_octets > 4 || cur + num_octets > data.len() {
+            return None;
+        }
+        let mut acc = 0usize;
+        for i in 0..num_octets {
+            acc = (acc << 8) | (data[cur + i] as usize);
+        }
+        cur += num_octets;
+        acc
+    };
+
+    let next_pos = cur.checked_add(content_len)?;
+    if next_pos > data.len() {
+        return None;
+    }
+    Some((tag, cur, content_len, next_pos))
+}
+
+/// Extracts raw X.509 DER `Certificate` slices from a PKCS#7 / CMS `SignedData` blob (`META-INF/*.RSA` / `.DSA` / `.EC`).
+pub fn extract_pkcs7_certificates_der(pkcs7_bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut certs = Vec::new();
+    let Some((tag0, c0, l0, _)) = asn1_read_tlv(pkcs7_bytes, 0) else {
+        return certs;
+    };
+    if tag0 != 0x30 {
+        return certs;
+    }
+    let content_info = &pkcs7_bytes[c0..c0 + l0];
+    // ContentInfo ::= SEQUENCE { contentType OID, content [0] EXPLICIT SignedData }
+    let Some((oid_tag, _, _, after_oid)) = asn1_read_tlv(content_info, 0) else {
+        return certs;
+    };
+    if oid_tag != 0x06 {
+        // Might already be a raw X.509 Certificate (version [0] or INTEGER serialNumber)
+        certs.push(pkcs7_bytes.to_vec());
+        return certs;
+    }
+    let Some((ctx0_tag, ctx0_start, ctx0_len, _)) = asn1_read_tlv(content_info, after_oid) else {
+        return certs;
+    };
+    if (ctx0_tag & 0xE0) != 0xA0 {
+        return certs;
+    }
+    let exp0 = &content_info[ctx0_start..ctx0_start + ctx0_len];
+    let Some((sd_tag, sd_start, sd_len, _)) = asn1_read_tlv(exp0, 0) else {
+        return certs;
+    };
+    if sd_tag != 0x30 {
+        return certs;
+    }
+    let signed_data = &exp0[sd_start..sd_start + sd_len];
+    // SignedData ::= SEQUENCE { version INTEGER, digestAlgorithms SET, encapContentInfo SEQUENCE, certificates [0] IMPLICIT OPTIONAL, ... }
+    let mut pos = 0usize;
+    for _ in 0..3 {
+        let Some((_, _, _, next)) = asn1_read_tlv(signed_data, pos) else {
+            return certs;
+        };
+        pos = next;
+    }
+    while pos < signed_data.len() {
+        let Some((tag, c_start, c_len, next)) = asn1_read_tlv(signed_data, pos) else {
+            break;
+        };
+        if tag == 0xA0 {
+            let cert_set = &signed_data[c_start..c_start + c_len];
+            let mut cpos = 0usize;
+            while cpos < cert_set.len() {
+                let Some((ctag, _, _, cnext)) = asn1_read_tlv(cert_set, cpos) else {
+                    break;
+                };
+                if ctag == 0x30 {
+                    certs.push(cert_set[cpos..cnext].to_vec());
+                }
+                cpos = cnext;
+            }
+            break;
+        }
+        pos = next;
+    }
+    certs
+}
+
+/// Parses the X.509 Certificate Subject Distinguished Name (`CN`, `OU`, `O`, `L`, `ST`, `C`) into a human-readable summary.
+pub fn parse_x509_subject_summary(cert_der: &[u8]) -> String {
+    let inner = || -> Option<String> {
+        let (t0, c0, l0, _) = asn1_read_tlv(cert_der, 0)?;
+        if t0 != 0x30 {
+            return None;
+        }
+        let cert_seq = &cert_der[c0..c0 + l0];
+        let (t_tbs, c_tbs, l_tbs, _) = asn1_read_tlv(cert_seq, 0)?;
+        if t_tbs != 0x30 {
+            return None;
+        }
+        let tbs = &cert_seq[c_tbs..c_tbs + l_tbs];
+
+        // TBSCertificate: optional [0] version, serialNumber, signature, issuer, validity, subject
+        let mut pos = 0usize;
+        let (first_tag, _, _, after_first) = asn1_read_tlv(tbs, pos)?;
+        if first_tag == 0xA0 {
+            pos = after_first;
+        }
+        // Skip serialNumber (0), signature (1), issuer (2), validity (3) -> land on subject (4)
+        for _ in 0..4 {
+            let (_, _, _, next) = asn1_read_tlv(tbs, pos)?;
+            pos = next;
+        }
+        let (subj_tag, subj_start, subj_len, _) = asn1_read_tlv(tbs, pos)?;
+        if subj_tag != 0x30 {
+            return None;
+        }
+        let subject_bytes = &tbs[subj_start..subj_start + subj_len];
+
+        let mut parts = Vec::new();
+        let mut cn_only: Option<String> = None;
+        let mut rdn_pos = 0usize;
+        while rdn_pos < subject_bytes.len() {
+            let (set_tag, set_start, set_len, next_rdn) = asn1_read_tlv(subject_bytes, rdn_pos)?;
+            rdn_pos = next_rdn;
+            if set_tag != 0x31 {
+                continue;
+            }
+            let rdn_set = &subject_bytes[set_start..set_start + set_len];
+            let Some((ava_tag, ava_start, ava_len, _)) = asn1_read_tlv(rdn_set, 0) else {
+                continue;
+            };
+            if ava_tag != 0x30 {
+                continue;
+            }
+            let ava = &rdn_set[ava_start..ava_start + ava_len];
+            let Some((oid_tag, oid_start, oid_len, val_pos)) = asn1_read_tlv(ava, 0) else {
+                continue;
+            };
+            if oid_tag != 0x06 {
+                continue;
+            }
+            let oid = &ava[oid_start..oid_start + oid_len];
+            let Some((val_tag, val_start, val_len, _)) = asn1_read_tlv(ava, val_pos) else {
+                continue;
+            };
+            let raw_val = &ava[val_start..val_start + val_len];
+            let val_str = if val_tag == 0x1E {
+                // BMPString (UTF-16BE)
+                let u16s: Vec<u16> = raw_val
+                    .chunks_exact(2)
+                    .map(|b| u16::from_be_bytes([b[0], b[1]]))
+                    .collect();
+                String::from_utf16_lossy(&u16s)
+            } else {
+                String::from_utf8_lossy(raw_val).into_owned()
+            };
+            let val_trimmed = val_str.trim();
+            if val_trimmed.is_empty() {
+                continue;
+            }
+
+            // Standard X.520 attribute OIDs: 2.5.4.x -> [0x55, 0x04, x]
+            let attr_label = match oid {
+                [0x55, 0x04, 0x03] => {
+                    if cn_only.is_none() {
+                        cn_only = Some(val_trimmed.to_string());
+                    }
+                    Some("CN")
+                }
+                [0x55, 0x04, 0x0B] => Some("OU"),
+                [0x55, 0x04, 0x0A] => Some("O"),
+                [0x55, 0x04, 0x07] => Some("L"),
+                [0x55, 0x04, 0x08] => Some("ST"),
+                [0x55, 0x04, 0x06] => Some("C"),
+                _ => None,
+            };
+            if let Some(lbl) = attr_label {
+                parts.push(format!("{lbl}={val_trimmed}"));
+            }
+        }
+
+        if !parts.is_empty() {
+            Some(parts.join(", "))
+        } else {
+            cn_only
+        }
+    };
+
+    inner().unwrap_or_else(|| "Android Package Signer".to_string())
+}
+
+fn build_signer_from_cert_der(scheme: &str, cert_der: &[u8]) -> PackageSignerInfo {
+    PackageSignerInfo {
+        scheme: scheme.to_string(),
+        subject_summary: parse_x509_subject_summary(cert_der),
+        sha256_fingerprint: format_sha256_colon_hex(cert_der),
+        md5_fingerprint: format_md5_colon_hex(cert_der),
+    }
 }
 
 fn read_len_prefixed_slice(data: &[u8], offset: &mut usize) -> Option<Vec<u8>> {
@@ -353,18 +850,25 @@ fn read_len_prefixed_slice(data: &[u8], offset: &mut usize) -> Option<Vec<u8>> {
     Some(slice.to_vec())
 }
 
-/// Extracts the X.509 signer SHA-256 fingerprint from APK Signature Scheme v2 / v3 / v3.1
+/// Extracts X.509 signers (Subject DN, SHA-256, MD5, and scheme label) from APK Signature Scheme v2 / v3 / v3.1
 /// (`"APK Sig Block 42"`) if present before the ZIP Central Directory.
-fn extract_v2_v3_signing_block_sha256<R: Read + Seek>(mut reader: R) -> Option<String> {
-    let file_len = reader.seek(SeekFrom::End(0)).ok()?;
+fn extract_v2_v3_signers<R: Read + Seek>(mut reader: R) -> Vec<PackageSignerInfo> {
+    let mut out = Vec::new();
+    let Some(file_len) = reader.seek(SeekFrom::End(0)).ok() else {
+        return out;
+    };
     if file_len < 54 {
-        return None;
+        return out;
     }
     let tail_len = file_len.min(65557) as usize;
     let tail_start = file_len - (tail_len as u64);
-    reader.seek(SeekFrom::Start(tail_start)).ok()?;
+    if reader.seek(SeekFrom::Start(tail_start)).is_err() {
+        return out;
+    }
     let mut tail = vec![0u8; tail_len];
-    reader.read_exact(&mut tail).ok()?;
+    if reader.read_exact(&mut tail).is_err() {
+        return out;
+    }
 
     let mut cd_offset_u64 = None;
     for i in (0..=tail.len().saturating_sub(22)).rev() {
@@ -376,144 +880,734 @@ fn extract_v2_v3_signing_block_sha256<R: Read + Seek>(mut reader: R) -> Option<S
             }
         }
     }
-    let cd_offset = cd_offset_u64?;
+    let Some(cd_offset) = cd_offset_u64 else {
+        return out;
+    };
     if cd_offset < 32 || cd_offset > file_len {
-        return None;
+        return out;
     }
 
-    reader.seek(SeekFrom::Start(cd_offset - 24)).ok()?;
-    let mut footer = [0u8; 24];
-    reader.read_exact(&mut footer).ok()?;
-    if &footer[8..24] != b"APK Sig Block 42" {
-        return None;
+    if reader.seek(SeekFrom::Start(cd_offset - 24)).is_err() {
+        return out;
     }
-    let block_size = u64::from_le_bytes(footer[0..8].try_into().ok()?);
+    let mut footer = [0u8; 24];
+    if reader.read_exact(&mut footer).is_err() || &footer[8..24] != b"APK Sig Block 42" {
+        return out;
+    }
+    let Ok(footer_sz_bytes) = footer[0..8].try_into() else {
+        return out;
+    };
+    let block_size = u64::from_le_bytes(footer_sz_bytes);
     if !(24..=16 * 1024 * 1024).contains(&block_size) || cd_offset < block_size + 8 {
-        return None;
+        return out;
     }
     let block_start = cd_offset - block_size - 8;
-    reader.seek(SeekFrom::Start(block_start)).ok()?;
+    if reader.seek(SeekFrom::Start(block_start)).is_err() {
+        return out;
+    }
     let total_read = (block_size as usize) + 8;
     let mut block = vec![0u8; total_read];
-    reader.read_exact(&mut block).ok()?;
-    let head_size = u64::from_le_bytes(block[0..8].try_into().ok()?);
-    if head_size != block_size {
-        return None;
+    if reader.read_exact(&mut block).is_err() {
+        return out;
+    }
+    let Ok(head_sz_bytes) = block[0..8].try_into() else {
+        return out;
+    };
+    if u64::from_le_bytes(head_sz_bytes) != block_size {
+        return out;
     }
 
     let pairs_end = block.len().saturating_sub(24);
     let mut pos = 8usize;
+    let mut seen_sha = HashSet::new();
+
+    // Collect scheme blocks, prioritizing highest scheme (v3.1 > v3 > v2)
+    let mut scheme_blocks: Vec<(u8, &'static str, &[u8])> = Vec::new();
     while pos + 12 <= pairs_end {
-        let pair_len = u64::from_le_bytes(block[pos..pos + 8].try_into().ok()?) as usize;
+        let Ok(plen_bytes) = block[pos..pos + 8].try_into() else {
+            break;
+        };
+        let pair_len = u64::from_le_bytes(plen_bytes) as usize;
         pos += 8;
         if pair_len < 4 || pos + pair_len > pairs_end {
             break;
         }
-        let scheme_id = read_u32_le(&block, pos)?;
-        // APK Signature Scheme v2 (0x7109871a), v3 (0xf05368c0), v3.1 (0x1b93ad61)
-        if matches!(scheme_id, 0x7109_871A | 0xF053_68C0 | 0x1B93_AD61) {
-            let value = &block[pos + 4..pos + pair_len];
-            let mut v_off = 0usize;
-            if let Some(signers) = read_len_prefixed_slice(value, &mut v_off) {
-                let mut s_off = 0usize;
-                if let Some(first_signer) = read_len_prefixed_slice(&signers, &mut s_off) {
-                    let mut fs_off = 0usize;
-                    if let Some(signed_data) = read_len_prefixed_slice(&first_signer, &mut fs_off) {
-                        let mut sd_off = 0usize;
-                        // Skip digests prefix, then read certificates sequence
-                        if read_len_prefixed_slice(&signed_data, &mut sd_off).is_some() {
-                            if let Some(certs) = read_len_prefixed_slice(&signed_data, &mut sd_off)
-                            {
-                                let mut c_off = 0usize;
-                                if let Some(first_cert_der) =
-                                    read_len_prefixed_slice(&certs, &mut c_off)
-                                {
-                                    if !first_cert_der.is_empty() {
-                                        return Some(format_sha256_colon_hex(&first_cert_der));
-                                    }
-                                }
-                            }
+        if let Some(scheme_id) = read_u32_le(&block, pos) {
+            let tag = match scheme_id {
+                0x1B93_AD61 => Some((0u8, "v3.1")),
+                0xF053_68C0 => Some((1u8, "v3")),
+                0x7109_871A => Some((2u8, "v2")),
+                _ => None,
+            };
+            if let Some((prio, label)) = tag {
+                scheme_blocks.push((prio, label, &block[pos + 4..pos + pair_len]));
+            }
+        }
+        pos += pair_len;
+    }
+
+    scheme_blocks.sort_by_key(|(prio, _, _)| *prio);
+    for (_, scheme_label, value) in scheme_blocks {
+        let mut v_off = 0usize;
+        if let Some(signers) = read_len_prefixed_slice(value, &mut v_off) {
+            let mut s_off = 0usize;
+            while s_off < signers.len() {
+                let Some(signer) = read_len_prefixed_slice(&signers, &mut s_off) else {
+                    break;
+                };
+                let mut fs_off = 0usize;
+                let Some(signed_data) = read_len_prefixed_slice(&signer, &mut fs_off) else {
+                    continue;
+                };
+                let mut sd_off = 0usize;
+                // Skip digests sequence, then read certificates sequence
+                if read_len_prefixed_slice(&signed_data, &mut sd_off).is_none() {
+                    continue;
+                }
+                let Some(certs) = read_len_prefixed_slice(&signed_data, &mut sd_off) else {
+                    continue;
+                };
+                let mut c_off = 0usize;
+                while c_off < certs.len() {
+                    let Some(cert_der) = read_len_prefixed_slice(&certs, &mut c_off) else {
+                        break;
+                    };
+                    if !cert_der.is_empty() {
+                        let info = build_signer_from_cert_der(scheme_label, &cert_der);
+                        if seen_sha.insert(info.sha256_fingerprint.clone()) {
+                            out.push(info);
                         }
                     }
                 }
             }
         }
-        pos += pair_len;
     }
+
+    out
+}
+
+// ==================== PNG Validation, Adaptive/Vector Icon Rendering & Resources.arsc ====================
+
+fn png_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = if (crc & 1) != 0 { 0xEDB8_8320 } else { 0 };
+            crc = (crc >> 1) ^ mask;
+        }
+    }
+    !crc
+}
+
+fn validate_png_bytes(bytes: &[u8]) -> bool {
+    const PNG_SIG: &[u8; 8] = &[137, 80, 78, 71, 13, 10, 26, 10];
+    bytes.len() >= 33 && &bytes[0..8] == PNG_SIG && &bytes[12..16] == b"IHDR"
+}
+
+fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    if rgba.len() != w * h * 4 {
+        return Vec::new();
+    }
+
+    // Raw PNG scanlines: filter_byte(0) + w * 4 RGBA bytes
+    let mut raw = Vec::with_capacity(h * (1 + w * 4));
+    for y in 0..h {
+        raw.push(0);
+        let row_start = y * w * 4;
+        raw.extend_from_slice(&rgba[row_start..row_start + w * 4]);
+    }
+
+    // Valid zlib stream using uncompressed DEFLATE stored blocks (zero external crate needed!)
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.push(0x78);
+    zlib.push(0x01);
+
+    let chunks: Vec<&[u8]> = if raw.is_empty() {
+        vec![&[]]
+    } else {
+        raw.chunks(65535).collect()
+    };
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        zlib.push(if is_last { 0x01 } else { 0x00 });
+        let len = chunk.len() as u16;
+        let nlen = !len;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&nlen.to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+
+    // Adler-32 checksum (Big-Endian)
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in &raw {
+        s1 = (s1 + (b as u32)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    let adler = (s2 << 16) | s1;
+    zlib.extend_from_slice(&adler.to_be_bytes());
+
+    let mut out = Vec::with_capacity(zlib.len() + 64);
+    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let write_chunk = |out: &mut Vec<u8>, chunk_type: &[u8; 4], payload: &[u8]| {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        let crc_start = out.len();
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(payload);
+        let crc = png_crc32(&out[crc_start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    };
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // 8-bit depth
+    ihdr[9] = 6; // RGBA color type
+    write_chunk(&mut out, b"IHDR", &ihdr);
+    write_chunk(&mut out, b"IDAT", &zlib);
+    write_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn render_solid_color_icon_png(argb: u32) -> Vec<u8> {
+    const DIM: usize = 64;
+    let a = ((argb >> 24) & 0xFF) as u8;
+    let r = ((argb >> 16) & 0xFF) as u8;
+    let g = ((argb >> 8) & 0xFF) as u8;
+    let b = (argb & 0xFF) as u8;
+    let mut pixels = vec![0u8; DIM * DIM * 4];
+    for px in pixels.chunks_exact_mut(4) {
+        px[0] = r;
+        px[1] = g;
+        px[2] = b;
+        px[3] = if a == 0 { 0xFF } else { a };
+    }
+    encode_rgba_png(DIM as u32, DIM as u32, &pixels)
+}
+
+#[derive(Debug, Clone)]
+pub struct AndroidAttrValue {
+    pub data_type: u8,
+    pub data: u32,
+    pub text: Option<String>,
+}
+
+impl AndroidAttrValue {
+    pub fn display_string(&self) -> Option<String> {
+        match self.data_type {
+            0x00 => self.text.clone(),
+            0x01 | 0x07 => Some(format!("@0x{:08x}", self.data)),
+            0x03 => self.text.clone(),
+            0x04 => Some(f32::from_bits(self.data).to_string()),
+            0x12 => Some(if self.data == 0 { "false" } else { "true" }.to_string()),
+            0x1C..=0x1F => Some(format!("#{:08x}", self.data)),
+            _ => self
+                .text
+                .clone()
+                .or_else(|| Some((self.data as i32).to_string())),
+        }
+    }
+
+    pub fn as_u32(&self) -> Option<u32> {
+        match self.data_type {
+            0x10..=0x12 => Some(self.data),
+            0x03 => self.text.as_deref()?.parse::<u32>().ok(),
+            _ => Some(self.data),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AndroidXmlNode {
+    pub name: String,
+    pub attrs: HashMap<String, AndroidAttrValue>,
+}
+
+#[derive(Default)]
+pub struct AndroidResourceTable {
+    entries: HashMap<u32, (AndroidAttrValue, i32, i32)>, // res_id -> (value, locale_score, density_score)
+}
+
+impl AndroidResourceTable {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 12 || read_u16_le(bytes, 0) != Some(0x0002) {
+            return Err(anyhow!("invalid resources.arsc header"));
+        }
+        let top_header = read_u16_le(bytes, 2).unwrap_or(12) as usize;
+        let top_size = (read_u32_le(bytes, 4).unwrap_or(bytes.len() as u32) as usize).min(bytes.len());
+
+        let mut global_strings: Vec<String> = Vec::new();
+        let mut table = Self::default();
+        let mut pos = top_header;
+
+        while pos + 8 <= top_size {
+            let ctype = read_u16_le(bytes, pos).unwrap_or(0);
+            let cheader = read_u16_le(bytes, pos + 2).unwrap_or(8) as usize;
+            let csize = read_u32_le(bytes, pos + 4).unwrap_or(0) as usize;
+            if cheader < 8 || csize < cheader || pos + csize > top_size {
+                break;
+            }
+            let cend = pos + csize;
+
+            match ctype {
+                0x0001 => {
+                    global_strings = parse_res_string_pool(&bytes[pos..cend]);
+                }
+                0x0200 => {
+                    // RES_TABLE_PACKAGE_TYPE
+                    let pkg_id = read_u32_le(bytes, pos + 8).unwrap_or(0x7F);
+                    let type_id_offset = if cheader >= 288 {
+                        read_u32_le(bytes, pos + 284).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let mut sub = pos + cheader;
+                    while sub + 8 <= cend {
+                        let stype = read_u16_le(bytes, sub).unwrap_or(0);
+                        let sheader = read_u16_le(bytes, sub + 2).unwrap_or(8) as usize;
+                        let ssize = read_u32_le(bytes, sub + 4).unwrap_or(0) as usize;
+                        if sheader < 8 || ssize < sheader || sub + ssize > cend {
+                            break;
+                        }
+                        if stype == 0x0201 {
+                            table.read_type_chunk(
+                                bytes,
+                                sub,
+                                sheader,
+                                sub + ssize,
+                                pkg_id,
+                                type_id_offset,
+                                &global_strings,
+                            );
+                        }
+                        sub += ssize;
+                    }
+                }
+                _ => {}
+            }
+            pos = cend;
+        }
+
+        Ok(table)
+    }
+
+    fn read_type_chunk(
+        &mut self,
+        bytes: &[u8],
+        pos: usize,
+        header: usize,
+        end: usize,
+        pkg_id: u32,
+        type_id_offset: u32,
+        strings: &[String],
+    ) {
+        if header < 24 || pos + header > end {
+            return;
+        }
+        let raw_type_id = bytes.get(pos + 8).copied().unwrap_or(0) as u32;
+        let type_id = raw_type_id + type_id_offset;
+        let flags = bytes.get(pos + 9).copied().unwrap_or(0);
+        let entry_count = read_u32_le(bytes, pos + 12).unwrap_or(0) as usize;
+        let entries_rel = read_u32_le(bytes, pos + 16).unwrap_or(0) as usize;
+        let Some(entries_start) = pos.checked_add(entries_rel) else {
+            return;
+        };
+        let config_size = read_u32_le(bytes, pos + 20).unwrap_or(0) as usize;
+        if config_size < 16 || entries_start > end {
+            return;
+        }
+
+        let locale_score = compute_arsc_locale_score(bytes, pos + 20, config_size);
+        let raw_density = if config_size >= 16 {
+            read_u16_le(bytes, pos + 34).unwrap_or(0)
+        } else {
+            0
+        };
+        let density_score: i32 = match raw_density {
+            0 => 160,
+            0xFFFF => 2,
+            other => other as i32,
+        };
+
+        let offset_stride = if (flags & 0x02) != 0 && (flags & 0x01) == 0 {
+            2usize
+        } else {
+            4usize
+        };
+        let max_entries = entries_start.saturating_sub(pos + header) / offset_stride;
+        let count = entry_count.min(max_entries);
+
+        for i in 0..count {
+            let off_pos = pos + header + i * offset_stride;
+            let (entry_idx, rel_byte_off) = if (flags & 0x01) != 0 {
+                // FLAG_SPARSE: (idx: u16, offset_div4: u16)
+                let Some(idx) = read_u16_le(bytes, off_pos) else {
+                    continue;
+                };
+                let Some(div4) = read_u16_le(bytes, off_pos + 2) else {
+                    continue;
+                };
+                (idx as u32, (div4 as usize) * 4)
+            } else if (flags & 0x02) != 0 {
+                // FLAG_OFFSET16
+                let Some(off16) = read_u16_le(bytes, off_pos) else {
+                    continue;
+                };
+                if off16 == 0xFFFF {
+                    continue;
+                }
+                (i as u32, (off16 as usize) * 4)
+            } else {
+                let Some(off32) = read_u32_le(bytes, off_pos) else {
+                    continue;
+                };
+                if off32 == 0xFFFF_FFFF {
+                    continue;
+                }
+                (i as u32, off32 as usize)
+            };
+
+            let Some(entry_pos) = entries_start.checked_add(rel_byte_off) else {
+                continue;
+            };
+            if entry_pos + 8 > end {
+                continue;
+            }
+            let entry_flags = read_u16_le(bytes, entry_pos + 2).unwrap_or(0);
+            if (entry_flags & 0x01) != 0 {
+                // FLAG_COMPLEX (bag/style/map)
+                continue;
+            }
+
+            let (val_type, val_data) = if (entry_flags & 0x08) != 0 {
+                // FLAG_COMPACT
+                let dt = (entry_flags >> 8) as u8;
+                let dv = read_u32_le(bytes, entry_pos + 4).unwrap_or(0);
+                (dt, dv)
+            } else {
+                let entry_hdr_sz = read_u16_le(bytes, entry_pos).unwrap_or(8) as usize;
+                let Some(vpos) = entry_pos.checked_add(entry_hdr_sz) else {
+                    continue;
+                };
+                if vpos + 8 > end {
+                    continue;
+                }
+                let dt = bytes.get(vpos + 3).copied().unwrap_or(0);
+                let dv = read_u32_le(bytes, vpos + 4).unwrap_or(0);
+                (dt, dv)
+            };
+
+            let text = if val_type == 0x03 {
+                strings.get(val_data as usize).cloned()
+            } else {
+                None
+            };
+            let res_id = (pkg_id << 24) | ((type_id & 0xFF) << 16) | (entry_idx & 0xFFFF);
+            let should_replace = match self.entries.get(&res_id) {
+                None => true,
+                Some((_, prev_loc, prev_den)) => {
+                    locale_score > *prev_loc
+                        || (locale_score == *prev_loc && density_score >= *prev_den)
+                }
+            };
+            if should_replace {
+                self.entries.insert(
+                    res_id,
+                    (
+                        AndroidAttrValue {
+                            data_type: val_type,
+                            data: val_data,
+                            text,
+                        },
+                        locale_score,
+                        density_score,
+                    ),
+                );
+            }
+        }
+    }
+
+    pub fn resolve(&self, value: &AndroidAttrValue) -> AndroidAttrValue {
+        let mut cur = value.clone();
+        let mut visited = HashSet::new();
+        while matches!(cur.data_type, 0x01 | 0x07) {
+            if !visited.insert(cur.data) || visited.len() > 16 {
+                break;
+            }
+            if let Some((next_val, _, _)) = self.entries.get(&cur.data) {
+                cur = next_val.clone();
+            } else {
+                break;
+            }
+        }
+        cur
+    }
+}
+
+fn unpack_arsc_lang_or_region(b0: u8, b1: u8, base: u8) -> String {
+    if b0 == 0 {
+        return String::new();
+    }
+    if (b0 & 0x80) == 0 {
+        let mut s = String::with_capacity(2);
+        s.push(b0 as char);
+        if b1 != 0 {
+            s.push(b1 as char);
+        }
+        s
+    } else {
+        let c0 = (base + (b1 & 0x1F)) as char;
+        let c1 = (base + (((b1 & 0xE0) >> 5) | ((b0 & 0x03) << 3))) as char;
+        let c2 = (base + ((b0 & 0x7C) >> 2)) as char;
+        format!("{c0}{c1}{c2}")
+    }
+}
+
+fn compute_arsc_locale_score(bytes: &[u8], config_pos: usize, config_size: usize) -> i32 {
+    if config_pos + 12 > bytes.len() || config_size < 12 {
+        return 5;
+    }
+    let lang = unpack_arsc_lang_or_region(bytes[config_pos + 8], bytes[config_pos + 9], b'a')
+        .to_ascii_lowercase();
+    if lang.is_empty() {
+        return 10; // Default invariant resource config
+    }
+    let region = unpack_arsc_lang_or_region(bytes[config_pos + 10], bytes[config_pos + 11], b'0')
+        .to_ascii_uppercase();
+    match (lang.as_str(), region.as_str()) {
+        ("zh", "CN" | "") => 30,
+        ("zh", _) => 22,
+        ("en", "US" | "") => 18,
+        ("en", _) => 15,
+        _ => 1, // Keep non-preferred locales only if no invariant/zh/en entry exists
+    }
+}
+
+fn resolve_package_icon_png<R: Read + Seek>(
+    icon_attr: Option<&AndroidAttrValue>,
+    round_icon_attr: Option<&AndroidAttrValue>,
+    zip: &mut ZipArchive<R>,
+    resources: Option<&AndroidResourceTable>,
+) -> Option<Vec<u8>> {
+    for candidate in [icon_attr, round_icon_attr].into_iter().flatten() {
+        let mut visited = HashSet::new();
+        if let Some(png) = resolve_drawable_value_to_png(candidate, zip, resources, &mut visited) {
+            return Some(png);
+        }
+    }
+    find_best_fallback_png_in_zip(zip)
+}
+
+fn resolve_drawable_value_to_png<R: Read + Seek>(
+    val: &AndroidAttrValue,
+    zip: &mut ZipArchive<R>,
+    resources: Option<&AndroidResourceTable>,
+    visited: &mut HashSet<String>,
+) -> Option<Vec<u8>> {
+    let resolved = match resources {
+        Some(res) => res.resolve(val),
+        None => val.clone(),
+    };
+
+    if (0x1C..=0x1F).contains(&resolved.data_type) {
+        let png = render_solid_color_icon_png(resolved.data);
+        return if png.is_empty() { None } else { Some(png) };
+    }
+
+    let path = resolved.text.as_deref()?;
+    if path.is_empty() || visited.len() >= 24 || !visited.insert(path.to_string()) {
+        return None;
+    }
+
+    let mut file_bytes = Vec::new();
+    {
+        let mut entry = zip.by_name(path).ok()?;
+        if entry.size() > 4 * 1024 * 1024 {
+            return None;
+        }
+        entry.read_to_end(&mut file_bytes).ok()?;
+    }
+
+    if !path.to_ascii_lowercase().ends_with(".xml") {
+        if validate_png_bytes(&file_bytes) {
+            return Some(file_bytes);
+        }
+        return None;
+    }
+
+    // Parse binary AXML drawable (<adaptive-icon>, <layer-list>, <selector>, or <vector>)
+    let nodes = parse_axml_nodes(&file_bytes).ok()?;
+    let is_adaptive = nodes.iter().any(|n| n.name == "adaptive-icon");
+    let tag_order: &[&str] = if is_adaptive {
+        &["foreground", "background", "monochrome"]
+    } else {
+        &["item"]
+    };
+
+    for &tag in tag_order {
+        for node in nodes.iter().filter(|n| n.name == tag) {
+            if let Some(drawable_attr) = node.attrs.get("drawable") {
+                if let Some(png) =
+                    resolve_drawable_value_to_png(drawable_attr, zip, resources, visited)
+                {
+                    return Some(png);
+                }
+            }
+        }
+    }
+
+    // Vector drawable fallback: extract first <path fillColor="#..."> color swatch icon
+    if nodes.iter().any(|n| n.name == "vector") {
+        for node in nodes.iter().filter(|n| n.name == "path") {
+            if let Some(fc) = node.attrs.get("fillColor") {
+                let fc_res = resources.map(|r| r.resolve(fc)).unwrap_or_else(|| fc.clone());
+                if (0x1C..=0x1F).contains(&fc_res.data_type) && (fc_res.data >> 24) != 0 {
+                    let png = render_solid_color_icon_png(fc_res.data);
+                    if !png.is_empty() {
+                        return Some(png);
+                    }
+                }
+            }
+        }
+    }
+
     None
+}
+
+fn find_best_fallback_png_in_zip<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Option<Vec<u8>> {
+    let mut best_icon: Option<(usize, Vec<u8>)> = None;
+    for i in 0..zip.len() {
+        let Ok(mut entry) = zip.by_index(i) else {
+            continue;
+        };
+        let lower = entry.name().to_ascii_lowercase();
+        if (lower.contains("ic_launcher") || lower.contains("app_icon") || lower.ends_with("/icon.png"))
+            && !lower.contains("_background")
+            && lower.ends_with(".png")
+        {
+            let sz = entry.size() as usize;
+            if sz > 64
+                && sz < 2 * 1024 * 1024
+                && best_icon.as_ref().map_or(true, |(prev, _)| sz > *prev)
+            {
+                let mut buf = Vec::with_capacity(sz);
+                if entry.read_to_end(&mut buf).is_ok() && validate_png_bytes(&buf) {
+                    best_icon = Some((sz, buf));
+                }
+            }
+        }
+    }
+    best_icon.map(|(_, b)| b)
 }
 
 pub fn inspect_single_apk<R: Read + Seek>(
     mut reader: R,
     format_label: &str,
 ) -> Result<PackageMetadata> {
-    let mut sig_sha256 = extract_v2_v3_signing_block_sha256(&mut reader);
+    let mut signers = extract_v2_v3_signers(&mut reader);
     reader.seek(SeekFrom::Start(0))?;
 
     let mut zip = ZipArchive::new(reader).context("invalid APK zip structure")?;
     let mut abis = BTreeSet::new();
-    let mut supports_16kb_pages = true;
-    let mut best_icon: Option<(usize, Vec<u8>)> = None;
+    let mut saw_any_so = false;
+    let mut all_so_16kb_aligned = true;
     let mut manifest_bytes = None;
+    let mut arsc_bytes = None;
+    let mut v1_cert_blobs = Vec::new();
     let mut total_bytes = 0u64;
 
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
         total_bytes += entry.size();
-        let name = entry.name().to_string();
+        let name = entry.name().replace('\\', "/");
         if name == "AndroidManifest.xml" {
             let mut buf = Vec::with_capacity(entry.size() as usize);
             entry.read_to_end(&mut buf)?;
             manifest_bytes = Some(buf);
+        } else if name == "resources.arsc" && entry.size() <= 64 * 1024 * 1024 {
+            let mut buf = Vec::with_capacity(entry.size() as usize);
+            if entry.read_to_end(&mut buf).is_ok() {
+                arsc_bytes = Some(buf);
+            }
         } else if let Some(rest) = name.strip_prefix("lib/") {
             if let Some((abi, file_rest)) = rest.split_once('/') {
                 abis.insert(abi.to_string());
-                if file_rest.ends_with(".so") && (abi == "arm64-v8a" || abi == "x86_64") {
-                    let prefix = read_so_prefix_for_elf_headers(&mut entry)?;
-                    if !check_elf64_16kb_page_alignment(&prefix) {
-                        supports_16kb_pages = false;
+                if file_rest.ends_with(".so") {
+                    saw_any_so = true;
+                    if abi == "arm64-v8a" || abi == "x86_64" {
+                        let prefix = read_so_prefix_for_elf_headers(&mut entry)?;
+                        if !check_elf64_16kb_page_alignment(&prefix) {
+                            all_so_16kb_aligned = false;
+                        }
                     }
                 }
             }
-        } else if sig_sha256.is_none()
-            && name.starts_with("META-INF/")
-            && (name.ends_with(".RSA") || name.ends_with(".DSA") || name.ends_with(".EC"))
-        {
-            let mut cert = Vec::new();
-            entry.read_to_end(&mut cert)?;
-            sig_sha256 = Some(format_sha256_colon_hex(&cert));
-        } else if (name.contains("ic_launcher") || name.contains("app_icon"))
-            && name.ends_with(".png")
-        {
-            let sz = entry.size() as usize;
-            if sz > 0
-                && sz < 512 * 1024
-                && best_icon.as_ref().map_or(true, |(prev, _)| sz > *prev)
+        } else if signers.is_empty() {
+            let upper = name.to_ascii_uppercase();
+            if upper.starts_with("META-INF/")
+                && (upper.ends_with(".RSA") || upper.ends_with(".DSA") || upper.ends_with(".EC"))
+                && entry.size() <= 2 * 1024 * 1024
             {
-                let mut png = Vec::with_capacity(sz);
-                entry.read_to_end(&mut png)?;
-                best_icon = Some((sz, png));
+                let mut blob = Vec::with_capacity(entry.size() as usize);
+                if entry.read_to_end(&mut blob).is_ok() && !blob.is_empty() {
+                    v1_cert_blobs.push(blob);
+                }
             }
         }
     }
 
-    let manifest = manifest_bytes.ok_or_else(|| anyhow!("AndroidManifest.xml missing in APK"))?;
-    let parsed = parse_binary_axml(&manifest)?;
+    if signers.is_empty() {
+        let mut seen = HashSet::new();
+        for blob in v1_cert_blobs {
+            let extracted = extract_pkcs7_certificates_der(&blob);
+            if extracted.is_empty() {
+                let info = build_signer_from_cert_der("v1", &blob);
+                if seen.insert(info.sha256_fingerprint.clone()) {
+                    signers.push(info);
+                }
+            } else {
+                for cert_der in extracted {
+                    let info = build_signer_from_cert_der("v1", &cert_der);
+                    if seen.insert(info.sha256_fingerprint.clone()) {
+                        signers.push(info);
+                    }
+                }
+            }
+        }
+    }
 
-    // Sort ABIs following canonical priority order: arm64-v8a, armeabi-v7a, x86_64, x86
-    let priority = ["arm64-v8a", "armeabi-v7a", "x86_64", "x86"];
+    let resources = arsc_bytes
+        .as_deref()
+        .and_then(|b| AndroidResourceTable::parse(b).ok());
+
+    let manifest = manifest_bytes.ok_or_else(|| anyhow!("AndroidManifest.xml missing in APK"))?;
+    let parsed = parse_binary_axml_with_resources(&manifest, resources.as_ref())?;
+
+    let icon_png = resolve_package_icon_png(
+        parsed.icon_attr.as_ref(),
+        parsed.round_icon_attr.as_ref(),
+        &mut zip,
+        resources.as_ref(),
+    );
+
     let mut sorted_abis: Vec<String> = abis.into_iter().collect();
-    sorted_abis.sort_by(|a, b| {
-        let pa = priority
-            .iter()
-            .position(|&x| x == a.as_str())
-            .unwrap_or(usize::MAX);
-        let pb = priority
-            .iter()
-            .position(|&x| x == b.as_str())
-            .unwrap_or(usize::MAX);
-        pa.cmp(&pb).then_with(|| a.cmp(b))
-    });
+    sort_canonical_abis(&mut sorted_abis);
+
+    let primary_signer = signers.first();
+    let sig_sha256 = primary_signer.map(|s| s.sha256_fingerprint.clone());
+    let sig_md5 = primary_signer.map(|s| s.md5_fingerprint.clone());
+    let sig_subj = primary_signer.map(|s| s.subject_summary.clone());
+    let sig_scheme = primary_signer.map(|s| s.scheme.clone());
+
+    let supports_16kb_pages = if saw_any_so {
+        Some(all_so_16kb_aligned)
+    } else {
+        None
+    };
 
     Ok(PackageMetadata {
         container_format: format_label.to_string(),
@@ -530,25 +1624,35 @@ pub fn inspect_single_apk<R: Read + Seek>(
             .into_iter()
             .map(classify_permission)
             .collect(),
-        split_apk_names: vec!["base.apk".to_string()],
+        split_apk_names: vec![parsed
+            .split_name
+            .map(|s| format!("split_{s}.apk"))
+            .unwrap_or_else(|| "base.apk".to_string())],
         obb_files: Vec::new(),
         sha256_fingerprint: sig_sha256.clone(),
         signature_sha256: sig_sha256,
-        icon_png_b64: best_icon
-            .map(|(_, bytes)| base64::engine::general_purpose::STANDARD.encode(bytes)),
+        md5_fingerprint: sig_md5,
+        signer_subject: sig_subj,
+        signature_scheme: sig_scheme,
+        signers,
+        icon_png_b64: icon_png
+            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
         total_uncompressed_bytes: total_bytes,
     })
 }
 
 #[derive(Default)]
 pub struct AxmlParsed {
-    package_name: String,
-    app_label: Option<String>,
-    version_name: Option<String>,
-    version_code: Option<u32>,
-    min_sdk: Option<u32>,
-    target_sdk: Option<u32>,
-    permissions: BTreeSet<String>,
+    pub package_name: String,
+    pub split_name: Option<String>,
+    pub app_label: Option<String>,
+    pub version_name: Option<String>,
+    pub version_code: Option<u32>,
+    pub min_sdk: Option<u32>,
+    pub target_sdk: Option<u32>,
+    pub permissions: BTreeSet<String>,
+    pub icon_attr: Option<AndroidAttrValue>,
+    pub round_icon_attr: Option<AndroidAttrValue>,
 }
 
 fn read_u16_le(data: &[u8], off: usize) -> Option<u16> {
@@ -561,52 +1665,98 @@ fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-/// Parses compiled Android Binary XML (`RES_XML_TYPE = 0x0003`) string pool & start-element chunks.
-pub fn parse_binary_axml(data: &[u8]) -> Result<AxmlParsed> {
+fn framework_attr_name(res_id: u32) -> Option<&'static str> {
+    match res_id {
+        0x0101_0001 => Some("label"),
+        0x0101_0002 => Some("icon"),
+        0x0101_0003 => Some("name"),
+        0x0101_021B => Some("versionCode"),
+        0x0101_021C => Some("versionName"),
+        0x0101_020C => Some("minSdkVersion"),
+        0x0101_0270 => Some("targetSdkVersion"),
+        0x0101_052C => Some("roundIcon"),
+        0x0101_0199 => Some("drawable"),
+        0x0101_0402 => Some("viewportWidth"),
+        0x0101_0403 => Some("viewportHeight"),
+        0x0101_0404 => Some("fillColor"),
+        0x0101_0405 => Some("pathData"),
+        0x0101_04CC => Some("fillAlpha"),
+        _ => None,
+    }
+}
+
+fn parse_res_string_pool(chunk: &[u8]) -> Vec<String> {
+    let chunk_header_size = read_u16_le(chunk, 2).unwrap_or(8) as usize;
+    let chunk_size = chunk.len();
+    let string_count = read_u32_le(chunk, 8).unwrap_or(0) as usize;
+    let flags = read_u32_le(chunk, 16).unwrap_or(0);
+    let strings_start = read_u32_le(chunk, 20).unwrap_or(0) as usize;
+    let is_utf8 = (flags & (1 << 8)) != 0;
+    let offsets_base = chunk_header_size;
+    let pool_base = strings_start;
+
+    let max_count = chunk_size.saturating_sub(offsets_base) / 4;
+    let count = string_count.min(max_count);
+    let mut strings = Vec::with_capacity(count);
+
+    for idx in 0..count {
+        let Some(rel) = read_u32_le(chunk, offsets_base + idx * 4) else {
+            break;
+        };
+        let Some(str_pos) = pool_base.checked_add(rel as usize) else {
+            strings.push(String::new());
+            continue;
+        };
+        if str_pos >= chunk_size {
+            strings.push(String::new());
+            continue;
+        }
+        let s = if is_utf8 {
+            decode_axml_utf8(&chunk[str_pos..chunk_size])
+        } else {
+            decode_axml_utf16(&chunk[str_pos..chunk_size])
+        };
+        strings.push(s);
+    }
+    strings
+}
+
+pub fn parse_axml_nodes(data: &[u8]) -> Result<Vec<AndroidXmlNode>> {
     let magic = read_u16_le(data, 0).ok_or_else(|| anyhow!("truncated AXML"))?;
     if magic != 0x0003 {
         return Err(anyhow!(
-            "not a binary AndroidManifest.xml (type=0x{magic:04X})"
+            "not a binary Android XML chunk (type=0x{magic:04X})"
         ));
     }
     let header_size = read_u16_le(data, 2).unwrap_or(8) as usize;
+    let file_size = (read_u32_le(data, 4).unwrap_or(data.len() as u32) as usize).min(data.len());
     let mut pos = header_size;
     let mut strings: Vec<String> = Vec::new();
-    let mut out = AxmlParsed::default();
+    let mut res_map: Vec<u32> = Vec::new();
+    let mut nodes: Vec<AndroidXmlNode> = Vec::new();
 
-    while pos + 8 <= data.len() {
+    while pos + 8 <= file_size {
         let chunk_type = read_u16_le(data, pos).unwrap_or(0);
         let chunk_header_size = read_u16_le(data, pos + 2).unwrap_or(8) as usize;
         let chunk_size = read_u32_le(data, pos + 4).unwrap_or(0) as usize;
-        if chunk_size < 8 || pos + chunk_size > data.len() {
+        if chunk_header_size < 8 || chunk_size < chunk_header_size || pos + chunk_size > file_size {
             break;
         }
+        let chunk_end = pos + chunk_size;
 
         match chunk_type {
             0x0001 => {
-                // RES_STRING_POOL_TYPE
-                let string_count = read_u32_le(data, pos + 8).unwrap_or(0) as usize;
-                let flags = read_u32_le(data, pos + 16).unwrap_or(0);
-                let strings_start = read_u32_le(data, pos + 20).unwrap_or(0) as usize;
-                let is_utf8 = (flags & (1 << 8)) != 0;
-                let offsets_base = pos + chunk_header_size;
-                let pool_base = pos + strings_start;
-
-                for idx in 0..string_count {
-                    let Some(rel) = read_u32_le(data, offsets_base + idx * 4) else {
-                        break;
-                    };
-                    let str_pos = pool_base + rel as usize;
-                    if str_pos >= pos + chunk_size {
-                        strings.push(String::new());
-                        continue;
+                strings = parse_res_string_pool(&data[pos..chunk_end]);
+            }
+            0x0180 => {
+                // RES_XML_RESOURCE_MAP_TYPE
+                let count = (chunk_end - (pos + chunk_header_size)) / 4;
+                res_map.clear();
+                res_map.reserve(count);
+                for idx in 0..count {
+                    if let Some(rid) = read_u32_le(data, pos + chunk_header_size + idx * 4) {
+                        res_map.push(rid);
                     }
-                    let s = if is_utf8 {
-                        decode_axml_utf8(&data[str_pos..pos + chunk_size])
-                    } else {
-                        decode_axml_utf16(&data[str_pos..pos + chunk_size])
-                    };
-                    strings.push(s);
                 }
             }
             0x0102 => {
@@ -615,57 +1765,134 @@ pub fn parse_binary_axml(data: &[u8]) -> Result<AxmlParsed> {
                 let attr_start = read_u16_le(data, pos + 24).unwrap_or(20) as usize;
                 let attr_size = read_u16_le(data, pos + 26).unwrap_or(20) as usize;
                 let attr_count = read_u16_le(data, pos + 28).unwrap_or(0) as usize;
-                let elem_name = strings.get(name_idx).map(|s| s.as_str()).unwrap_or("");
+                let elem_name = strings.get(name_idx).cloned().unwrap_or_default();
                 let attrs_base = pos + 16 + attr_start;
 
-                for a in 0..attr_count {
-                    let a_pos = attrs_base + a * attr_size;
-                    if a_pos + 20 > pos + chunk_size {
-                        break;
-                    }
-                    let attr_name_idx = read_u32_le(data, a_pos + 4).unwrap_or(u32::MAX) as usize;
-                    let raw_val_idx = read_u32_le(data, a_pos + 8).unwrap_or(u32::MAX) as usize;
-                    let data_type = data.get(a_pos + 15).copied().unwrap_or(0);
-                    let data_val = read_u32_le(data, a_pos + 16).unwrap_or(0);
-                    let attr_name = strings.get(attr_name_idx).map(|s| s.as_str()).unwrap_or("");
-                    let str_val = if raw_val_idx != u32::MAX as usize {
-                        strings.get(raw_val_idx).cloned()
-                    } else if data_type == 0x03 {
-                        strings.get(data_val as usize).cloned()
-                    } else {
-                        None
-                    };
+                if attr_size >= 20 {
+                    let mut attrs = HashMap::with_capacity(attr_count);
+                    for a in 0..attr_count {
+                        let Some(a_pos) = attrs_base.checked_add(a * attr_size) else {
+                            break;
+                        };
+                        if a_pos + 20 > chunk_end {
+                            break;
+                        }
+                        let attr_name_idx = read_u32_le(data, a_pos + 4).unwrap_or(u32::MAX) as usize;
+                        let raw_val_idx = read_u32_le(data, a_pos + 8).unwrap_or(u32::MAX) as usize;
+                        let data_type = data.get(a_pos + 15).copied().unwrap_or(0);
+                        let data_val = read_u32_le(data, a_pos + 16).unwrap_or(0);
 
-                    match (elem_name, attr_name) {
-                        ("manifest", "package") => {
-                            if let Some(v) = str_val {
-                                out.package_name = v;
-                            }
-                        }
-                        ("manifest", "versionCode") => out.version_code = Some(data_val),
-                        ("manifest", "versionName") => out.version_name = str_val,
-                        ("uses-sdk", "minSdkVersion") => out.min_sdk = Some(data_val),
-                        ("uses-sdk", "targetSdkVersion") => out.target_sdk = Some(data_val),
-                        ("uses-permission" | "uses-permission-sdk-23", "name") => {
-                            if let Some(v) = str_val {
-                                out.permissions.insert(v);
-                            }
-                        }
-                        ("application", "label") => {
-                            if let Some(v) = str_val {
-                                if !v.is_empty() {
-                                    out.app_label = Some(v);
-                                }
-                            }
-                        }
-                        _ => {}
+                        let mapped_name = res_map
+                            .get(attr_name_idx)
+                            .copied()
+                            .and_then(framework_attr_name);
+                        let attr_name = mapped_name
+                            .map(String::from)
+                            .or_else(|| strings.get(attr_name_idx).filter(|s| !s.is_empty()).cloned());
+
+                        let Some(key) = attr_name else {
+                            continue;
+                        };
+                        let text = if raw_val_idx != u32::MAX as usize {
+                            strings.get(raw_val_idx).cloned()
+                        } else if data_type == 0x03 {
+                            strings.get(data_val as usize).cloned()
+                        } else {
+                            None
+                        };
+                        attrs.insert(
+                            key,
+                            AndroidAttrValue {
+                                data_type,
+                                data: data_val,
+                                text,
+                            },
+                        );
                     }
+                    nodes.push(AndroidXmlNode {
+                        name: elem_name,
+                        attrs,
+                    });
                 }
             }
             _ => {}
         }
+        pos = chunk_end;
+    }
 
-        pos += chunk_size;
+    Ok(nodes)
+}
+
+/// Parses compiled Android Binary XML (`RES_XML_TYPE = 0x0003`) string pool, resource map & start-element chunks.
+pub fn parse_binary_axml(data: &[u8]) -> Result<AxmlParsed> {
+    parse_binary_axml_with_resources(data, None)
+}
+
+pub fn parse_binary_axml_with_resources(
+    data: &[u8],
+    resources: Option<&AndroidResourceTable>,
+) -> Result<AxmlParsed> {
+    let nodes = parse_axml_nodes(data)?;
+    let mut out = AxmlParsed::default();
+
+    let resolve_opt = |attr: &AndroidAttrValue| -> AndroidAttrValue {
+        match resources {
+            Some(res) => res.resolve(attr),
+            None => attr.clone(),
+        }
+    };
+
+    for node in nodes {
+        match node.name.as_str() {
+            "manifest" => {
+                if let Some(pkg) = node.attrs.get("package").and_then(|v| v.display_string()) {
+                    out.package_name = pkg;
+                }
+                if let Some(sp) = node.attrs.get("split").and_then(|v| v.display_string()) {
+                    if !sp.is_empty() {
+                        out.split_name = Some(sp);
+                    }
+                }
+                if let Some(vc) = node.attrs.get("versionCode") {
+                    out.version_code = resolve_opt(vc).as_u32();
+                }
+                if let Some(vn) = node.attrs.get("versionName") {
+                    out.version_name = resolve_opt(vn).display_string();
+                }
+            }
+            "uses-sdk" => {
+                if let Some(ms) = node.attrs.get("minSdkVersion") {
+                    out.min_sdk = resolve_opt(ms).as_u32();
+                }
+                if let Some(ts) = node.attrs.get("targetSdkVersion") {
+                    out.target_sdk = resolve_opt(ts).as_u32();
+                }
+            }
+            "uses-permission" | "uses-permission-sdk-23" => {
+                if let Some(p) = node.attrs.get("name").and_then(|v| v.display_string()) {
+                    if !p.is_empty() {
+                        out.permissions.insert(p);
+                    }
+                }
+            }
+            "application" => {
+                if let Some(lbl) = node.attrs.get("label") {
+                    let resolved = resolve_opt(lbl);
+                    if let Some(s) = resolved.display_string() {
+                        if !s.is_empty() {
+                            out.app_label = Some(s);
+                        }
+                    }
+                }
+                if let Some(ic) = node.attrs.get("icon") {
+                    out.icon_attr = Some(ic.clone());
+                }
+                if let Some(ric) = node.attrs.get("roundIcon") {
+                    out.round_icon_attr = Some(ric.clone());
+                }
+            }
+            _ => {}
+        }
     }
 
     Ok(out)
@@ -704,7 +1931,7 @@ fn decode_axml_utf16(slice: &[u8]) -> String {
     } else {
         (first as usize, 2)
     };
-    let mut u16s = Vec::with_capacity(char_len);
+    let mut u16s = Vec::with_capacity(char_len.min((slice.len().saturating_sub(start)) / 2));
     for i in 0..char_len {
         let off = start + i * 2;
         if off + 2 > slice.len() {
@@ -725,16 +1952,27 @@ fn classify_permission(name: String) -> PermissionDetail {
             ("high", "拨打/接听电话及读取通话状态")
         }
         "SEND_SMS" | "READ_SMS" | "RECEIVE_SMS" => ("high", "读取或发送短信/验证码"),
-        "ACCESS_FINE_LOCATION" | "ACCESS_COARSE_LOCATION" => ("high", "获取设备地理位置"),
-        "MANAGE_EXTERNAL_STORAGE" | "WRITE_EXTERNAL_STORAGE" | "READ_EXTERNAL_STORAGE" => {
-            ("medium", "读写手机共享存储空间文件")
+        "ACCESS_FINE_LOCATION" | "ACCESS_COARSE_LOCATION" | "ACCESS_BACKGROUND_LOCATION" => {
+            ("high", "获取设备地理位置")
         }
+        "MANAGE_EXTERNAL_STORAGE"
+        | "WRITE_EXTERNAL_STORAGE"
+        | "READ_EXTERNAL_STORAGE"
+        | "READ_MEDIA_IMAGES"
+        | "READ_MEDIA_VIDEO"
+        | "READ_MEDIA_AUDIO" => ("medium", "读写手机共享存储空间或媒体文件"),
         "REQUEST_INSTALL_PACKAGES" => ("high", "请求安装其他应用包"),
         "SYSTEM_ALERT_WINDOW" => ("medium", "在其他应用上层显示悬浮窗"),
         "BIND_ACCESSIBILITY_SERVICE" => ("high", "绑定无障碍辅助控制服务"),
         "BIND_NOTIFICATION_LISTENER_SERVICE" => ("high", "读取并交互通知栏消息"),
-        "BLUETOOTH_CONNECT" | "BLUETOOTH_SCAN" => ("medium", "扫描并连接附近蓝牙设备"),
-        "INTERNET" => ("normal", "访问互联网或局域网数据"),
+        "POST_NOTIFICATIONS" => ("normal", "发送应用通知提醒"),
+        "BLUETOOTH_CONNECT" | "BLUETOOTH_SCAN" | "BLUETOOTH_ADVERTISE" => {
+            ("medium", "扫描并连接附近蓝牙设备")
+        }
+        "NFC" => ("medium", "访问近场通信 (NFC)"),
+        "INTERNET" | "ACCESS_NETWORK_STATE" | "ACCESS_WIFI_STATE" => {
+            ("normal", "访问互联网或局域网数据")
+        }
         _ => ("normal", "常规系统功能访问权限"),
     };
     PermissionDetail {
@@ -747,6 +1985,9 @@ fn classify_permission(name: String) -> PermissionDetail {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
 
     fn build_synthetic_elf64_with_p_align(p_align: u64) -> Vec<u8> {
         let mut elf = vec![0u8; 64 + 56];
@@ -761,6 +2002,318 @@ mod tests {
         elf[64..68].copy_from_slice(&1u32.to_le_bytes());
         elf[64 + 48..64 + 56].copy_from_slice(&p_align.to_le_bytes());
         elf
+    }
+
+    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(2 + body.len());
+        v.push(tag);
+        assert!(body.len() < 128);
+        v.push(body.len() as u8);
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn build_synthetic_x509_der(cn: &str, org: &str, country: &str) -> Vec<u8> {
+        let make_rdn = |oid_last: u8, val: &str| -> Vec<u8> {
+            let oid = der_tlv(0x06, &[0x55, 0x04, oid_last]);
+            let utf8 = der_tlv(0x0C, val.as_bytes());
+            let mut ava_body = oid;
+            ava_body.extend_from_slice(&utf8);
+            let ava = der_tlv(0x30, &ava_body);
+            der_tlv(0x31, &ava)
+        };
+
+        let mut subject_body = Vec::new();
+        subject_body.extend_from_slice(&make_rdn(0x03, cn));
+        subject_body.extend_from_slice(&make_rdn(0x0A, org));
+        subject_body.extend_from_slice(&make_rdn(0x06, country));
+        let subject = der_tlv(0x30, &subject_body);
+
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&der_tlv(0xA0, &der_tlv(0x02, &[0x02]))); // v3
+        tbs_body.extend_from_slice(&der_tlv(0x02, &[0x01])); // serial
+        tbs_body.extend_from_slice(&der_tlv(0x30, &[])); // sigAlg
+        tbs_body.extend_from_slice(&subject); // issuer
+        tbs_body.extend_from_slice(&der_tlv(0x30, &[])); // validity
+        tbs_body.extend_from_slice(&subject); // subject
+        tbs_body.extend_from_slice(&der_tlv(0x30, &[])); // spki
+
+        let tbs = der_tlv(0x30, &tbs_body);
+        let mut cert_body = tbs;
+        cert_body.extend_from_slice(&der_tlv(0x30, &[]));
+        cert_body.extend_from_slice(&der_tlv(0x03, &[0x00, 0xAA]));
+        der_tlv(0x30, &cert_body)
+    }
+
+    fn build_minimal_utf8_string_pool(strings: &[&str]) -> Vec<u8> {
+        let mut pool_data = Vec::new();
+        let mut offsets = Vec::with_capacity(strings.len());
+        for s in strings {
+            offsets.push(pool_data.len() as u32);
+            let b = s.as_bytes();
+            assert!(b.len() < 128);
+            pool_data.push(s.chars().count() as u8);
+            pool_data.push(b.len() as u8);
+            pool_data.extend_from_slice(b);
+            pool_data.push(0);
+        }
+        while pool_data.len() % 4 != 0 {
+            pool_data.push(0);
+        }
+
+        let header_size = 28u16;
+        let strings_start = (header_size as usize) + offsets.len() * 4;
+        let chunk_size = strings_start + pool_data.len();
+
+        let mut chunk = Vec::with_capacity(chunk_size);
+        chunk.extend_from_slice(&0x0001u16.to_le_bytes());
+        chunk.extend_from_slice(&header_size.to_le_bytes());
+        chunk.extend_from_slice(&(chunk_size as u32).to_le_bytes());
+        chunk.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        chunk.extend_from_slice(&0u32.to_le_bytes()); // styleCount
+        chunk.extend_from_slice(&(1u32 << 8).to_le_bytes()); // UTF8_FLAG
+        chunk.extend_from_slice(&(strings_start as u32).to_le_bytes());
+        chunk.extend_from_slice(&0u32.to_le_bytes()); // stylesStart
+        for off in offsets {
+            chunk.extend_from_slice(&off.to_le_bytes());
+        }
+        chunk.extend_from_slice(&pool_data);
+        chunk
+    }
+
+    fn build_synthetic_axml_manifest() -> Vec<u8> {
+        // Note: attribute names at indices 0..4 are intentionally EMPTY ("") to verify 0x0180 resource map resolution!
+        let sp = build_minimal_utf8_string_pool(&[
+            "",                  // 0 -> 0x0101021b (versionCode)
+            "",                  // 1 -> 0x0101021c (versionName)
+            "",                  // 2 -> 0x0101020c (minSdkVersion)
+            "",                  // 3 -> 0x01010001 (label)
+            "",                  // 4 -> 0x01010002 (icon)
+            "package",           // 5
+            "manifest",          // 6
+            "uses-sdk",          // 7
+            "application",       // 8
+            "org.openmeld.demo", // 9
+            "2.4.0",             // 10
+        ]);
+
+        // 0x0180 RES_XML_RESOURCE_MAP_TYPE for indices 0..4
+        let res_ids: [u32; 5] = [
+            0x0101_021B, // versionCode
+            0x0101_021C, // versionName
+            0x0101_020C, // minSdkVersion
+            0x0101_0001, // label
+            0x0101_0002, // icon
+        ];
+        let mut res_map = Vec::new();
+        res_map.extend_from_slice(&0x0180u16.to_le_bytes());
+        res_map.extend_from_slice(&8u16.to_le_bytes());
+        res_map.extend_from_slice(&((8 + res_ids.len() * 4) as u32).to_le_bytes());
+        for rid in res_ids {
+            res_map.extend_from_slice(&rid.to_le_bytes());
+        }
+
+        let make_start_elem = |elem_idx: u32, attrs: &[(u32, u32, u8, u32)]| -> Vec<u8> {
+            let chunk_size = 36 + attrs.len() * 20;
+            let mut c = Vec::with_capacity(chunk_size);
+            c.extend_from_slice(&0x0102u16.to_le_bytes());
+            c.extend_from_slice(&16u16.to_le_bytes());
+            c.extend_from_slice(&(chunk_size as u32).to_le_bytes());
+            c.extend_from_slice(&1u32.to_le_bytes()); // lineNumber
+            c.extend_from_slice(&u32::MAX.to_le_bytes()); // comment
+            c.extend_from_slice(&u32::MAX.to_le_bytes()); // ns
+            c.extend_from_slice(&elem_idx.to_le_bytes()); // name
+            c.extend_from_slice(&20u16.to_le_bytes()); // attributeStart
+            c.extend_from_slice(&20u16.to_le_bytes()); // attributeSize
+            c.extend_from_slice(&(attrs.len() as u16).to_le_bytes()); // attributeCount
+            c.extend_from_slice(&0u16.to_le_bytes());
+            c.extend_from_slice(&0u16.to_le_bytes());
+            c.extend_from_slice(&0u16.to_le_bytes());
+            for &(name_idx, raw_str, dtype, dval) in attrs {
+                c.extend_from_slice(&u32::MAX.to_le_bytes()); // ns
+                c.extend_from_slice(&name_idx.to_le_bytes());
+                c.extend_from_slice(&raw_str.to_le_bytes());
+                c.extend_from_slice(&8u16.to_le_bytes()); // size
+                c.push(0);
+                c.push(dtype);
+                c.extend_from_slice(&dval.to_le_bytes());
+            }
+            c
+        };
+
+        let elem_manifest = make_start_elem(
+            6,
+            &[
+                (5, 9, 0x03, 9),          // package="org.openmeld.demo"
+                (0, u32::MAX, 0x10, 42),  // versionCode=42
+                (1, 10, 0x03, 10),        // versionName="2.4.0"
+            ],
+        );
+        let elem_sdk = make_start_elem(7, &[(2, u32::MAX, 0x10, 31)]); // minSdkVersion=31
+        // label -> @0x7f010000, icon -> @0x7f020000
+        let elem_app = make_start_elem(
+            8,
+            &[
+                (3, u32::MAX, 0x01, 0x7F01_0000),
+                (4, u32::MAX, 0x01, 0x7F02_0000),
+            ],
+        );
+
+        let total = 8 + sp.len() + res_map.len() + elem_manifest.len() + elem_sdk.len() + elem_app.len();
+        let mut axml = Vec::with_capacity(total);
+        axml.extend_from_slice(&0x0003u16.to_le_bytes());
+        axml.extend_from_slice(&8u16.to_le_bytes());
+        axml.extend_from_slice(&(total as u32).to_le_bytes());
+        axml.extend_from_slice(&sp);
+        axml.extend_from_slice(&res_map);
+        axml.extend_from_slice(&elem_manifest);
+        axml.extend_from_slice(&elem_sdk);
+        axml.extend_from_slice(&elem_app);
+        axml
+    }
+
+    fn build_synthetic_arsc() -> Vec<u8> {
+        let sp = build_minimal_utf8_string_pool(&["OpenMeld 演示应用", "res/drawable/icon.png"]);
+
+        let make_type_chunk = |type_id: u8, str_pool_idx: u32| -> Vec<u8> {
+            // Header = 20 + 28 (config) = 48; 1 offset (4B) -> entriesStart = 52; 1 entry (8 + 8 = 16B) -> total = 68
+            let mut tc = vec![0u8; 68];
+            tc[0..2].copy_from_slice(&0x0201u16.to_le_bytes());
+            tc[2..4].copy_from_slice(&48u16.to_le_bytes());
+            tc[4..8].copy_from_slice(&68u32.to_le_bytes());
+            tc[8] = type_id;
+            tc[12..16].copy_from_slice(&1u32.to_le_bytes()); // entryCount = 1
+            tc[16..20].copy_from_slice(&52u32.to_le_bytes()); // entriesStart = 52
+            tc[20..24].copy_from_slice(&28u32.to_le_bytes()); // config.size = 28
+            // offset[0] at 48 = 0
+            tc[52..54].copy_from_slice(&8u16.to_le_bytes()); // ResTable_entry.size = 8
+            tc[60..62].copy_from_slice(&8u16.to_le_bytes()); // Res_value.size = 8
+            tc[63] = 0x03; // TYPE_STRING
+            tc[64..68].copy_from_slice(&str_pool_idx.to_le_bytes());
+            tc
+        };
+
+        let t1 = make_type_chunk(1, 0); // 0x7f010000 -> "OpenMeld 演示应用"
+        let t2 = make_type_chunk(2, 1); // 0x7f020000 -> "res/drawable/icon.png"
+
+        let pkg_hdr = 288usize;
+        let pkg_sz = pkg_hdr + t1.len() + t2.len();
+        let mut pkg = vec![0u8; pkg_hdr];
+        pkg[0..2].copy_from_slice(&0x0200u16.to_le_bytes());
+        pkg[2..4].copy_from_slice(&(pkg_hdr as u16).to_le_bytes());
+        pkg[4..8].copy_from_slice(&(pkg_sz as u32).to_le_bytes());
+        pkg[8..12].copy_from_slice(&0x7Fu32.to_le_bytes());
+        pkg.extend_from_slice(&t1);
+        pkg.extend_from_slice(&t2);
+
+        let total = 12 + sp.len() + pkg.len();
+        let mut arsc = Vec::with_capacity(total);
+        arsc.extend_from_slice(&0x0002u16.to_le_bytes());
+        arsc.extend_from_slice(&12u16.to_le_bytes());
+        arsc.extend_from_slice(&(total as u32).to_le_bytes());
+        arsc.extend_from_slice(&1u32.to_le_bytes());
+        arsc.extend_from_slice(&sp);
+        arsc.extend_from_slice(&pkg);
+        arsc
+    }
+
+    #[test]
+    fn md5_matches_rfc1321_official_test_vectors() {
+        assert_eq!(
+            format_md5_colon_hex(b"").replace(':', "").to_ascii_lowercase(),
+            "d41d8cd98f00b204e9800998ecf8427e"
+        );
+        assert_eq!(
+            format_md5_colon_hex(b"abc").replace(':', "").to_ascii_lowercase(),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
+        assert_eq!(
+            format_md5_colon_hex(b"message digest")
+                .replace(':', "")
+                .to_ascii_lowercase(),
+            "f96b697d7cb7938d525a2f31aaf161d0"
+        );
+    }
+
+    #[test]
+    fn x509_subject_dn_parser_extracts_cn_org_and_country() {
+        let cert = build_synthetic_x509_der("OpenMeld Release", "OpenMeld Project", "US");
+        let subj = parse_x509_subject_summary(&cert);
+        assert_eq!(subj, "CN=OpenMeld Release, O=OpenMeld Project, C=US");
+    }
+
+    #[test]
+    fn full_apk_inspection_resolves_axml_resource_map_arsc_icon_elf_16kb_and_signers() {
+        let axml = build_synthetic_axml_manifest();
+        let arsc = build_synthetic_arsc();
+        let icon_png = render_solid_color_icon_png(0xFF3B_82F6);
+        assert!(validate_png_bytes(&icon_png));
+        let cert_der = build_synthetic_x509_der("OpenMeld Signer", "OpenMeld", "CN");
+
+        // 1) Pure DEX APK -> supports_16kb_pages == None
+        let mut pure_dex_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut pure_dex_buf);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("AndroidManifest.xml", opts).unwrap();
+            zw.write_all(&axml).unwrap();
+            zw.start_file("resources.arsc", opts).unwrap();
+            zw.write_all(&arsc).unwrap();
+            zw.start_file("res/drawable/icon.png", opts).unwrap();
+            zw.write_all(&icon_png).unwrap();
+            zw.start_file("META-INF/CERT.RSA", opts).unwrap();
+            zw.write_all(&cert_der).unwrap();
+            zw.finish().unwrap();
+        }
+        let pure_meta = inspect_single_apk(Cursor::new(pure_dex_buf.into_inner()), "APK").unwrap();
+        assert_eq!(pure_meta.package_name, "org.openmeld.demo");
+        assert_eq!(pure_meta.app_label.as_deref(), Some("OpenMeld 演示应用"));
+        assert_eq!(pure_meta.version_code, Some(42));
+        assert_eq!(pure_meta.version_name.as_deref(), Some("2.4.0"));
+        assert_eq!(pure_meta.min_sdk, Some(31));
+        assert_eq!(pure_meta.supports_16kb_pages, None);
+        assert!(pure_meta.icon_png_b64.is_some());
+        assert_eq!(pure_meta.signers.len(), 1);
+        assert_eq!(
+            pure_meta.signer_subject.as_deref(),
+            Some("CN=OpenMeld Signer, O=OpenMeld, C=CN")
+        );
+        assert!(pure_meta.md5_fingerprint.is_some());
+        assert!(pure_meta.sha256_fingerprint.is_some());
+
+        // 2) Native 16 KB aligned arm64-v8a APK -> supports_16kb_pages == Some(true)
+        let mut native_16k_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut native_16k_buf);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("AndroidManifest.xml", opts).unwrap();
+            zw.write_all(&axml).unwrap();
+            zw.start_file("lib/arm64-v8a/libengine.so", opts).unwrap();
+            zw.write_all(&build_synthetic_elf64_with_p_align(0x4000))
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        let meta_16k =
+            inspect_single_apk(Cursor::new(native_16k_buf.into_inner()), "APK").unwrap();
+        assert_eq!(meta_16k.supports_16kb_pages, Some(true));
+        assert_eq!(meta_16k.supported_abis, vec!["arm64-v8a".to_string()]);
+
+        // 3) Legacy 4 KB aligned arm64-v8a APK -> supports_16kb_pages == Some(false)
+        let mut native_4k_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut native_4k_buf);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("AndroidManifest.xml", opts).unwrap();
+            zw.write_all(&axml).unwrap();
+            zw.start_file("lib/arm64-v8a/liblegacy.so", opts).unwrap();
+            zw.write_all(&build_synthetic_elf64_with_p_align(0x1000))
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        let meta_4k = inspect_single_apk(Cursor::new(native_4k_buf.into_inner()), "APK").unwrap();
+        assert_eq!(meta_4k.supports_16kb_pages, Some(false));
+        let (_, warnings) = meta_4k.is_compatible_with(35, "arm64-v8a");
+        assert!(!warnings.is_empty());
     }
 
     #[test]

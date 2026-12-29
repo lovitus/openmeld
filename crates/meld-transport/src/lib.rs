@@ -3,31 +3,85 @@ use bytes::{BufMut, Bytes, BytesMut};
 use meld_apk::{inspect_package_file, PackageMetadata};
 use meld_protocol::{
     AppEntry, CallAudioFrameHeader, ControlMessage, FastInputEvent, FrameType, FsEntry,
-    UiNodeSummary, WireFrame,
+    UiNodeSummary, VideoFrameHeader, WireFrame,
 };
 use meld_storage::BoundedVfsCache;
 use parking_lot::{Mutex, RwLock};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 
 pub const DEFAULT_DAEMON_IPC_PORT: u16 = 27183;
 pub const DEFAULT_ADB_SERVER_PORT: u16 = 5037;
 pub const REMOTE_DEX_PATH: &str = "/data/local/tmp/openmeld-server.dex";
 pub const SERVER_MAIN_CLASS: &str = "org.openmeld.server.OpenMeldServer";
-pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.3.3";
+pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.4.0";
+
+/// Mandatory safety command clamping both Android `STREAM_MUSIC` (3) and `STREAM_VOICE_CALL` (0) to `1`.
+pub const SAFE_VOLUME_CLAMP_SHELL_CMD: &str =
+    "(cmd media_session volume --stream 3 --set 1 || media volume --stream 3 --set 1) >/dev/null 2>&1 || true; \
+     (cmd media_session volume --stream 0 --set 1 || media volume --stream 0 --set 1) >/dev/null 2>&1 || true";
 
 fn default_swipe_duration_ms() -> u64 {
     300
+}
+
+fn default_wait_timeout_ms() -> u64 {
+    5000
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Exact `OpenMeld` exponential reconnection backoff with bounded jitter:
+/// `base_ms = min(60000, 2000 << min(attempt, 6))`
+/// `jitter_ms = (attempt == 0) ? 0 : rand(0..=base_ms / 5)`
+/// `delay_ms = min(60000, base_ms + jitter_ms)`
+pub struct ReconnectBackoff;
+
+impl ReconnectBackoff {
+    pub const MAX_DELAY_MS: u64 = 60_000;
+    pub const INITIAL_BASE_MS: u64 = 2_000;
+
+    pub fn base_delay_ms(attempt: u32) -> u64 {
+        let shift = attempt.min(6);
+        (Self::INITIAL_BASE_MS << shift).min(Self::MAX_DELAY_MS)
+    }
+
+    pub fn delay_with_jitter_sample(attempt: u32, jitter_ms: u64) -> Duration {
+        let base = Self::base_delay_ms(attempt);
+        let bounded_jitter = if attempt == 0 {
+            0
+        } else {
+            jitter_ms.min(base / 5)
+        };
+        Duration::from_millis((base + bounded_jitter).min(Self::MAX_DELAY_MS))
+    }
+
+    pub fn delay(attempt: u32) -> Duration {
+        let base = Self::base_delay_ms(attempt);
+        let jitter = if attempt == 0 {
+            0
+        } else {
+            rand::thread_rng().gen_range(0..=(base / 5))
+        };
+        Duration::from_millis((base + jitter).min(Self::MAX_DELAY_MS))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,7 +183,7 @@ fn resolve_adb_server_addr() -> String {
 
 async fn connect_adb_smart_socket() -> Result<TcpStream> {
     let addr = resolve_adb_server_addr();
-    let stream = tokio::time::timeout(Duration::from_millis(350), TcpStream::connect(&addr))
+    let stream = tokio::time::timeout(Duration::from_millis(450), TcpStream::connect(&addr))
         .await
         .with_context(|| format!("ADB smart-socket connect timeout ({addr})"))?
         .with_context(|| format!("failed to connect to ADB server ({addr})"))?;
@@ -142,7 +196,7 @@ async fn adb_smart_read_len_string(stream: &mut TcpStream) -> Result<String> {
     stream.read_exact(&mut len_hex).await?;
     let hex_str = std::str::from_utf8(&len_hex).context("invalid ADB hex length header")?;
     let len = usize::from_str_radix(hex_str, 16).context("invalid ADB hex length digits")?;
-    if len > 4 * 1024 * 1024 {
+    if len > 8 * 1024 * 1024 {
         return Err(anyhow!("ADB smart-socket payload too large ({len} bytes)"));
     }
     let mut buf = vec![0u8; len];
@@ -174,6 +228,31 @@ async fn adb_smart_request(stream: &mut TcpStream, service: &str) -> Result<()> 
     let framed = format!("{:04x}{service}", service.len());
     stream.write_all(framed.as_bytes()).await?;
     adb_smart_read_status(stream).await
+}
+
+fn posix_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn is_safe_android_package_name(pkg: &str) -> bool {
+    !pkg.is_empty()
+        && pkg.len() <= 255
+        && pkg.contains('.')
+        && pkg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+}
+
+fn parse_pm_install_session_id(out: &str) -> Option<String> {
+    let start = out.find('[')?;
+    let rest = &out[start + 1..];
+    let end = rest.find(']')?;
+    let digits = rest[..end].trim();
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Some(digits.to_string())
+    } else {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -213,6 +292,40 @@ impl AdbBridge {
         }
     }
 
+    /// Spawns `adb` CLI ONLY to `start-server` when `127.0.0.1:5037` is not yet listening.
+    pub async fn start_daemon_if_needed(&self) -> Result<()> {
+        if connect_adb_smart_socket().await.is_ok() {
+            return Ok(());
+        }
+        let port: u16 = std::env::var("ANDROID_ADB_SERVER_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(DEFAULT_ADB_SERVER_PORT);
+        let port_str = port.to_string();
+        let _ = self
+            .run_adb(None, &["-P", &port_str, "start-server"])
+            .await;
+        Ok(())
+    }
+
+    /// Opens a `TCP_NODELAY` smart-socket connection to `127.0.0.1:5037`, starting `adb start-server`
+    /// once if the ADB daemon is not yet listening.
+    pub async fn connect_smart_socket(&self) -> Result<TcpStream> {
+        if let Ok(stream) = connect_adb_smart_socket().await {
+            return Ok(stream);
+        }
+        self.start_daemon_if_needed().await?;
+        connect_adb_smart_socket().await
+    }
+
+    /// Opens a device-targeted ADB transport stream (`host:transport:<serial>` -> `<service>`).
+    pub async fn smart_open_transport(&self, serial: &str, service: &str) -> Result<TcpStream> {
+        let mut stream = self.connect_smart_socket().await?;
+        adb_smart_request(&mut stream, &format!("host:transport:{serial}")).await?;
+        adb_smart_request(&mut stream, service).await?;
+        Ok(stream)
+    }
+
     pub async fn run_adb(&self, serial: Option<&str>, args: &[&str]) -> Result<String> {
         let mut cmd = Command::new(&self.adb_path);
         #[cfg(windows)]
@@ -242,23 +355,59 @@ impl AdbBridge {
 
     /// Native ADB TCP smart-socket (`127.0.0.1:5037`) `host:devices-l` query (`<2ms`, zero process spawn).
     pub async fn list_devices_smart_socket(&self) -> Result<Vec<AdbDeviceInfo>> {
-        let mut stream = connect_adb_smart_socket().await?;
+        let mut stream = self.connect_smart_socket().await?;
         adb_smart_request(&mut stream, "host:devices-l").await?;
         let text = adb_smart_read_len_string(&mut stream).await?;
         Ok(parse_adb_devices_l(&text))
     }
 
+    /// Continuous zero-polling `host:track-devices-l` smart-socket device watcher with `ReconnectBackoff`.
+    pub async fn track_devices(
+        &self,
+    ) -> Result<(mpsc::Receiver<Vec<AdbDeviceInfo>>, tokio::task::AbortHandle)> {
+        let bridge = self.clone();
+        let (tx, rx) = mpsc::channel::<Vec<AdbDeviceInfo>>(32);
+        let join = tokio::spawn(async move {
+            let mut attempt = 0u32;
+            loop {
+                match bridge.connect_smart_socket().await {
+                    Ok(mut stream) => {
+                        if adb_smart_request(&mut stream, "host:track-devices-l")
+                            .await
+                            .is_ok()
+                        {
+                            attempt = 0;
+                            while let Ok(snapshot) = adb_smart_read_len_string(&mut stream).await {
+                                if tx.send(parse_adb_devices_l(&snapshot)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+                if tx.is_closed() {
+                    return;
+                }
+                tokio::time::sleep(ReconnectBackoff::delay(attempt)).await;
+                attempt = attempt.saturating_add(1);
+            }
+        });
+        Ok((rx, join.abort_handle()))
+    }
+
     /// Queries ADB server protocol version via `host:version` TCP smart-socket.
     pub async fn smart_host_version(&self) -> Result<u32> {
-        let mut stream = connect_adb_smart_socket().await?;
+        let mut stream = self.connect_smart_socket().await?;
         adb_smart_request(&mut stream, "host:version").await?;
         let hex_ver = adb_smart_read_len_string(&mut stream).await?;
         u32::from_str_radix(hex_ver.trim(), 16).context("invalid host:version hex reply")
     }
 
-    /// Sets up an ADB port forward (`tcp:0 -> <remote_spec>`) over the `127.0.0.1:5037` smart-socket.
+    /// Sets up an ADB port forward (`tcp:0 -> <remote_spec>`, e.g. `localabstract:openmeld` or `tcp:12969`)
+    /// over the `127.0.0.1:5037` smart-socket.
     pub async fn smart_forward_port(&self, serial: &str, remote_spec: &str) -> Result<u16> {
-        let mut stream = connect_adb_smart_socket().await?;
+        let mut stream = self.connect_smart_socket().await?;
         let req = format!("host-serial:{serial}:forward:tcp:0;{remote_spec}");
         adb_smart_request(&mut stream, &req).await?;
         adb_smart_read_status(&mut stream).await?;
@@ -269,6 +418,18 @@ impl AdbBridge {
             .with_context(|| format!("invalid allocated forward port: {}", port_str.trim()))
     }
 
+    pub async fn smart_forward_tcp(&self, serial: &str, remote_port: u16) -> Result<u16> {
+        self.smart_forward_port(serial, &format!("tcp:{remote_port}"))
+            .await
+    }
+
+    pub async fn smart_remove_forward(&self, serial: &str, local_port: u16) -> Result<()> {
+        let mut stream = self.connect_smart_socket().await?;
+        let req = format!("host-serial:{serial}:killforward:tcp:{local_port}");
+        adb_smart_request(&mut stream, &req).await?;
+        adb_smart_read_status(&mut stream).await
+    }
+
     /// Executes a command over ADB Shell v2 (`shell,v2,raw:<cmd>`, 5-byte LE framing) directly over `127.0.0.1:5037`.
     pub async fn smart_shell_v2(
         &self,
@@ -277,20 +438,39 @@ impl AdbBridge {
         stdin_bytes: &[u8],
         timeout: Duration,
     ) -> Result<(String, String, u8)> {
-        tokio::time::timeout(timeout, async {
-            let mut stream = connect_adb_smart_socket().await?;
-            adb_smart_request(&mut stream, &format!("host:transport:{serial}")).await?;
-            adb_smart_request(&mut stream, &format!("shell,v2,raw:{command}")).await?;
+        let mut cursor = std::io::Cursor::new(stdin_bytes);
+        self.smart_shell_v2_streaming_stdin(serial, command, &mut cursor, timeout)
+            .await
+    }
 
-            // ShellPacket::Stdin = 0, CloseStdin = 4
-            if !stdin_bytes.is_empty() {
+    /// Executes an ADB Shell v2 command while streaming arbitrary-sized stdin in 64 KiB `ShellPacket::Stdin` (0) frames.
+    pub async fn smart_shell_v2_streaming_stdin<R: AsyncRead + Unpin>(
+        &self,
+        serial: &str,
+        command: &str,
+        stdin_reader: &mut R,
+        timeout: Duration,
+    ) -> Result<(String, String, u8)> {
+        tokio::time::timeout(timeout, async {
+            let mut stream = self
+                .smart_open_transport(serial, &format!("shell,v2,raw:{command}"))
+                .await?;
+
+            let mut chunk = vec![0u8; 65536];
+            loop {
+                let n = stdin_reader.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
                 let mut hdr = [0u8; 5];
-                hdr[0] = 0;
-                hdr[1..5].copy_from_slice(&(stdin_bytes.len() as u32).to_le_bytes());
+                hdr[0] = 0; // ShellPacket::Stdin
+                hdr[1..5].copy_from_slice(&(n as u32).to_le_bytes());
                 stream.write_all(&hdr).await?;
-                stream.write_all(stdin_bytes).await?;
+                stream.write_all(&chunk[..n]).await?;
             }
+            // ShellPacket::CloseStdin = 4
             stream.write_all(&[4u8, 0, 0, 0, 0]).await?;
+            stream.flush().await?;
 
             let mut stdout_buf = Vec::new();
             let mut stderr_buf = Vec::new();
@@ -300,8 +480,8 @@ impl AdbBridge {
                 stream.read_exact(&mut hdr).await?;
                 let pkt_id = hdr[0];
                 let pkt_len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-                if pkt_len > 16 * 1024 * 1024 {
-                    return Err(anyhow!("ADB shell v2 packet exceeds 16 MiB"));
+                if pkt_len > 32 * 1024 * 1024 {
+                    return Err(anyhow!("ADB shell v2 packet exceeds 32 MiB"));
                 }
                 let mut payload = vec![0u8; pkt_len];
                 if pkt_len > 0 {
@@ -317,7 +497,7 @@ impl AdbBridge {
                     _ => {}
                 }
             }
-            Ok((
+            Ok::<(String, String, u8), anyhow::Error>((
                 String::from_utf8_lossy(&stdout_buf).into_owned(),
                 String::from_utf8_lossy(&stderr_buf).into_owned(),
                 exit_code,
@@ -327,61 +507,165 @@ impl AdbBridge {
         .context("ADB shell v2 timed out")?
     }
 
-    /// Lists connected Android devices using `<2ms` TCP smart-socket (`127.0.0.1:5037` `host:devices-l`)
-    /// with automatic `adb devices -l` CLI fallback (which starts the ADB daemon if not running).
-    pub async fn list_devices(&self) -> Result<Vec<AdbDeviceInfo>> {
-        if let Ok(devices) = self.list_devices_smart_socket().await {
-            return Ok(devices);
+    /// Streams a file directly to Android via the native ADB `sync:` (`SEND`) binary protocol (zero `adb push` subprocess!).
+    pub async fn smart_sync_push_reader<R: AsyncRead + Unpin>(
+        &self,
+        serial: &str,
+        remote_path: &str,
+        mode: u32,
+        mtime_sec: u32,
+        reader: &mut R,
+    ) -> Result<()> {
+        let mut stream = self.smart_open_transport(serial, "sync:").await?;
+        let spec = format!("{remote_path},{mode}");
+        let mut send_hdr = Vec::with_capacity(8 + spec.len());
+        send_hdr.extend_from_slice(b"SEND");
+        send_hdr.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+        send_hdr.extend_from_slice(spec.as_bytes());
+        stream.write_all(&send_hdr).await?;
+
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            let mut data_hdr = [0u8; 8];
+            data_hdr[0..4].copy_from_slice(b"DATA");
+            data_hdr[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+            stream.write_all(&data_hdr).await?;
+            stream.write_all(&buf[..n]).await?;
         }
-        let out = self.run_adb(None, &["devices", "-l"]).await?;
-        Ok(parse_adb_devices_l(&out))
+
+        let mut done_hdr = [0u8; 8];
+        done_hdr[0..4].copy_from_slice(b"DONE");
+        done_hdr[4..8].copy_from_slice(&mtime_sec.to_le_bytes());
+        stream.write_all(&done_hdr).await?;
+        stream.flush().await?;
+
+        let mut resp_hdr = [0u8; 8];
+        stream.read_exact(&mut resp_hdr).await?;
+        let tag = &resp_hdr[0..4];
+        let msg_len =
+            u32::from_le_bytes([resp_hdr[4], resp_hdr[5], resp_hdr[6], resp_hdr[7]]) as usize;
+        if tag == b"OKAY" {
+            Ok(())
+        } else if tag == b"FAIL" {
+            let mut err_buf = vec![0u8; msg_len.min(65536)];
+            if !err_buf.is_empty() {
+                let _ = stream.read_exact(&mut err_buf).await;
+            }
+            Err(anyhow!(
+                "ADB sync SEND failed for {remote_path}: {}",
+                String::from_utf8_lossy(&err_buf)
+            ))
+        } else {
+            Err(anyhow!(
+                "unexpected ADB sync reply: {:?}",
+                String::from_utf8_lossy(tag)
+            ))
+        }
+    }
+
+    /// Zero-temp-file single-APK streaming installer via native ADB smart-socket:
+    /// streams exact `<length>` APK bytes directly into `exec:cmd package install -r -t -S <length>`.
+    pub async fn smart_install_apk_stream<R: AsyncRead + Unpin>(
+        &self,
+        serial: &str,
+        apk_reader: &mut R,
+        length: u64,
+        extra_flags: &str,
+    ) -> Result<String> {
+        let svc = if extra_flags.trim().is_empty() {
+            format!("exec:cmd package install -r -t -S {length}")
+        } else {
+            format!("exec:cmd package install -r -t {} -S {length}", extra_flags.trim())
+        };
+        let mut stream = self.smart_open_transport(serial, &svc).await?;
+        let mut buf = vec![0u8; 65536];
+        let mut remaining = length;
+        while remaining > 0 {
+            let to_read = (remaining.min(buf.len() as u64)) as usize;
+            let n = apk_reader.read(&mut buf[..to_read]).await?;
+            if n == 0 {
+                return Err(anyhow!(
+                    "unexpected EOF while streaming APK ({remaining} bytes remaining)"
+                ));
+            }
+            stream.write_all(&buf[..n]).await?;
+            remaining -= n as u64;
+        }
+        stream.flush().await?;
+
+        let mut reply_bytes = Vec::new();
+        stream.read_to_end(&mut reply_bytes).await?;
+        let reply = String::from_utf8_lossy(&reply_bytes).trim().to_string();
+        if !reply.contains("Success") {
+            return Err(anyhow!(
+                "{}",
+                if reply.is_empty() {
+                    "package install returned empty response".to_string()
+                } else {
+                    reply
+                }
+            ));
+        }
+        Ok(reply)
+    }
+
+    /// Lists connected Android devices via native TCP smart-socket (`127.0.0.1:5037` `host:devices-l`).
+    pub async fn list_devices(&self) -> Result<Vec<AdbDeviceInfo>> {
+        self.list_devices_smart_socket().await
     }
 
     pub async fn pair_wireless(&self, host_port: &str, pairing_code: &str) -> Result<String> {
-        if let Ok(mut stream) = connect_adb_smart_socket().await {
-            let svc = format!("host:pair:{pairing_code}:{host_port}");
-            if adb_smart_request(&mut stream, &svc).await.is_ok() {
-                if let Ok(reply) = adb_smart_read_len_string(&mut stream).await {
-                    if reply.starts_with("Successfully paired") {
-                        return Ok(reply);
-                    }
-                    return Err(anyhow!(reply));
-                }
-            }
+        let mut stream = self.connect_smart_socket().await?;
+        let svc = format!("host:pair:{pairing_code}:{host_port}");
+        adb_smart_request(&mut stream, &svc).await?;
+        let reply = adb_smart_read_len_string(&mut stream).await?;
+        if reply.starts_with("Successfully paired") {
+            Ok(reply)
+        } else {
+            Err(anyhow!(reply))
         }
-        self.run_adb(None, &["pair", host_port, pairing_code]).await
     }
 
     pub async fn connect_wireless(&self, host_port: &str) -> Result<String> {
-        if let Ok(mut stream) = connect_adb_smart_socket().await {
-            let svc = format!("host:connect:{host_port}");
-            if adb_smart_request(&mut stream, &svc).await.is_ok() {
-                if let Ok(reply) = adb_smart_read_len_string(&mut stream).await {
-                    if reply.starts_with("connected to") || reply.starts_with("already connected") {
-                        return Ok(reply);
-                    }
-                    return Err(anyhow!(reply));
-                }
-            }
+        let mut stream = self.connect_smart_socket().await?;
+        let svc = format!("host:connect:{host_port}");
+        adb_smart_request(&mut stream, &svc).await?;
+        let reply = adb_smart_read_len_string(&mut stream).await?;
+        if reply.starts_with("connected to") || reply.starts_with("already connected") {
+            Ok(reply)
+        } else {
+            Err(anyhow!(reply))
         }
-        self.run_adb(None, &["connect", host_port]).await
     }
 
-    /// Clamps Android STREAM_MUSIC (and STREAM_VOICE_CALL) volume down to minimum audible level (`1 / 15`).
+    pub async fn disconnect_wireless(&self, host_port: &str) -> Result<String> {
+        let mut stream = self.connect_smart_socket().await?;
+        let svc = format!("host:disconnect:{host_port}");
+        adb_smart_request(&mut stream, &svc).await?;
+        adb_smart_read_len_string(&mut stream).await
+    }
+
+    /// Clamps Android `STREAM_MUSIC` (3) and `STREAM_VOICE_CALL` (0) down to minimum safe level (`1 / 15`).
     pub async fn enforce_minimum_safe_volume(&self, serial: &str) -> Result<()> {
-        let cmd = "cmd media_session volume --stream 3 --set 1 || media volume --stream 3 --set 1; cmd media_session volume --stream 0 --set 1 >/dev/null 2>&1 || true";
         if self
-            .smart_shell_v2(serial, cmd, &[], Duration::from_secs(4))
+            .smart_shell_v2(serial, SAFE_VOLUME_CLAMP_SHELL_CMD, &[], Duration::from_secs(4))
             .await
             .is_err()
         {
-            let _ = self.run_adb(Some(serial), &["shell", cmd]).await;
+            let _ = self
+                .run_adb(Some(serial), &["shell", SAFE_VOLUME_CLAMP_SHELL_CMD])
+                .await;
         }
         Ok(())
     }
 
-    /// Deploys `openmeld-server.dex` (and optionally `openmeld-helper.apk` verified against `versionName=0.3.0`),
-    /// starts the UID 2000 server, and sets up an `adb forward` local port to `localabstract:openmeld`.
+    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.4.0`)
+    /// entirely over native ADB TCP smart-sockets (`sync:`, `exec:cmd package install`, `shell,v2,raw:`, `forward:`),
+    /// starts the UID 2000 server, and forwards a local TCP port to `localabstract:openmeld`.
     pub async fn bootstrap_device_server(
         &self,
         serial: &str,
@@ -392,209 +676,458 @@ impl AdbBridge {
         if !dex_local_path.exists() {
             return Err(anyhow!("server DEX missing at {:?}", dex_local_path));
         }
-        let dex_str = dex_local_path
-            .to_str()
-            .ok_or_else(|| anyhow!("invalid dex path"))?;
-        self.run_adb(Some(serial), &["push", dex_str, REMOTE_DEX_PATH])
-            .await?;
+
+        let mtime_sec = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(1_700_000_000);
+        {
+            let mut dex_file = tokio::fs::File::open(dex_local_path).await?;
+            if self
+                .smart_sync_push_reader(serial, REMOTE_DEX_PATH, 0o644, mtime_sec, &mut dex_file)
+                .await
+                .is_err()
+            {
+                let dex_str = dex_local_path
+                    .to_str()
+                    .ok_or_else(|| anyhow!("invalid dex path"))?;
+                self.run_adb(Some(serial), &["push", dex_str, REMOTE_DEX_PATH])
+                    .await?;
+            }
+        }
 
         if let Some(apk) = apk_local_path {
             if apk.exists() {
                 let ver_cmd =
                     "dumpsys package org.openmeld.helper 2>/dev/null | grep versionName || true";
-                let ver_check = match self
+                let (ver_check, _, _) = self
                     .smart_shell_v2(serial, ver_cmd, &[], Duration::from_secs(6))
                     .await
-                {
-                    Ok((out, _, _)) => out,
-                    Err(_) => self
-                        .run_adb(Some(serial), &["shell", ver_cmd])
-                        .await
-                        .unwrap_or_default(),
-                };
+                    .unwrap_or_default();
                 let expected_tag = format!("versionName={HELPER_EXPECTED_VERSION_NAME}");
                 if !ver_check.contains(&expected_tag) {
-                    if let Some(apk_str) = apk.to_str() {
-                        if self
-                            .run_adb(Some(serial), &["install", "-r", "-g", apk_str])
-                            .await
-                            .is_err()
-                        {
-                            // Handle signature rotation from older ephemeral CI debug keystores cleanly
-                            let _ = self
-                                .run_adb(Some(serial), &["uninstall", "org.openmeld.helper"])
-                                .await;
-                            let _ = self
-                                .run_adb(Some(serial), &["install", "-r", "-g", apk_str])
-                                .await;
-                        }
+                    let apk_len = tokio::fs::metadata(apk).await?.len();
+                    let mut apk_file = tokio::fs::File::open(apk).await?;
+                    if self
+                        .smart_install_apk_stream(serial, &mut apk_file, apk_len, "-g")
+                        .await
+                        .is_err()
+                    {
+                        // Handle keystore rotation from older CI builds cleanly
+                        let _ = self
+                            .smart_shell_v2(
+                                serial,
+                                "pm uninstall org.openmeld.helper >/dev/null 2>&1 || true",
+                                &[],
+                                Duration::from_secs(8),
+                            )
+                            .await;
+                        let mut retry_file = tokio::fs::File::open(apk).await?;
+                        let _ = self
+                            .smart_install_apk_stream(serial, &mut retry_file, apk_len, "-g")
+                            .await;
                     }
                 }
             }
         }
 
-        // Kill stale server instance in an isolated shell using [o]rg regex so pkill never matches its own subshell
-        let _ = self
-            .run_adb(
-                Some(serial),
-                &[
-                    "shell",
-                    "pkill -f '[o]rg.openmeld.server.OpenMeldServer' >/dev/null 2>&1 || true",
-                ],
-            )
-            .await;
-
-        let launch_cmd = format!(
-            "CLASSPATH={REMOTE_DEX_PATH} nohup app_process / {SERVER_MAIN_CLASS} --port {lan_listen_port} >/data/local/tmp/openmeld-server.log 2>&1 </dev/null &"
+        // Restart privileged server cleanly in an isolated session
+        let launch_script = format!(
+            "pkill -f '[o]rg.openmeld.server.OpenMeldServer' >/dev/null 2>&1 || true; \
+             (CLASSPATH={REMOTE_DEX_PATH} nohup app_process / {SERVER_MAIN_CLASS} --port {lan_listen_port} >/data/local/tmp/openmeld-server.log 2>&1 </dev/null &); \
+             am startservice -n org.openmeld.helper/.MeldBridgeService >/dev/null 2>&1 || true"
         );
-        self.run_adb(Some(serial), &["shell", &launch_cmd]).await?;
-
-        // Start helper foreground/binding receiver if installed
-        let _ = self
-            .run_adb(
-                Some(serial),
-                &[
-                    "shell",
-                    "am startservice -n org.openmeld.helper/.MeldBridgeService >/dev/null 2>&1 || true",
-                ],
-            )
-            .await;
+        self.smart_shell_v2(serial, &launch_script, &[], Duration::from_secs(10))
+            .await?;
 
         tokio::time::sleep(Duration::from_millis(350)).await;
 
-        if let Ok(port) = self
-            .smart_forward_port(serial, "localabstract:openmeld")
+        self.smart_forward_port(serial, "localabstract:openmeld")
             .await
-        {
-            return Ok(port);
-        }
-
-        let fwd_out = self
-            .run_adb(Some(serial), &["forward", "tcp:0", "localabstract:openmeld"])
-            .await?;
-        let port: u16 = fwd_out
-            .trim()
-            .parse()
-            .with_context(|| format!("unexpected adb forward port output: {}", fwd_out.trim()))?;
-        Ok(port)
     }
 
-    /// Installs single `.apk` or split `.apks / .apkm / .xapk` packages via `pm install-create / install-write / install-commit`.
+    /// Zero-temp-file streaming package installer supporting single `.apk` (`exec:cmd package install -r -t -S <length>`)
+    /// and split `.apks / .apkm / .xapk` bundles (`pm install-create -r -S <total>` -> streaming `pm install-write` ->
+    /// `pm install-commit`, with `pm install-abandon` rollback on error, plus streaming `sync:` `.obb` push to `/sdcard/Android/obb/<pkg>/`).
     pub async fn install_package_bundle(
         &self,
         serial: &str,
         path: &Path,
     ) -> Result<PackageMetadata> {
         let meta = inspect_package_file(path)?;
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("apk")
-            .to_ascii_lowercase();
 
-        if ext == "apk" {
-            let p_str = path.to_str().ok_or_else(|| anyhow!("invalid path"))?;
-            self.run_adb(Some(serial), &["install", "-r", p_str])
+        if meta.container_format.eq_ignore_ascii_case("APK") {
+            let len = tokio::fs::metadata(path).await?.len();
+            let mut file = tokio::fs::File::open(path).await?;
+            self.smart_install_apk_stream(serial, &mut file, len, "")
                 .await?;
             return Ok(meta);
         }
 
-        // Split bundle installation
-        let temp_dir = std::env::temp_dir().join(format!("openmeld_pkg_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir)?;
-
-        let mut split_paths = Vec::new();
-        let mut obb_paths = Vec::new();
+        // Split bundle (.apks / .xapk / .apkm): index ZIP entries without extracting temp files to disk!
+        let mut apk_entries: Vec<(u8, usize, String, u64)> = Vec::new();
+        let mut obb_entries: Vec<(usize, String)> = Vec::new();
         {
             let f = std::fs::File::open(path)?;
             let mut archive = zip::ZipArchive::new(f)?;
-            for i in 0..archive.len() {
-                let mut entry = archive.by_index(i)?;
+            for idx in 0..archive.len() {
+                let entry = archive.by_index_raw(idx)?;
                 let raw_name = entry.name().replace('\\', "/");
-                let safe_name = raw_name.rsplit('/').next().unwrap_or("part.bin").to_string();
-                if raw_name.ends_with(".apk") {
-                    let out_p = temp_dir.join(&safe_name);
-                    let mut out_f = std::fs::File::create(&out_p)?;
-                    std::io::copy(&mut entry, &mut out_f)?;
-                    split_paths.push(out_p);
-                } else if raw_name.ends_with(".obb") {
-                    let out_p = temp_dir.join(&safe_name);
-                    let mut out_f = std::fs::File::create(&out_p)?;
-                    std::io::copy(&mut entry, &mut out_f)?;
-                    obb_paths.push((safe_name, out_p));
+                let lower = raw_name.to_ascii_lowercase();
+                if lower.ends_with(".apk") {
+                    let score = if lower == "base.apk" || lower.ends_with("/base.apk") {
+                        0
+                    } else if lower.contains("base-") || lower == "base-master.apk" {
+                        1
+                    } else if !lower.contains("split") && !lower.contains("config.") {
+                        2
+                    } else {
+                        3
+                    };
+                    apk_entries.push((score, idx, raw_name, entry.size()));
+                } else if lower.ends_with(".obb") {
+                    let base_name = raw_name
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("main.obb")
+                        .to_string();
+                    obb_entries.push((idx, base_name));
                 }
             }
         }
 
-        let total_apk_size: u64 = split_paths
-            .iter()
-            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-            .sum();
-        let create_out = self
-            .run_adb(
-                Some(serial),
-                &["shell", &format!("pm install-create -r -S {total_apk_size}")],
-            )
-            .await?;
-        let session_id = create_out
-            .split('[')
-            .nth(1)
-            .and_then(|s| s.split(']').next())
-            .ok_or_else(|| anyhow!("failed to parse pm install session: {create_out}"))?
-            .trim()
-            .to_string();
+        if apk_entries.is_empty() {
+            return Err(anyhow!("bundle contains no installable .apk entries"));
+        }
+        apk_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
 
-        for (idx, sp) in split_paths.iter().enumerate() {
-            let sz = std::fs::metadata(sp)?.len();
-            let remote_tmp = format!("/data/local/tmp/openmeld_split_{idx}.apk");
-            self.run_adb(Some(serial), &["push", sp.to_str().unwrap(), &remote_tmp])
-                .await?;
-            self.run_adb(
-                Some(serial),
-                &[
-                    "shell",
-                    &format!(
-                        "pm install-write -S {sz} {session_id} split_{idx}.apk {remote_tmp} && rm -f {remote_tmp}"
-                    ),
-                ],
+        let total_apk_size: u64 = apk_entries.iter().map(|e| e.3).sum();
+        let (create_out, create_err, create_rc) = self
+            .smart_shell_v2(
+                serial,
+                &format!("pm install-create -r -t -S {total_apk_size}"),
+                &[],
+                Duration::from_secs(30),
             )
             .await?;
+        if create_rc != 0 || !create_out.trim_start().starts_with("Success") {
+            return Err(anyhow!(
+                "pm install-create failed: {} {}",
+                create_out.trim(),
+                create_err.trim()
+            ));
+        }
+        let session_id = parse_pm_install_session_id(&create_out).ok_or_else(|| {
+            anyhow!("failed to parse pm install-create session ID from: {create_out}")
+        })?;
+
+        let write_and_commit: Result<()> = async {
+            for (ord, &(_, zip_idx, _, split_len)) in apk_entries.iter().enumerate() {
+                let mut stream = self
+                    .smart_open_transport(
+                        serial,
+                        &format!(
+                            "exec:cmd package install-write -S {split_len} {session_id} {ord}.apk -"
+                        ),
+                    )
+                    .await?;
+
+                // Stream ZIP split entry in 64 KiB chunks directly into adbd transport socket
+                let path_owned = path.to_path_buf();
+                let (chunk_tx, mut chunk_rx) = mpsc::channel::<Result<Vec<u8>>>(8);
+                tokio::task::spawn_blocking(move || {
+                    let res: Result<()> = (|| {
+                        let f = std::fs::File::open(&path_owned)?;
+                        let mut archive = zip::ZipArchive::new(f)?;
+                        let mut entry = archive.by_index(zip_idx)?;
+                        let mut buf = vec![0u8; 65536];
+                        loop {
+                            let n = entry.read(&mut buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            if chunk_tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        let _ = chunk_tx.blocking_send(Err(e));
+                    }
+                });
+
+                let mut written = 0u64;
+                while let Some(item) = chunk_rx.recv().await {
+                    let bytes = item?;
+                    stream.write_all(&bytes).await?;
+                    written += bytes.len() as u64;
+                }
+                if written != split_len {
+                    return Err(anyhow!(
+                        "split {ord}.apk size mismatch (expected {split_len}, streamed {written})"
+                    ));
+                }
+                stream.flush().await?;
+
+                let mut reply_buf = Vec::new();
+                stream.read_to_end(&mut reply_buf).await?;
+                let reply = String::from_utf8_lossy(&reply_buf);
+                if !reply.contains("Success") {
+                    return Err(anyhow!(
+                        "pm install-write failed for split {ord}: {}",
+                        reply.trim()
+                    ));
+                }
+            }
+
+            let (commit_out, commit_err, commit_rc) = self
+                .smart_shell_v2(
+                    serial,
+                    &format!("pm install-commit {session_id}"),
+                    &[],
+                    Duration::from_secs(180),
+                )
+                .await?;
+            if commit_rc != 0 || !commit_out.contains("Success") {
+                return Err(anyhow!(
+                    "pm install-commit failed: {} {}",
+                    commit_out.trim(),
+                    commit_err.trim()
+                ));
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = write_and_commit {
+            // Mandatory rollback: abandon staged PackageManager session on failure
+            let _ = self
+                .smart_shell_v2(
+                    serial,
+                    &format!("pm install-abandon {session_id}"),
+                    &[],
+                    Duration::from_secs(10),
+                )
+                .await;
+            return Err(err);
         }
 
-        self.run_adb(
-            Some(serial),
-            &["shell", &format!("pm install-commit {session_id}")],
-        )
-        .await?;
-
-        if !obb_paths.is_empty() && !meta.package_name.is_empty() {
+        // Stream any `.obb` expansion payloads directly to `/sdcard/Android/obb/<package_name>/` over `sync:`
+        if !obb_entries.is_empty() && is_safe_android_package_name(&meta.package_name) {
             let obb_dir = format!("/sdcard/Android/obb/{}", meta.package_name);
             let _ = self
-                .run_adb(Some(serial), &["shell", &format!("mkdir -p {obb_dir}")])
-                .await;
-            for (obb_name, obb_local) in &obb_paths {
-                let _ = self
-                    .run_adb(
-                        Some(serial),
-                        &[
-                            "push",
-                            obb_local.to_str().unwrap(),
-                            &format!("{obb_dir}/{obb_name}"),
-                        ],
-                    )
-                    .await;
+                .smart_shell_v2(
+                    serial,
+                    &format!("mkdir -p {}", posix_single_quote(&obb_dir)),
+                    &[],
+                    Duration::from_secs(10),
+                )
+                .await?;
+
+            let mtime_sec = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as u32)
+                .unwrap_or(1_700_000_000);
+
+            for (zip_idx, obb_name) in obb_entries {
+                let safe_obb: String = obb_name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let remote_obb = format!("{obb_dir}/{safe_obb}");
+                let (mut pipe_tx, mut pipe_rx) = tokio::io::duplex(256 * 1024);
+                let path_owned = path.to_path_buf();
+                let rt_handle = tokio::runtime::Handle::current();
+
+                let producer = tokio::task::spawn_blocking(move || -> Result<()> {
+                    let f = std::fs::File::open(&path_owned)?;
+                    let mut archive = zip::ZipArchive::new(f)?;
+                    let mut entry = archive.by_index(zip_idx)?;
+                    let mut buf = vec![0u8; 65536];
+                    loop {
+                        let n = entry.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        rt_handle.block_on(pipe_tx.write_all(&buf[..n]))?;
+                    }
+                    rt_handle.block_on(pipe_tx.shutdown())?;
+                    Ok(())
+                });
+
+                self.smart_sync_push_reader(serial, &remote_obb, 0o664, mtime_sec, &mut pipe_rx)
+                    .await?;
+                producer
+                    .await
+                    .map_err(|e| anyhow!("OBB stream reader panicked: {e}"))??;
             }
         }
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
         Ok(meta)
+    }
+}
+
+// ==================== Outbound Priority Scheduling & Pointer Coalescing ====================
+
+#[derive(Debug, Clone)]
+enum RealTimeQueueItem {
+    FastInput(FastInputEvent),
+    FrameAck {
+        display_id: i32,
+        cumulative_bytes: u64,
+    },
+    RawFrame(WireFrame),
+}
+
+/// Decompiled `MirrorSessionCoordinator` parity:
+/// - Eliminates Head-of-Line blocking by keeping high-priority real-time traffic (`InputFast`,
+///   `CallAudioPcm`, `Ping/Pong`, `FrameAck`, `RequestSyncFrame`, `ImeCommitText`, and control packets)
+///   ahead of bulk `FileChunk` streams.
+/// - Performs in-place Move (`action == 2`) and Hover (`kind == 5`) pointer coalescing keyed by
+///   `(kind, display_id, pointer_count)` while preserving strict causal barriers (`Down`, `Up`, `Cancel`, `Key`).
+pub struct MirrorSessionCoordinator {
+    rt_queue: Mutex<VecDeque<RealTimeQueueItem>>,
+    notify: Notify,
+}
+
+impl Default for MirrorSessionCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MirrorSessionCoordinator {
+    pub fn new() -> Self {
+        Self {
+            rt_queue: Mutex::new(VecDeque::with_capacity(64)),
+            notify: Notify::new(),
+        }
+    }
+
+    /// Enqueues a `FastInputEvent`, coalescing un-flushed Move (`action == 2`) or Hover (`kind == 5`)
+    /// packets in-place for matching `(kind, display_id, pointer_count)` if no non-coalesceable barrier
+    /// event on the same `display_id` intervenes.
+    pub fn enqueue_fast_input(&self, ev: FastInputEvent) {
+        {
+            let mut q = self.rt_queue.lock();
+            let mut coalesced = false;
+            if ev.is_coalesceable_move_or_hover() {
+                for item in q.iter_mut().rev() {
+                    if let RealTimeQueueItem::FastInput(existing) = item {
+                        if existing.display_id == ev.display_id {
+                            if existing.is_coalesceable_move_or_hover()
+                                && existing.kind == ev.kind
+                                && existing.pointer_count == ev.pointer_count
+                            {
+                                *existing = ev;
+                                coalesced = true;
+                                break;
+                            } else if !existing.is_coalesceable_move_or_hover() {
+                                // Do not coalesce Move/Hover across a Down/Up/Cancel/Key barrier on this display!
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !coalesced {
+                q.push_back(RealTimeQueueItem::FastInput(ev));
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    /// Enqueues a real-time `ControlMessage`, coalescing un-flushed `FrameAck` credits per `display_id`.
+    pub fn enqueue_control(&self, msg: &ControlMessage) -> Result<()> {
+        if let ControlMessage::FrameAck {
+            display_id,
+            cumulative_bytes,
+        } = *msg
+        {
+            let mut q = self.rt_queue.lock();
+            for item in q.iter_mut().rev() {
+                if let RealTimeQueueItem::FrameAck {
+                    display_id: existing_disp,
+                    cumulative_bytes: ref mut existing_bytes,
+                } = item
+                {
+                    if *existing_disp == display_id {
+                        *existing_bytes = (*existing_bytes).max(cumulative_bytes);
+                        drop(q);
+                        self.notify.notify_one();
+                        return Ok(());
+                    }
+                }
+            }
+            q.push_back(RealTimeQueueItem::FrameAck {
+                display_id,
+                cumulative_bytes,
+            });
+            drop(q);
+            self.notify.notify_one();
+            return Ok(());
+        }
+
+        let frame = WireFrame::control(msg)?;
+        self.enqueue_realtime_frame(frame);
+        Ok(())
+    }
+
+    pub fn enqueue_realtime_frame(&self, frame: WireFrame) {
+        self.rt_queue
+            .lock()
+            .push_back(RealTimeQueueItem::RawFrame(frame));
+        self.notify.notify_one();
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.rt_queue.lock().is_empty()
+    }
+
+    pub async fn notified(&self) {
+        self.notify.notified().await;
+    }
+
+    /// Atomically drains all currently queued high-priority real-time frames in FIFO/coalesced order.
+    pub fn drain_frames(&self) -> Vec<WireFrame> {
+        let mut q = self.rt_queue.lock();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(q.len());
+        while let Some(item) = q.pop_front() {
+            match item {
+                RealTimeQueueItem::FastInput(ev) => out.push(ev.to_wire_frame()),
+                RealTimeQueueItem::FrameAck {
+                    display_id,
+                    cumulative_bytes,
+                } => {
+                    if let Ok(f) = WireFrame::control(&ControlMessage::FrameAck {
+                        display_id,
+                        cumulative_bytes,
+                    }) {
+                        out.push(f);
+                    }
+                }
+                RealTimeQueueItem::RawFrame(f) => out.push(f),
+            }
+        }
+        out
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     Control(ControlMessage),
+    /// Unknown future JSON `type` object forwarded verbatim without crashing or disconnecting.
+    RawControlJson(String),
     VideoFrame(Bytes),
     AudioFrame(Bytes),
     CameraFrame(Bytes),
@@ -635,8 +1168,7 @@ struct McpSessionState {
 }
 
 fn classify_mcp_role(el: &UiNodeSummary) -> &'static str {
-    let editable =
-        el.editable || el.class_name.to_ascii_lowercase().contains("edittext");
+    let editable = el.editable || el.class_name.to_ascii_lowercase().contains("edittext");
     if editable {
         return "input";
     }
@@ -669,6 +1201,8 @@ fn quote_mcp_str(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// Formats an accessibility element matching decompiled `McpPresentation.Line` 1:1:
+/// `[ref] role "label" @x,y state` (space-separated bare state words: `on`/`off`, `selected`, `focused`, `disabled`).
 fn format_mcp_element_line(ref_id: u32, role: &str, el: &UiNodeSummary) -> (String, String, String) {
     let editable = role == "input";
     let mut parts = vec![format!("[{ref_id}]"), role.to_string()];
@@ -709,21 +1243,17 @@ fn format_mcp_element_line(ref_id: u32, role: &str, el: &UiNodeSummary) -> (Stri
     let cy = ((el.bounds[1] + el.bounds[3]) as f64 / 2.0).round() as i32;
     parts.push(format!("@{cx},{cy}"));
 
-    let mut states = Vec::new();
     if el.checkable {
-        states.push(if el.checked { "on" } else { "off" });
+        parts.push(if el.checked { "on" } else { "off" }.to_string());
     }
     if el.selected {
-        states.push("selected");
+        parts.push("selected".to_string());
     }
     if el.focused {
-        states.push("focused");
+        parts.push("focused".to_string());
     }
     if !el.enabled {
-        states.push("disabled");
-    }
-    if !states.is_empty() {
-        parts.push(format!("({})", states.join(", ")));
+        parts.push("disabled".to_string());
     }
 
     let short_name = if primary_label.is_empty() {
@@ -756,7 +1286,6 @@ impl McpSessionState {
             self.last_height = height;
         }
 
-        // Compute stable RefKeys matching McpPresentation.IdentityKeys
         let raw_keys: Vec<String> = elements
             .iter()
             .map(|el| {
@@ -962,7 +1491,10 @@ pub fn resolve_android_keycode(key_name: &str) -> Option<i32> {
 
 /// Computes directional swipe `(start_x, start_y, end_x, end_y)` inside `[left, top, right, bottom]`
 /// (`"down"` scrolls down to reveal content below).
-pub fn compute_directional_swipe(bounds: [i32; 4], direction: &str) -> Result<(f32, f32, f32, f32)> {
+pub fn compute_directional_swipe(
+    bounds: [i32; 4],
+    direction: &str,
+) -> Result<(f32, f32, f32, f32)> {
     let left = bounds[0] as f32;
     let top = bounds[1] as f32;
     let w = (bounds[2] - bounds[0]).max(1) as f32;
@@ -986,7 +1518,9 @@ pub fn compute_directional_swipe(bounds: [i32; 4], direction: &str) -> Result<(f
 pub fn resolve_launch_target(query: &str, catalog: &[AppEntry]) -> Result<(String, String)> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return Err(anyhow!("phone_launch requires a non-empty app name or package"));
+        return Err(anyhow!(
+            "phone_launch_app requires a non-empty app name or package"
+        ));
     }
 
     if let Some(exact_pkg) = catalog.iter().find(|a| a.package_name == trimmed) {
@@ -1016,7 +1550,8 @@ pub fn resolve_launch_target(query: &str, catalog: &[AppEntry]) -> Result<(Strin
             .collect()
     };
 
-    let distinct_pkgs: BTreeSet<&str> = candidates.iter().map(|a| a.package_name.as_str()).collect();
+    let distinct_pkgs: BTreeSet<&str> =
+        candidates.iter().map(|a| a.package_name.as_str()).collect();
     if distinct_pkgs.len() == 1 {
         let hit = candidates[0];
         let label = if hit.label.is_empty() {
@@ -1033,7 +1568,7 @@ pub fn resolve_launch_target(query: &str, catalog: &[AppEntry]) -> Result<(Strin
             .map(|a| format!("{} — {}", a.label, a.package_name))
             .collect();
         return Err(anyhow!(
-            "Several apps match \"{trimmed}\"; call phone_launch with one package:\n{}",
+            "Several apps match \"{trimmed}\"; call phone_launch_app with one package:\n{}",
             options.join("\n")
         ));
     }
@@ -1052,14 +1587,21 @@ pub struct MeldSession {
     pub device_hello: RwLock<Option<ControlMessage>>,
     pub mounted_sync_root: RwLock<Option<PathBuf>>,
     pub vfs_cache: Arc<BoundedVfsCache>,
+    pub cached_video_configs: RwLock<HashMap<i32, Bytes>>,
+    pub cached_video_keyframes: RwLock<HashMap<i32, Bytes>>,
     session_epoch: Instant,
-    tx_writer: mpsc::Sender<WireFrame>,
+    coordinator: Arc<MirrorSessionCoordinator>,
+    tx_bulk_chunks: mpsc::Sender<WireFrame>,
     event_bus: broadcast::Sender<SessionEvent>,
     next_req_id: AtomicU64,
+    mcp_step_seq: AtomicU64,
+    mcp_paused: AtomicBool,
+    mcp_resume_note_pending: AtomicBool,
     pending_control: Arc<Mutex<HashMap<u64, oneshot::Sender<ControlMessage>>>>,
     pending_chunks: Arc<Mutex<HashMap<u64, mpsc::Sender<Bytes>>>>,
     connected: Arc<AtomicBool>,
     last_clipboard_sha256: Mutex<String>,
+    latest_clipboard_text: RwLock<Option<String>>,
     mcp_state: Mutex<McpSessionState>,
     cached_apps: RwLock<Vec<AppEntry>>,
     task_aborts: Mutex<Vec<tokio::task::AbortHandle>>,
@@ -1090,7 +1632,8 @@ impl MeldSession {
             stream_opt.ok_or_else(|| anyhow!("failed to connect to {addr}: {:?}", last_err))?;
         let (mut reader, mut writer) = stream.into_split();
 
-        let (tx_writer, mut rx_writer) = mpsc::channel::<WireFrame>(512);
+        let coordinator = Arc::new(MirrorSessionCoordinator::new());
+        let (tx_bulk_chunks, mut rx_bulk_chunks) = mpsc::channel::<WireFrame>(64);
         let (event_bus, _) = broadcast::channel::<SessionEvent>(512);
         let pending_control: Arc<Mutex<HashMap<u64, oneshot::Sender<ControlMessage>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -1106,45 +1649,97 @@ impl MeldSession {
                 32 * 1024 * 1024,
                 Duration::from_secs(15),
             )),
+            cached_video_configs: RwLock::new(HashMap::new()),
+            cached_video_keyframes: RwLock::new(HashMap::new()),
             session_epoch: Instant::now(),
-            tx_writer: tx_writer.clone(),
+            coordinator: coordinator.clone(),
+            tx_bulk_chunks,
             event_bus: event_bus.clone(),
             next_req_id: AtomicU64::new(1),
+            mcp_step_seq: AtomicU64::new(1),
+            mcp_paused: AtomicBool::new(false),
+            mcp_resume_note_pending: AtomicBool::new(false),
             pending_control: pending_control.clone(),
             pending_chunks: pending_chunks.clone(),
             connected: connected.clone(),
             last_clipboard_sha256: Mutex::new(String::new()),
+            latest_clipboard_text: RwLock::new(None),
             mcp_state: Mutex::new(McpSessionState::default()),
             cached_apps: RwLock::new(Vec::new()),
             task_aborts: Mutex::new(Vec::new()),
         });
 
-        // Writer loop
+        // Priority Writer Loop: ALWAYS drains High-Priority Real-Time packets ahead of Bulk Data (`FileChunk`)!
         let connected_w = connected.clone();
+        let coord_w = coordinator.clone();
         let writer_join = tokio::spawn(async move {
-            while let Some(frame) = rx_writer.recv().await {
-                if frame.write_to(&mut writer).await.is_err() {
-                    break;
+            'writer_loop: loop {
+                // 1) Drain all queued real-time / coalesced packets immediately
+                loop {
+                    let rt_batch = coord_w.drain_frames();
+                    if rt_batch.is_empty() {
+                        break;
+                    }
+                    for frame in rt_batch {
+                        if frame.write_to(&mut writer).await.is_err() {
+                            break 'writer_loop;
+                        }
+                    }
+                }
+
+                // 2) Wait with strict bias toward real-time notifications; write at most ONE bulk FileChunk
+                //    before looping back to check/drain real-time packets!
+                tokio::select! {
+                    biased;
+                    _ = coord_w.notified() => {}
+                    bulk_opt = rx_bulk_chunks.recv() => {
+                        match bulk_opt {
+                            Some(bulk_frame) => {
+                                if bulk_frame.write_to(&mut writer).await.is_err() {
+                                    break 'writer_loop;
+                                }
+                            }
+                            None => {
+                                // Session shutting down once real-time queue is also empty
+                                if !coord_w.has_pending() {
+                                    break 'writer_loop;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             connected_w.store(false, Ordering::SeqCst);
         });
         session.task_aborts.lock().push(writer_join.abort_handle());
 
-        // Reader loop
+        // Reader Loop (resilient to unknown future JSON `type` messages!)
         let session_r = session.clone();
         let reader_join = tokio::spawn(async move {
             loop {
                 match WireFrame::read_from(&mut reader).await {
                     Ok(frame) => match frame.frame_type {
                         FrameType::Ping => {
-                            let _ = session_r.tx_writer.try_send(WireFrame {
+                            session_r.coordinator.enqueue_realtime_frame(WireFrame {
                                 frame_type: FrameType::Pong,
                                 payload: frame.payload,
                             });
                         }
                         FrameType::Pong => {}
                         FrameType::VideoH264 => {
+                            if let Ok((hdr, _)) = VideoFrameHeader::parse(frame.payload.clone()) {
+                                if hdr.is_config {
+                                    session_r
+                                        .cached_video_configs
+                                        .write()
+                                        .insert(hdr.display_id, frame.payload.clone());
+                                } else if hdr.is_keyframe {
+                                    session_r
+                                        .cached_video_keyframes
+                                        .write()
+                                        .insert(hdr.display_id, frame.payload.clone());
+                                }
+                            }
                             let _ = session_r
                                 .event_bus
                                 .send(SessionEvent::VideoFrame(frame.payload));
@@ -1190,26 +1785,58 @@ impl MeldSession {
                             }
                         }
                         FrameType::ControlJson => {
-                            if let Ok(msg) =
-                                serde_json::from_slice::<ControlMessage>(&frame.payload)
-                            {
-                                match &msg {
-                                    ControlMessage::DeviceHello { .. } => {
-                                        *session_r.device_hello.write() = Some(msg.clone());
+                            match serde_json::from_slice::<ControlMessage>(&frame.payload) {
+                                Ok(msg) => {
+                                    match &msg {
+                                        ControlMessage::DeviceHello { .. } => {
+                                            *session_r.device_hello.write() = Some(msg.clone());
+                                        }
+                                        ControlMessage::ListAppsResponse { apps } => {
+                                            *session_r.cached_apps.write() = apps.clone();
+                                        }
+                                        ControlMessage::ClipboardUpdate { text, .. } => {
+                                            if let Some(t) = text {
+                                                *session_r.latest_clipboard_text.write() =
+                                                    Some(t.clone());
+                                            }
+                                        }
+                                        ControlMessage::DisplayClosed { display_id } => {
+                                            session_r
+                                                .cached_video_configs
+                                                .write()
+                                                .remove(display_id);
+                                            session_r
+                                                .cached_video_keyframes
+                                                .write()
+                                                .remove(display_id);
+                                        }
+                                        _ => {}
                                     }
-                                    ControlMessage::ListAppsResponse { apps } => {
-                                        *session_r.cached_apps.write() = apps.clone();
+                                    if let Some(req_id) = extract_response_req_id(&msg) {
+                                        let waiter =
+                                            session_r.pending_control.lock().remove(&req_id);
+                                        if let Some(w) = waiter {
+                                            let _ = w.send(msg);
+                                            continue;
+                                        }
                                     }
-                                    _ => {}
+                                    let _ = session_r.event_bus.send(SessionEvent::Control(msg));
                                 }
-                                if let Some(req_id) = extract_response_req_id(&msg) {
-                                    let waiter = session_r.pending_control.lock().remove(&req_id);
-                                    if let Some(w) = waiter {
-                                        let _ = w.send(msg);
-                                        continue;
+                                Err(_) => {
+                                    // Unknown future JSON `type` from Android: NEVER crash or disconnect!
+                                    if let Ok(val) =
+                                        serde_json::from_slice::<serde_json::Value>(&frame.payload)
+                                    {
+                                        if val.is_object() {
+                                            let raw_str =
+                                                String::from_utf8_lossy(&frame.payload)
+                                                    .into_owned();
+                                            let _ = session_r
+                                                .event_bus
+                                                .send(SessionEvent::RawControlJson(raw_str));
+                                        }
                                     }
                                 }
-                                let _ = session_r.event_bus.send(SessionEvent::Control(msg));
                             }
                         }
                         FrameType::InputFast => {}
@@ -1228,7 +1855,7 @@ impl MeldSession {
         });
         session.task_aborts.lock().push(reader_join.abort_handle());
 
-        // Send DesktopHello immediately
+        // Send DesktopHello immediately over real-time queue
         session
             .send_control(&ControlMessage::DesktopHello {
                 client_name: "OpenMeld Desktop".to_string(),
@@ -1245,6 +1872,76 @@ impl MeldSession {
         self.connected.load(Ordering::SeqCst)
     }
 
+    pub fn set_mcp_paused(&self, paused: bool) {
+        let was_paused = self.mcp_paused.swap(paused, Ordering::SeqCst);
+        if was_paused && !paused {
+            self.mcp_resume_note_pending.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn is_mcp_paused(&self) -> bool {
+        self.mcp_paused.load(Ordering::SeqCst)
+    }
+
+    fn take_mcp_resume_note(&self) -> Option<&'static str> {
+        if self.mcp_resume_note_pending.swap(false, Ordering::SeqCst) {
+            Some("Note: the user operated the phone and has handed control back; the screen may have changed.")
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_mcp_activity_step(
+        &self,
+        task_id: &str,
+        task_name: &str,
+        tool: &str,
+        kind: &str,
+        summary: &str,
+        display_id: i32,
+        element_ref: Option<u32>,
+        bounds: Option<[i32; 4]>,
+        x: Option<f32>,
+        y: Option<f32>,
+        end_x: Option<f32>,
+        end_y: Option<f32>,
+    ) {
+        let step_id = self.mcp_step_seq.fetch_add(1, Ordering::Relaxed);
+        let fg_pkg = self.mcp_state.lock().last_screen_key.clone();
+        let resolved_task_name = if task_name.trim().is_empty() {
+            "Android Use AI 任务".to_string()
+        } else {
+            task_name.to_string()
+        };
+        let msg = ControlMessage::McpActivityStep {
+            id: format!("mcp-step-{step_id}"),
+            step_id,
+            task_id: task_id.to_string(),
+            task_name: resolved_task_name,
+            command: tool.to_string(),
+            tool: tool.to_string(),
+            kind: kind.to_string(),
+            state: "completed".to_string(),
+            summary: summary.to_string(),
+            package_name: fg_pkg,
+            display_id,
+            element_ref,
+            bounds,
+            bounds_left: bounds.map(|b| b[0]),
+            bounds_top: bounds.map(|b| b[1]),
+            bounds_right: bounds.map(|b| b[2]),
+            bounds_bottom: bounds.map(|b| b[3]),
+            x,
+            y,
+            end_x,
+            end_y,
+            timestamp_ms: now_unix_ms(),
+            paused: self.is_mcp_paused(),
+        };
+        let _ = self.event_bus.send(SessionEvent::Control(msg));
+    }
+
     pub fn shutdown(&self) {
         self.connected.store(false, Ordering::SeqCst);
         self.pending_control.lock().clear();
@@ -1255,10 +1952,23 @@ impl MeldSession {
     }
 
     pub fn send_control_nonblocking(&self, msg: &ControlMessage) -> Result<()> {
-        let frame = WireFrame::control(msg)?;
-        self.tx_writer
-            .try_send(frame)
-            .map_err(|_| anyhow!("session control queue full or closed"))
+        if !self.is_connected() {
+            return Err(anyhow!("session closed"));
+        }
+        if let ControlMessage::SetMcpPaused { paused } = *msg {
+            self.set_mcp_paused(paused);
+            return Ok(());
+        }
+        self.coordinator.enqueue_control(msg)
+    }
+
+    pub fn send_raw_control_json_nonblocking(&self, raw_json: Bytes) -> Result<()> {
+        if !self.is_connected() {
+            return Err(anyhow!("session closed"));
+        }
+        self.coordinator
+            .enqueue_realtime_frame(WireFrame::raw_control_json(raw_json));
+        Ok(())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
@@ -1270,32 +1980,31 @@ impl MeldSession {
     }
 
     pub async fn send_control(&self, msg: &ControlMessage) -> Result<()> {
-        let frame = WireFrame::control(msg)?;
-        self.tx_writer
-            .send(frame)
-            .await
-            .map_err(|_| anyhow!("session writer closed"))
+        self.send_control_nonblocking(msg)
     }
 
     pub fn send_fast_input(&self, ev: FastInputEvent) -> Result<()> {
-        let frame = ev.to_wire_frame();
-        self.tx_writer
-            .try_send(frame)
-            .map_err(|_| anyhow!("fast input queue full or closed"))
+        if !self.is_connected() {
+            return Err(anyhow!("session closed"));
+        }
+        self.coordinator.enqueue_fast_input(ev);
+        Ok(())
     }
 
     /// Sends a 16 kHz Mono PCM16LE uplink voice frame (`FrameType::CallAudioPcm = 0x0A`, `direction = 1`)
-    /// with a monotonic microsecond timestamp.
+    /// over the High-Priority Real-Time lane so call audio NEVER stalls behind file transfers.
     pub fn send_call_audio_uplink(&self, pcm16le: &[u8]) -> Result<()> {
+        if !self.is_connected() {
+            return Err(anyhow!("session closed"));
+        }
         let pts_us = self.session_epoch.elapsed().as_micros() as i64;
         let frame = CallAudioFrameHeader {
             direction: CallAudioFrameHeader::DIRECTION_UPLINK,
             pts_us,
         }
         .encode_frame(pcm16le);
-        self.tx_writer
-            .try_send(frame)
-            .map_err(|_| anyhow!("call audio uplink queue full or closed"))
+        self.coordinator.enqueue_realtime_frame(frame);
+        Ok(())
     }
 
     pub async fn set_clipboard_dedup(
@@ -1311,6 +2020,9 @@ impl MeldSession {
                 return Ok(false);
             }
             *last = sha256.clone();
+        }
+        if let Some(ref t) = text {
+            *self.latest_clipboard_text.write() = Some(t.clone());
         }
         self.send_control(&ControlMessage::ClipboardUpdate {
             mime: mime.to_string(),
@@ -1420,6 +2132,8 @@ impl MeldSession {
         })
         .await?;
 
+        // Bulk FileChunks route through the bounded bulk channel (`tx_bulk_chunks`), yielding between
+        // chunks to High-Priority Real-Time packets (`InputFast`, `CallAudioPcm`, `Ping/Pong`, `ControlJson`)!
         const CHUNK_SZ: usize = 256 * 1024;
         let mut offset = 0usize;
         if data.is_empty() {
@@ -1427,12 +2141,13 @@ impl MeldSession {
             buf.put_u64(req_id);
             buf.put_u64(0);
             buf.put_u8(1);
-            self.tx_writer
+            self.tx_bulk_chunks
                 .send(WireFrame {
                     frame_type: FrameType::FileChunk,
                     payload: buf.freeze(),
                 })
-                .await?;
+                .await
+                .map_err(|_| anyhow!("session bulk writer closed"))?;
         } else {
             while offset < data.len() {
                 let end = (offset + CHUNK_SZ).min(data.len());
@@ -1442,12 +2157,13 @@ impl MeldSession {
                 buf.put_u64(offset as u64);
                 buf.put_u8(eof);
                 buf.extend_from_slice(&data[offset..end]);
-                self.tx_writer
+                self.tx_bulk_chunks
                     .send(WireFrame {
                         frame_type: FrameType::FileChunk,
                         payload: buf.freeze(),
                     })
-                    .await?;
+                    .await
+                    .map_err(|_| anyhow!("session bulk writer closed"))?;
                 offset = end;
             }
         }
@@ -1463,18 +2179,15 @@ impl MeldSession {
         }
     }
 
-    pub async fn mcp_observe(
+    pub async fn mcp_observe(&self, include_screenshot: bool) -> Result<McpRawObservation> {
+        self.mcp_observe_on_display(include_screenshot, None).await
+    }
+
+    pub async fn mcp_observe_on_display(
         &self,
         include_screenshot: bool,
-    ) -> Result<(
-        i32,
-        i32,
-        String,
-        Vec<UiNodeSummary>,
-        Vec<String>,
-        Vec<String>,
-        Option<String>,
-    )> {
+        display_id: Option<i32>,
+    ) -> Result<McpRawObservation> {
         let req_id = self.next_id();
         let resp = self
             .request_control(
@@ -1482,6 +2195,7 @@ impl MeldSession {
                 ControlMessage::McpObserveRequest {
                     req_id,
                     include_screenshot,
+                    display_id,
                 },
                 Duration::from_secs(12),
             )
@@ -1538,13 +2252,40 @@ impl MeldSession {
         changes_only: bool,
         prefix_note: Option<&str>,
     ) -> Result<serde_json::Value> {
+        self.mcp_observe_formatted_on_display(
+            include_screenshot,
+            wait_ms,
+            changes_only,
+            prefix_note,
+            None,
+        )
+        .await
+    }
+
+    pub async fn mcp_observe_formatted_on_display(
+        &self,
+        include_screenshot: bool,
+        wait_ms: Option<u64>,
+        changes_only: bool,
+        prefix_note: Option<&str>,
+        display_id: Option<i32>,
+    ) -> Result<serde_json::Value> {
+        let resume_note = self.take_mcp_resume_note();
+        let effective_changes_only = if resume_note.is_some() {
+            false
+        } else {
+            changes_only
+        };
+
         let wait_budget_ms = wait_ms.unwrap_or(0).min(30_000);
         if wait_budget_ms > 0 {
             let baseline = self.mcp_state.lock().last_digest.clone();
             let deadline = Instant::now() + Duration::from_millis(wait_budget_ms);
             while Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                if let Ok((_, _, ref pkg, ref elems, _, _, _)) = self.mcp_observe(false).await {
+                if let Ok((_, _, ref pkg, ref elems, _, _, _)) =
+                    self.mcp_observe_on_display(false, display_id).await
+                {
                     let probe = format!(
                         "{}|{}|{}",
                         if pkg.is_empty() { "unknown" } else { pkg },
@@ -1568,7 +2309,9 @@ impl MeldSession {
             }
         }
 
-        let (w, h, pkg, elems, toasts, notifs, shot) = self.mcp_observe(include_screenshot).await?;
+        let (w, h, pkg, elems, toasts, notifs, shot) = self
+            .mcp_observe_on_display(include_screenshot, display_id)
+            .await?;
         let (mut formatted_text, cached_refs) = self.mcp_state.lock().update_and_render(
             w,
             h,
@@ -1576,17 +2319,21 @@ impl MeldSession {
             &elems,
             &toasts,
             &notifs,
-            changes_only,
+            effective_changes_only,
         );
         if let Some(note) = prefix_note {
             if !note.is_empty() {
                 formatted_text = format!("{note}\n{formatted_text}");
             }
         }
+        if let Some(rnote) = resume_note {
+            formatted_text = format!("{rnote}\n{formatted_text}");
+        }
 
         Ok(serde_json::json!({
             "ok": true,
             "serial": self.serial,
+            "display_id": display_id.unwrap_or(0),
             "display_width": w,
             "display_height": h,
             "foreground_package": pkg,
@@ -1599,7 +2346,11 @@ impl MeldSession {
         }))
     }
 
-    async fn resolve_mcp_ref(&self, ref_id: u32) -> Result<McpCachedElement> {
+    async fn resolve_mcp_ref(
+        &self,
+        ref_id: u32,
+        display_id: Option<i32>,
+    ) -> Result<McpCachedElement> {
         {
             let g = self.mcp_state.lock();
             if !g.active_elements.is_empty() {
@@ -1608,13 +2359,15 @@ impl MeldSession {
                 }
             }
         }
-        // Populate cache with a fresh observation and retry
-        let _ = self.mcp_observe_formatted(false, None, false, None).await?;
+        let _ = self
+            .mcp_observe_formatted_on_display(false, None, false, None, display_id)
+            .await?;
         let g = self.mcp_state.lock();
-        g.active_elements
-            .get(&ref_id)
-            .cloned()
-            .ok_or_else(|| anyhow!("There is no [{ref_id}] on this screen. Call phone_observe to refresh element refs."))
+        g.active_elements.get(&ref_id).cloned().ok_or_else(|| {
+            anyhow!(
+                "There is no [{ref_id}] on this screen. Call phone_observe / phone_screen to refresh element refs."
+            )
+        })
     }
 
     fn largest_scrollable_or_screen_bounds(&self) -> [i32; 4] {
@@ -1632,10 +2385,24 @@ impl MeldSession {
             return best.bounds;
         }
         let w = if g.last_width > 0 { g.last_width } else { 1080 };
-        let h = if g.last_height > 0 { g.last_height } else { 2400 };
+        let h = if g.last_height > 0 {
+            g.last_height
+        } else {
+            2400
+        };
         [0, 0, w, h]
     }
 }
+
+type McpRawObservation = (
+    i32,
+    i32,
+    String,
+    Vec<UiNodeSummary>,
+    Vec<String>,
+    Vec<String>,
+    Option<String>,
+);
 
 fn extract_response_req_id(msg: &ControlMessage) -> Option<u64> {
     match msg {
@@ -1650,12 +2417,27 @@ fn extract_response_req_id(msg: &ControlMessage) -> Option<u64> {
 }
 
 /// Local IPC RPC protocol (`127.0.0.1:27183`) allowing `openmeld-mcp-server` to drive
-/// the currently active desktop session (`[ref]` element cache/lookup, directional swipes,
-/// named keys, app label resolution, and mounted File Explorer / Finder SyncRoot path).
+/// the active desktop session with full `Android Use` tool parity and live `mcp_activity_step` emission.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonIpcRequest {
     ListSessions,
+    ConnectDevice {
+        #[serde(default)]
+        serial: Option<String>,
+        #[serde(default)]
+        task_id: Option<String>,
+        #[serde(default)]
+        task_name: Option<String>,
+    },
+    DisconnectDevice {
+        #[serde(default)]
+        serial: Option<String>,
+        #[serde(default)]
+        task_id: Option<String>,
+        #[serde(default)]
+        task_name: Option<String>,
+    },
     GetMountedFilesPath {
         #[serde(default)]
         serial: Option<String>,
@@ -1663,14 +2445,24 @@ pub enum DaemonIpcRequest {
     Observe {
         #[serde(default)]
         serial: Option<String>,
+        #[serde(default, alias = "displayId")]
+        display_id: Option<i32>,
         #[serde(default, alias = "waitMs")]
         wait_ms: Option<u64>,
         #[serde(default, alias = "screenshot")]
         include_screenshot: bool,
+        #[serde(default)]
+        task_id: Option<String>,
+        #[serde(default)]
+        task_name: Option<String>,
+        #[serde(default)]
+        tool_name: Option<String>,
     },
     Tap {
         #[serde(default)]
         serial: Option<String>,
+        #[serde(default, alias = "displayId")]
+        display_id: Option<i32>,
         #[serde(default, rename = "ref", alias = "element_ref")]
         element_ref: Option<u32>,
         #[serde(default)]
@@ -1679,10 +2471,20 @@ pub enum DaemonIpcRequest {
         y: Option<f32>,
         #[serde(default, alias = "longPress")]
         long_press: bool,
+        #[serde(default, alias = "durationMs")]
+        duration_ms: Option<u64>,
+        #[serde(default)]
+        task_id: Option<String>,
+        #[serde(default)]
+        task_name: Option<String>,
+        #[serde(default)]
+        tool_name: Option<String>,
     },
     Swipe {
         #[serde(default)]
         serial: Option<String>,
+        #[serde(default, alias = "displayId")]
+        display_id: Option<i32>,
         #[serde(default)]
         direction: Option<String>,
         #[serde(default, rename = "ref", alias = "element_ref")]
@@ -1697,37 +2499,131 @@ pub enum DaemonIpcRequest {
         y2: Option<f32>,
         #[serde(default = "default_swipe_duration_ms", alias = "durationMs")]
         duration_ms: u64,
+        #[serde(default)]
+        task_id: Option<String>,
+        #[serde(default)]
+        task_name: Option<String>,
+    },
+    Scroll {
+        #[serde(default)]
+        serial: Option<String>,
+        #[serde(default, alias = "displayId")]
+        display_id: Option<i32>,
+        #[serde(default)]
+        direction: Option<String>,
+        #[serde(default, rename = "ref", alias = "element_ref")]
+        element_ref: Option<u32>,
+        #[serde(default)]
+        x: Option<f32>,
+        #[serde(default)]
+        y: Option<f32>,
+        #[serde(default, alias = "deltaX")]
+        delta_x: Option<f32>,
+        #[serde(default, alias = "deltaY")]
+        delta_y: Option<f32>,
+        #[serde(default)]
+        task_id: Option<String>,
+        #[serde(default)]
+        task_name: Option<String>,
     },
     TypeText {
         #[serde(default)]
         serial: Option<String>,
+        #[serde(default, alias = "displayId")]
+        display_id: Option<i32>,
         text: String,
         #[serde(default, rename = "ref", alias = "element_ref")]
         element_ref: Option<u32>,
+        #[serde(default, alias = "clearFirst")]
+        clear_first: Option<bool>,
         #[serde(default)]
         append: bool,
         #[serde(default)]
         submit: bool,
+        #[serde(default)]
+        task_id: Option<String>,
+        #[serde(default)]
+        task_name: Option<String>,
     },
     PressKey {
         #[serde(default)]
         serial: Option<String>,
+        #[serde(default, alias = "displayId")]
+        display_id: Option<i32>,
         #[serde(default)]
         key: Option<String>,
         #[serde(default)]
         keycode: Option<i32>,
+        #[serde(default)]
+        task_id: Option<String>,
+        #[serde(default)]
+        task_name: Option<String>,
+        #[serde(default)]
+        tool_name: Option<String>,
     },
     LaunchApp {
         #[serde(default)]
         serial: Option<String>,
+        #[serde(default, alias = "displayId")]
+        display_id: Option<i32>,
         #[serde(default, alias = "package_name", alias = "package")]
         app: String,
+        #[serde(default, alias = "inFusionWindow")]
+        in_fusion_window: bool,
+        #[serde(default)]
+        task_id: Option<String>,
+        #[serde(default)]
+        task_name: Option<String>,
+        #[serde(default)]
+        tool_name: Option<String>,
     },
     ListApps {
         #[serde(default)]
         serial: Option<String>,
         #[serde(default)]
         query: Option<String>,
+    },
+    WaitFor {
+        #[serde(default)]
+        serial: Option<String>,
+        #[serde(default, alias = "displayId")]
+        display_id: Option<i32>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default, rename = "ref", alias = "element_ref")]
+        element_ref: Option<u32>,
+        #[serde(default)]
+        package: Option<String>,
+        #[serde(default)]
+        gone: bool,
+        #[serde(default = "default_wait_timeout_ms", alias = "timeoutMs")]
+        timeout_ms: u64,
+        #[serde(default)]
+        task_id: Option<String>,
+        #[serde(default)]
+        task_name: Option<String>,
+    },
+    Clipboard {
+        #[serde(default)]
+        serial: Option<String>,
+        #[serde(default, alias = "displayId")]
+        display_id: Option<i32>,
+        #[serde(default)]
+        action: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        paste: bool,
+        #[serde(default)]
+        task_id: Option<String>,
+        #[serde(default)]
+        task_name: Option<String>,
+    },
+    SetMcpPaused {
+        #[serde(default)]
+        serial: Option<String>,
+        #[serde(default)]
+        paused: bool,
     },
 }
 
@@ -1738,6 +2634,7 @@ pub async fn start_daemon_ipc_listener(
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
+            let _ = sock.set_nodelay(true);
             let sessions_c = sessions.clone();
             tokio::spawn(async move {
                 let mut len_buf = [0u8; 4];
@@ -1786,11 +2683,18 @@ pub async fn execute_ipc_on_single_session(
     handle_daemon_ipc_request(&rw, req).await
 }
 
-async fn perform_touch_tap(sess: &MeldSession, x: f32, y: f32, long_press: bool) {
+async fn perform_touch_tap(
+    sess: &MeldSession,
+    display_id: i32,
+    x: f32,
+    y: f32,
+    long_press: bool,
+    hold_ms: Option<u64>,
+) {
     if !long_press {
         let _ = sess.send_fast_input(FastInputEvent {
             kind: 0,
-            display_id: 0,
+            display_id,
             action: 0,
             pointer_count: 1,
             x1: x,
@@ -1801,7 +2705,7 @@ async fn perform_touch_tap(sess: &MeldSession, x: f32, y: f32, long_press: bool)
         tokio::time::sleep(Duration::from_millis(40)).await;
         let _ = sess.send_fast_input(FastInputEvent {
             kind: 0,
-            display_id: 0,
+            display_id,
             action: 1,
             pointer_count: 1,
             x1: x,
@@ -1810,27 +2714,28 @@ async fn perform_touch_tap(sess: &MeldSession, x: f32, y: f32, long_press: bool)
             ..Default::default()
         });
     } else {
-        // 650 ms stationary pointer hold for longPress
-        perform_touch_swipe(sess, x, y, x, y, 650).await;
+        let hold = hold_ms.unwrap_or(650).clamp(300, 3000);
+        perform_touch_swipe(sess, display_id, x, y, x, y, hold).await;
     }
 }
 
 async fn perform_touch_swipe(
     sess: &MeldSession,
+    display_id: i32,
     x1: f32,
     y1: f32,
     x2: f32,
     y2: f32,
     duration_ms: u64,
 ) {
-    let clamped_ms = duration_ms.clamp(80, 2000);
+    let clamped_ms = duration_ms.clamp(80, 3000);
     let steps = ((clamped_ms / 20).clamp(4, 32)) as usize;
     let step_sleep = Duration::from_millis(clamped_ms / (steps as u64));
     let started = Instant::now();
 
     let _ = sess.send_fast_input(FastInputEvent {
         kind: 0,
-        display_id: 0,
+        display_id,
         action: 0,
         pointer_count: 1,
         x1,
@@ -1844,7 +2749,7 @@ async fn perform_touch_swipe(
         let elapsed_us = started.elapsed().as_micros().min(u32::MAX as u128) as u32;
         let _ = sess.send_fast_input(FastInputEvent {
             kind: 0,
-            display_id: 0,
+            display_id,
             action: 2,
             pointer_count: 1,
             x1: x1 + (x2 - x1) * t,
@@ -1856,7 +2761,7 @@ async fn perform_touch_swipe(
     let total_us = (clamped_ms * 1000).min(u32::MAX as u64) as u32;
     let _ = sess.send_fast_input(FastInputEvent {
         kind: 0,
-        display_id: 0,
+        display_id,
         action: 1,
         pointer_count: 1,
         x1: x2,
@@ -1866,16 +2771,27 @@ async fn perform_touch_swipe(
     });
 }
 
-fn send_key_down_up(sess: &MeldSession, keycode: i32) {
+fn send_key_down_up(sess: &MeldSession, display_id: i32, keycode: i32) {
     for (action, timing_us) in [(0u8, 0u32), (1u8, 1000u32)] {
         let _ = sess.send_fast_input(FastInputEvent {
             kind: 2,
-            display_id: 0,
+            display_id,
             action,
             keycode,
             timing_us,
             ..Default::default()
         });
+    }
+}
+
+fn check_mcp_paused_error(sess: &MeldSession) -> Option<serde_json::Value> {
+    if sess.is_mcp_paused() {
+        Some(serde_json::json!({
+            "ok": false,
+            "error": "AI control is paused by the user in OpenMeld. Wait for the user to click Resume."
+        }))
+    } else {
+        None
     }
 }
 
@@ -1885,19 +2801,97 @@ pub async fn handle_daemon_ipc_request(
 ) -> serde_json::Value {
     match req {
         DaemonIpcRequest::ListSessions => {
-            let list: Vec<serde_json::Value> = sessions
+            let session_list: Vec<serde_json::Value> = sessions
                 .read()
                 .values()
                 .map(|s| {
                     serde_json::json!({
                         "serial": s.serial,
                         "connected": s.is_connected(),
+                        "mcp_paused": s.is_mcp_paused(),
                         "device": *s.device_hello.read(),
                         "mounted_path": *s.mounted_sync_root.read(),
                     })
                 })
                 .collect();
-            serde_json::json!({"ok": true, "sessions": list})
+            let adb_devices = AdbBridge::discover(None)
+                .list_devices()
+                .await
+                .unwrap_or_default();
+            serde_json::json!({
+                "ok": true,
+                "sessions": session_list,
+                "devices": adb_devices,
+            })
+        }
+        DaemonIpcRequest::ConnectDevice {
+            serial,
+            task_id,
+            task_name,
+        } => {
+            let Some(sess) = pick_session(sessions, serial.as_deref()) else {
+                return serde_json::json!({"ok": false, "error": "no active Android session"});
+            };
+            let tid = task_id.unwrap_or_default();
+            let tname = task_name.unwrap_or_default();
+            let summary = if tname.is_empty() {
+                format!("Connected to {}", sess.serial)
+            } else {
+                format!("Task: {tname}")
+            };
+            sess.emit_mcp_activity_step(
+                &tid,
+                &tname,
+                "phone_connect",
+                "Connect",
+                &summary,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            match sess
+                .mcp_observe_formatted_on_display(false, None, false, None, None)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+            }
+        }
+        DaemonIpcRequest::DisconnectDevice {
+            serial,
+            task_id,
+            task_name,
+        } => {
+            if let Some(sess) = pick_session(sessions, serial.as_deref()) {
+                sess.emit_mcp_activity_step(
+                    &task_id.unwrap_or_default(),
+                    &task_name.unwrap_or_default(),
+                    "phone_disconnect",
+                    "Disconnect",
+                    &format!("Disconnected MCP session from {}", sess.serial),
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                serde_json::json!({"ok": true, "serial": sess.serial, "disconnected": true})
+            } else {
+                serde_json::json!({"ok": true, "disconnected": true})
+            }
+        }
+        DaemonIpcRequest::SetMcpPaused { serial, paused } => {
+            let Some(sess) = pick_session(sessions, serial.as_deref()) else {
+                return serde_json::json!({"ok": false, "error": "no active Android session"});
+            };
+            sess.set_mcp_paused(paused);
+            serde_json::json!({"ok": true, "serial": sess.serial, "paused": paused})
         }
         DaemonIpcRequest::GetMountedFilesPath { serial } => {
             if let Some(sess) = pick_session(sessions, serial.as_deref()) {
@@ -1909,14 +2903,50 @@ pub async fn handle_daemon_ipc_request(
         }
         DaemonIpcRequest::Observe {
             serial,
+            display_id,
             wait_ms,
             include_screenshot,
+            task_id,
+            task_name,
+            tool_name,
         } => {
             let Some(sess) = pick_session(sessions, serial.as_deref()) else {
                 return serde_json::json!({"ok": false, "error": "no active Android session"});
             };
+            if let Some(paused_err) = check_mcp_paused_error(&sess) {
+                return paused_err;
+            }
+            let disp = display_id.unwrap_or(0);
+            let tool = tool_name.as_deref().unwrap_or("phone_observe");
+            let summary = if include_screenshot {
+                format!("Observe screen + PNG screenshot (display {disp})")
+            } else if let Some(ms) = wait_ms.filter(|&m| m > 0) {
+                format!("Observe screen (wait up to {ms} ms)")
+            } else {
+                format!("Observe screen (display {disp})")
+            };
+            sess.emit_mcp_activity_step(
+                &task_id.unwrap_or_default(),
+                &task_name.unwrap_or_default(),
+                tool,
+                "Observe",
+                &summary,
+                disp,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
             match sess
-                .mcp_observe_formatted(include_screenshot, wait_ms, false, None)
+                .mcp_observe_formatted_on_display(
+                    include_screenshot,
+                    wait_ms,
+                    false,
+                    None,
+                    display_id,
+                )
                 .await
             {
                 Ok(v) => v,
@@ -1925,39 +2955,78 @@ pub async fn handle_daemon_ipc_request(
         }
         DaemonIpcRequest::Tap {
             serial,
+            display_id,
             element_ref,
             x,
             y,
             long_press,
+            duration_ms,
+            task_id,
+            task_name,
+            tool_name,
         } => {
             let Some(sess) = pick_session(sessions, serial.as_deref()) else {
                 return serde_json::json!({"ok": false, "error": "no active Android session"});
             };
-            let (tx, ty) = if let Some(r) = element_ref {
-                match sess.resolve_mcp_ref(r).await {
+            if let Some(paused_err) = check_mcp_paused_error(&sess) {
+                return paused_err;
+            }
+            let disp = display_id.unwrap_or(0);
+            let (tx, ty, bounds, step_desc) = if let Some(r) = element_ref {
+                match sess.resolve_mcp_ref(r, display_id).await {
                     Ok(el) => {
                         if !el.enabled {
                             return serde_json::json!({"ok": false, "error": format!("[{r}] is disabled.")});
                         }
-                        (el.center_x, el.center_y)
+                        let desc = if el.label.is_empty() {
+                            format!("[{r}] {}", el.role)
+                        } else {
+                            format!("[{r}] {} \"{}\"", el.role, el.label)
+                        };
+                        (el.center_x, el.center_y, Some(el.bounds), desc)
                     }
                     Err(e) => return serde_json::json!({"ok": false, "error": e.to_string()}),
                 }
             } else if let (Some(px), Some(py)) = (x, y) {
-                (px, py)
+                (px, py, None, format!("@{},{}", px.round() as i32, py.round() as i32))
             } else {
-                return serde_json::json!({"ok": false, "error": "phone_tap requires ref, or both x and y."});
+                return serde_json::json!({"ok": false, "error": "phone_click / phone_tap requires ref, or both x and y."});
             };
 
-            perform_touch_tap(&sess, tx, ty, long_press).await;
+            let kind_str = if long_press { "LongPress" } else { "Click" };
+            let tool = tool_name.as_deref().unwrap_or(if long_press {
+                "phone_long_press"
+            } else {
+                "phone_click"
+            });
+            sess.emit_mcp_activity_step(
+                &task_id.unwrap_or_default(),
+                &task_name.unwrap_or_default(),
+                tool,
+                kind_str,
+                &format!("{kind_str} {step_desc}"),
+                disp,
+                element_ref,
+                bounds,
+                Some(tx),
+                Some(ty),
+                None,
+                None,
+            );
+
+            perform_touch_tap(&sess, disp, tx, ty, long_press, duration_ms).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
-            match sess.mcp_observe_formatted(false, None, true, None).await {
+            match sess
+                .mcp_observe_formatted_on_display(false, None, true, None, display_id)
+                .await
+            {
                 Ok(v) => v,
                 Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
             }
         }
         DaemonIpcRequest::Swipe {
             serial,
+            display_id,
             direction,
             element_ref,
             x1,
@@ -1965,30 +3034,64 @@ pub async fn handle_daemon_ipc_request(
             x2,
             y2,
             duration_ms,
+            task_id,
+            task_name,
         } => {
             let Some(sess) = pick_session(sessions, serial.as_deref()) else {
                 return serde_json::json!({"ok": false, "error": "no active Android session"});
             };
+            if let Some(paused_err) = check_mcp_paused_error(&sess) {
+                return paused_err;
+            }
+            let disp = display_id.unwrap_or(0);
+            let mut ref_bounds = None;
 
-            let (sx1, sy1, sx2, sy2) = if let Some(ref dir) = direction {
+            let (sx1, sy1, sx2, sy2, summary) = if let Some(ref dir) = direction {
                 let target_bounds = if let Some(r) = element_ref {
-                    match sess.resolve_mcp_ref(r).await {
-                        Ok(el) => el.bounds,
+                    match sess.resolve_mcp_ref(r, display_id).await {
+                        Ok(el) => {
+                            ref_bounds = Some(el.bounds);
+                            el.bounds
+                        }
                         Err(e) => return serde_json::json!({"ok": false, "error": e.to_string()}),
                     }
                 } else {
                     let need_observe = sess.mcp_state.lock().active_elements.is_empty();
                     if need_observe {
-                        let _ = sess.mcp_observe_formatted(false, None, false, None).await;
+                        let _ = sess
+                            .mcp_observe_formatted_on_display(false, None, false, None, display_id)
+                            .await;
                     }
                     sess.largest_scrollable_or_screen_bounds()
                 };
                 match compute_directional_swipe(target_bounds, dir) {
-                    Ok(pts) => pts,
+                    Ok((a, b, c, d)) => (
+                        a,
+                        b,
+                        c,
+                        d,
+                        if let Some(r) = element_ref {
+                            format!("Swipe {dir} on [{r}]")
+                        } else {
+                            format!("Swipe {dir}")
+                        },
+                    ),
                     Err(e) => return serde_json::json!({"ok": false, "error": e.to_string()}),
                 }
             } else if let (Some(a), Some(b), Some(c), Some(d)) = (x1, y1, x2, y2) {
-                (a, b, c, d)
+                (
+                    a,
+                    b,
+                    c,
+                    d,
+                    format!(
+                        "Swipe @{},{} -> @{},{}",
+                        a.round() as i32,
+                        b.round() as i32,
+                        c.round() as i32,
+                        d.round() as i32
+                    ),
+                )
             } else {
                 return serde_json::json!({
                     "ok": false,
@@ -1996,31 +3099,170 @@ pub async fn handle_daemon_ipc_request(
                 });
             };
 
-            perform_touch_swipe(&sess, sx1, sy1, sx2, sy2, duration_ms).await;
+            sess.emit_mcp_activity_step(
+                &task_id.unwrap_or_default(),
+                &task_name.unwrap_or_default(),
+                "phone_swipe",
+                "Swipe",
+                &summary,
+                disp,
+                element_ref,
+                ref_bounds,
+                Some(sx1),
+                Some(sy1),
+                Some(sx2),
+                Some(sy2),
+            );
+
+            perform_touch_swipe(&sess, disp, sx1, sy1, sx2, sy2, duration_ms).await;
             tokio::time::sleep(Duration::from_millis(350)).await;
-            match sess.mcp_observe_formatted(false, None, true, None).await {
+            match sess
+                .mcp_observe_formatted_on_display(false, None, true, None, display_id)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+            }
+        }
+        DaemonIpcRequest::Scroll {
+            serial,
+            display_id,
+            direction,
+            element_ref,
+            x,
+            y,
+            delta_x,
+            delta_y,
+            task_id,
+            task_name,
+        } => {
+            let Some(sess) = pick_session(sessions, serial.as_deref()) else {
+                return serde_json::json!({"ok": false, "error": "no active Android session"});
+            };
+            if let Some(paused_err) = check_mcp_paused_error(&sess) {
+                return paused_err;
+            }
+            let disp = display_id.unwrap_or(0);
+            let mut ref_bounds = None;
+
+            let target_bounds = if let Some(r) = element_ref {
+                match sess.resolve_mcp_ref(r, display_id).await {
+                    Ok(el) => {
+                        ref_bounds = Some(el.bounds);
+                        el.bounds
+                    }
+                    Err(e) => return serde_json::json!({"ok": false, "error": e.to_string()}),
+                }
+            } else {
+                let need_observe = sess.mcp_state.lock().active_elements.is_empty();
+                if need_observe {
+                    let _ = sess
+                        .mcp_observe_formatted_on_display(false, None, false, None, display_id)
+                        .await;
+                }
+                sess.largest_scrollable_or_screen_bounds()
+            };
+
+            let cx = x.unwrap_or(((target_bounds[0] + target_bounds[2]) as f32) * 0.5);
+            let cy = y.unwrap_or(((target_bounds[1] + target_bounds[3]) as f32) * 0.5);
+            let (dx, dy) = if let Some(ref dir) = direction {
+                match dir.trim().to_ascii_lowercase().as_str() {
+                    "down" => (0.0f32, -3.0f32),
+                    "up" => (0.0f32, 3.0f32),
+                    "right" => (-3.0f32, 0.0f32),
+                    "left" => (3.0f32, 0.0f32),
+                    other => {
+                        return serde_json::json!({
+                            "ok": false,
+                            "error": format!("direction must be up, down, left, or right (got '{other}')")
+                        })
+                    }
+                }
+            } else {
+                (delta_x.unwrap_or(0.0), delta_y.unwrap_or(-3.0))
+            };
+
+            let summary = if let Some(ref dir) = direction {
+                format!("Scroll {dir} @{},{}" , cx.round() as i32, cy.round() as i32)
+            } else {
+                format!("Scroll ({dx:.1}, {dy:.1}) @{},{}", cx.round() as i32, cy.round() as i32)
+            };
+            sess.emit_mcp_activity_step(
+                &task_id.unwrap_or_default(),
+                &task_name.unwrap_or_default(),
+                "phone_scroll",
+                "Scroll",
+                &summary,
+                disp,
+                element_ref,
+                ref_bounds,
+                Some(cx),
+                Some(cy),
+                None,
+                None,
+            );
+
+            // Inject native mouse wheel scroll (`kind = 1`) AND fallback touch drag if directional
+            let _ = sess.send_fast_input(FastInputEvent {
+                kind: 1,
+                display_id: disp,
+                action: 2,
+                pointer_count: 1,
+                x1: cx,
+                y1: cy,
+                scroll_x: dx,
+                scroll_y: dy,
+                ..Default::default()
+            });
+            if let Some(ref dir) = direction {
+                if let Ok((sx1, sy1, sx2, sy2)) = compute_directional_swipe(target_bounds, dir) {
+                    perform_touch_swipe(&sess, disp, sx1, sy1, sx2, sy2, 260).await;
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            match sess
+                .mcp_observe_formatted_on_display(false, None, true, None, display_id)
+                .await
+            {
                 Ok(v) => v,
                 Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
             }
         }
         DaemonIpcRequest::TypeText {
             serial,
+            display_id,
             text,
             element_ref,
+            clear_first,
             append,
             submit,
+            task_id,
+            task_name,
         } => {
             let Some(sess) = pick_session(sessions, serial.as_deref()) else {
                 return serde_json::json!({"ok": false, "error": "no active Android session"});
             };
+            if let Some(paused_err) = check_mcp_paused_error(&sess) {
+                return paused_err;
+            }
+            let disp = display_id.unwrap_or(0);
+            let mut ref_bounds = None;
+            let mut ref_xy = None;
+            let mut is_password = false;
+
             if let Some(r) = element_ref {
-                match sess.resolve_mcp_ref(r).await {
+                match sess.resolve_mcp_ref(r, display_id).await {
                     Ok(el) => {
                         if !el.enabled {
                             return serde_json::json!({"ok": false, "error": format!("[{r}] is disabled.")});
                         }
+                        ref_bounds = Some(el.bounds);
+                        ref_xy = Some((el.center_x, el.center_y));
+                        is_password = el.password;
                         if !el.focused || !el.editable {
-                            perform_touch_tap(&sess, el.center_x, el.center_y, false).await;
+                            perform_touch_tap(&sess, disp, el.center_x, el.center_y, false, None)
+                                .await;
                             tokio::time::sleep(Duration::from_millis(250)).await;
                         }
                     }
@@ -2028,46 +3270,91 @@ pub async fn handle_daemon_ipc_request(
                 }
             }
 
-            if !append {
-                // ImeEditorCommand 3 = SelectAll so subsequent ImeCommitText replaces existing field contents
+            let preview_txt = if is_password {
+                "••••••••".to_string()
+            } else if text.chars().count() > 36 {
+                format!("{}…", text.chars().take(36).collect::<String>())
+            } else {
+                text.clone()
+            };
+            let summary = if let Some(r) = element_ref {
+                format!("Type \"{preview_txt}\" into [{r}]")
+            } else {
+                format!("Type \"{preview_txt}\"")
+            };
+            sess.emit_mcp_activity_step(
+                &task_id.unwrap_or_default(),
+                &task_name.unwrap_or_default(),
+                "phone_type",
+                "Type",
+                &summary,
+                disp,
+                element_ref,
+                ref_bounds,
+                ref_xy.map(|p| p.0),
+                ref_xy.map(|p| p.1),
+                None,
+                None,
+            );
+
+            // `clear_first` takes precedence when explicitly supplied; otherwise defaults to `!append`
+            let should_clear_first = clear_first.unwrap_or(!append);
+            if should_clear_first {
+                // ImeEditorCommand(SelectAll = 3) selects all existing text so subsequent ImeCommitText replaces it!
                 let _ = sess
                     .send_control(&ControlMessage::ImeEditorCommand {
-                        display_id: 0,
+                        display_id: disp,
                         command: 3,
                     })
                     .await;
-                tokio::time::sleep(Duration::from_millis(40)).await;
+                tokio::time::sleep(Duration::from_millis(45)).await;
+                if text.is_empty() {
+                    send_key_down_up(&sess, disp, 67); // KEYCODE_DEL clears selection when text is empty
+                }
             }
 
-            let _ = sess
-                .send_control(&ControlMessage::ImeCommitText {
-                    display_id: 0,
-                    text,
-                })
-                .await;
+            if !text.is_empty() {
+                let _ = sess
+                    .send_control(&ControlMessage::ImeCommitText {
+                        display_id: disp,
+                        text,
+                    })
+                    .await;
+            }
 
             if submit {
                 tokio::time::sleep(Duration::from_millis(80)).await;
-                send_key_down_up(&sess, 66); // KEYCODE_ENTER
+                send_key_down_up(&sess, disp, 66); // KEYCODE_ENTER
             }
 
             tokio::time::sleep(Duration::from_millis(250)).await;
-            match sess.mcp_observe_formatted(false, None, true, None).await {
+            match sess
+                .mcp_observe_formatted_on_display(false, None, true, None, display_id)
+                .await
+            {
                 Ok(v) => v,
                 Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
             }
         }
         DaemonIpcRequest::PressKey {
             serial,
+            display_id,
             key,
             keycode,
+            task_id,
+            task_name,
+            tool_name,
         } => {
             let Some(sess) = pick_session(sessions, serial.as_deref()) else {
                 return serde_json::json!({"ok": false, "error": "no active Android session"});
             };
-            let resolved_code = if let Some(ref k_name) = key {
+            if let Some(paused_err) = check_mcp_paused_error(&sess) {
+                return paused_err;
+            }
+            let disp = display_id.unwrap_or(0);
+            let (resolved_code, key_label) = if let Some(ref k_name) = key {
                 match resolve_android_keycode(k_name) {
-                    Some(c) => c,
+                    Some(c) => (c, k_name.clone()),
                     None => {
                         return serde_json::json!({
                             "ok": false,
@@ -2076,22 +3363,52 @@ pub async fn handle_daemon_ipc_request(
                     }
                 }
             } else if let Some(code) = keycode {
-                code
+                (code, format!("keycode {code}"))
             } else {
-                return serde_json::json!({"ok": false, "error": "phone_key requires key or keycode."});
+                return serde_json::json!({"ok": false, "error": "phone_press_key / phone_key requires key or keycode."});
             };
 
-            send_key_down_up(&sess, resolved_code);
+            sess.emit_mcp_activity_step(
+                &task_id.unwrap_or_default(),
+                &task_name.unwrap_or_default(),
+                tool_name.as_deref().unwrap_or("phone_press_key"),
+                "Key",
+                &format!("Press key {key_label}"),
+                disp,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+
+            send_key_down_up(&sess, disp, resolved_code);
             tokio::time::sleep(Duration::from_millis(300)).await;
-            match sess.mcp_observe_formatted(false, None, true, None).await {
+            match sess
+                .mcp_observe_formatted_on_display(false, None, true, None, display_id)
+                .await
+            {
                 Ok(v) => v,
                 Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
             }
         }
-        DaemonIpcRequest::LaunchApp { serial, app } => {
+        DaemonIpcRequest::LaunchApp {
+            serial,
+            display_id,
+            app,
+            in_fusion_window,
+            task_id,
+            task_name,
+            tool_name,
+        } => {
             let Some(sess) = pick_session(sessions, serial.as_deref()) else {
                 return serde_json::json!({"ok": false, "error": "no active Android session"});
             };
+            if let Some(paused_err) = check_mcp_paused_error(&sess) {
+                return paused_err;
+            }
+            let disp = display_id.unwrap_or(0);
             let cached = sess.cached_apps.read().clone();
             let (resolved_pkg, resolved_label) = match resolve_launch_target(&app, &cached) {
                 Ok(pair) if !cached.is_empty() => pair,
@@ -2104,19 +3421,34 @@ pub async fn handle_daemon_ipc_request(
                 }
             };
 
+            sess.emit_mcp_activity_step(
+                &task_id.unwrap_or_default(),
+                &task_name.unwrap_or_default(),
+                tool_name.as_deref().unwrap_or("phone_launch_app"),
+                "Launch",
+                &format!("Launch {resolved_label} ({resolved_pkg})"),
+                disp,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+
             let _ = sess
                 .send_control(&ControlMessage::LaunchApp {
                     package_name: resolved_pkg.clone(),
-                    in_meld_window: false,
-                    width: 0,
-                    height: 0,
-                    dpi: 0,
+                    in_meld_window: in_fusion_window,
+                    width: if in_fusion_window { 960 } else { 0 },
+                    height: if in_fusion_window { 1280 } else { 0 },
+                    dpi: if in_fusion_window { 240 } else { 0 },
                 })
                 .await;
             tokio::time::sleep(Duration::from_millis(600)).await;
             let note = format!("Opened {resolved_label} ({resolved_pkg}).");
             match sess
-                .mcp_observe_formatted(false, None, false, Some(&note))
+                .mcp_observe_formatted_on_display(false, None, false, Some(&note), display_id)
                 .await
             {
                 Ok(v) => v,
@@ -2150,7 +3482,11 @@ pub async fn handle_daemon_ipc_request(
                     } else {
                         &a.label
                     };
-                    format!("{lbl} — {}", a.package_name)
+                    if a.is_game {
+                        format!("{lbl} — {} [game]", a.package_name)
+                    } else {
+                        format!("{lbl} — {}", a.package_name)
+                    }
                 })
                 .collect();
             if filtered.len() > 150 {
@@ -2173,6 +3509,220 @@ pub async fn handle_daemon_ipc_request(
                 "formatted_text": lines.join("\n"),
             })
         }
+        DaemonIpcRequest::WaitFor {
+            serial,
+            display_id,
+            text,
+            element_ref,
+            package,
+            gone,
+            timeout_ms,
+            task_id,
+            task_name,
+        } => {
+            let Some(sess) = pick_session(sessions, serial.as_deref()) else {
+                return serde_json::json!({"ok": false, "error": "no active Android session"});
+            };
+            if let Some(paused_err) = check_mcp_paused_error(&sess) {
+                return paused_err;
+            }
+            let disp = display_id.unwrap_or(0);
+            let budget_ms = timeout_ms.clamp(100, 30_000);
+            let cond_desc = if let Some(ref t) = text {
+                format!("text \"{t}\"")
+            } else if let Some(r) = element_ref {
+                format!("ref [{r}]")
+            } else if let Some(ref p) = package {
+                format!("package {p}")
+            } else {
+                "UI change".to_string()
+            };
+            sess.emit_mcp_activity_step(
+                &task_id.unwrap_or_default(),
+                &task_name.unwrap_or_default(),
+                "phone_wait_for",
+                "Wait",
+                &format!(
+                    "Wait up to {budget_ms} ms for {cond_desc}{}",
+                    if gone { " to disappear" } else { "" }
+                ),
+                disp,
+                element_ref,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+
+            let needle_lower = text.as_ref().map(|s| s.to_lowercase());
+            let pkg_lower = package.as_ref().map(|s| s.to_lowercase());
+            let deadline = Instant::now() + Duration::from_millis(budget_ms);
+            let mut matched = false;
+
+            loop {
+                if let Ok(obs) = sess
+                    .mcp_observe_formatted_on_display(false, None, false, None, display_id)
+                    .await
+                {
+                    let fg_pkg = obs
+                        .get("foreground_package")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let present = if let Some(ref needle) = needle_lower {
+                        obs.get("elements")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter().any(|el| {
+                                    let t = el
+                                        .get("text")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_lowercase();
+                                    let d = el
+                                        .get("content_desc")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_lowercase();
+                                    let rid = el
+                                        .get("resource_id")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_lowercase();
+                                    t.contains(needle) || d.contains(needle) || rid.contains(needle)
+                                })
+                            })
+                            .unwrap_or(false)
+                    } else if let Some(r) = element_ref {
+                        sess.mcp_state.lock().active_elements.contains_key(&r)
+                    } else if let Some(ref p) = pkg_lower {
+                        fg_pkg.contains(p)
+                    } else {
+                        true
+                    };
+
+                    if (!gone && present) || (gone && !present) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+
+            let status_note = if matched {
+                format!("Condition satisfied ({cond_desc}).")
+            } else {
+                format!("Timed out after {budget_ms} ms waiting for {cond_desc}.")
+            };
+            match sess
+                .mcp_observe_formatted_on_display(false, None, false, Some(&status_note), display_id)
+                .await
+            {
+                Ok(mut v) => {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("matched".into(), serde_json::Value::Bool(matched));
+                    }
+                    v
+                }
+                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+            }
+        }
+        DaemonIpcRequest::Clipboard {
+            serial,
+            display_id,
+            action,
+            text,
+            paste,
+            task_id,
+            task_name,
+        } => {
+            let Some(sess) = pick_session(sessions, serial.as_deref()) else {
+                return serde_json::json!({"ok": false, "error": "no active Android session"});
+            };
+            if let Some(paused_err) = check_mcp_paused_error(&sess) {
+                return paused_err;
+            }
+            let disp = display_id.unwrap_or(0);
+            let is_set = action
+                .as_deref()
+                .map(|a| a.eq_ignore_ascii_case("set") || a.eq_ignore_ascii_case("write"))
+                .unwrap_or_else(|| text.is_some());
+
+            if is_set {
+                let txt = text.unwrap_or_default();
+                let mut hasher = Sha256::new();
+                hasher.update(txt.as_bytes());
+                let sha_hex: String = hasher
+                    .finalize()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+
+                *sess.latest_clipboard_text.write() = Some(txt.clone());
+                sess.emit_mcp_activity_step(
+                    &task_id.unwrap_or_default(),
+                    &task_name.unwrap_or_default(),
+                    "phone_clipboard",
+                    "Clipboard",
+                    &format!(
+                        "{} phone clipboard ({} chars)",
+                        if paste { "Set & paste" } else { "Set" },
+                        txt.chars().count()
+                    ),
+                    disp,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+
+                let _ = sess
+                    .send_control(&ControlMessage::ClipboardUpdate {
+                        mime: "text/plain".to_string(),
+                        text: Some(txt.clone()),
+                        image_png_b64: None,
+                        sha256: sha_hex,
+                        paste_now: paste,
+                        target_display_id: disp,
+                    })
+                    .await;
+                serde_json::json!({
+                    "ok": true,
+                    "serial": sess.serial,
+                    "action": "set",
+                    "pasted": paste,
+                    "text": txt,
+                })
+            } else {
+                let current = sess.latest_clipboard_text.read().clone().unwrap_or_default();
+                sess.emit_mcp_activity_step(
+                    &task_id.unwrap_or_default(),
+                    &task_name.unwrap_or_default(),
+                    "phone_clipboard",
+                    "Clipboard",
+                    "Read phone clipboard",
+                    disp,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                serde_json::json!({
+                    "ok": true,
+                    "serial": sess.serial,
+                    "action": "get",
+                    "text": current,
+                })
+            }
+        }
     }
 }
 
@@ -2192,9 +3742,146 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
         assert_eq!(parsed_smart[0].transport_type, "usb");
         assert_eq!(parsed_smart[1].transport_type, "wifi");
 
-        let cli_payload = format!("List of devices attached\n* daemon started successfully\n{smart_socket_payload}");
+        let cli_payload = format!(
+            "List of devices attached\n* daemon started successfully\n{smart_socket_payload}"
+        );
         let parsed_cli = parse_adb_devices_l(&cli_payload);
         assert_eq!(parsed_cli, parsed_smart);
+    }
+
+    #[test]
+    fn reconnect_backoff_matches_decompiled_formula_and_caps_at_60s() {
+        assert_eq!(ReconnectBackoff::base_delay_ms(0), 2_000);
+        assert_eq!(ReconnectBackoff::delay(0), Duration::from_millis(2_000));
+        assert_eq!(ReconnectBackoff::base_delay_ms(1), 4_000);
+        assert_eq!(ReconnectBackoff::base_delay_ms(2), 8_000);
+        assert_eq!(ReconnectBackoff::base_delay_ms(3), 16_000);
+        assert_eq!(ReconnectBackoff::base_delay_ms(4), 32_000);
+        assert_eq!(ReconnectBackoff::base_delay_ms(5), 60_000);
+        assert_eq!(ReconnectBackoff::base_delay_ms(6), 60_000);
+        assert_eq!(ReconnectBackoff::base_delay_ms(99), 60_000);
+
+        // Attempt 1 with max 20% jitter: 4000 + 800 = 4800 ms
+        assert_eq!(
+            ReconnectBackoff::delay_with_jitter_sample(1, 99_999),
+            Duration::from_millis(4_800)
+        );
+        // Attempt 5 capped at 60_000 ms even with jitter
+        assert_eq!(
+            ReconnectBackoff::delay_with_jitter_sample(5, 12_000),
+            Duration::from_millis(60_000)
+        );
+    }
+
+    #[test]
+    fn mirror_session_coordinator_coalesces_1000hz_moves_and_hovers_while_preserving_down_up_barriers() {
+        let coord = MirrorSessionCoordinator::new();
+
+        // Down -> 500 Move samples -> Up -> Down -> 300 Move samples -> Hover on display 2
+        coord.enqueue_fast_input(FastInputEvent {
+            kind: 0,
+            display_id: 0,
+            action: 0, // Down
+            pointer_count: 1,
+            x1: 10.0,
+            y1: 20.0,
+            timing_us: 0,
+            ..Default::default()
+        });
+        for i in 1..=500 {
+            coord.enqueue_fast_input(FastInputEvent {
+                kind: 0,
+                display_id: 0,
+                action: 2, // Move
+                pointer_count: 1,
+                x1: 10.0 + i as f32,
+                y1: 20.0 + i as f32,
+                timing_us: i * 1000,
+                ..Default::default()
+            });
+        }
+        // Interleaved Hover on display 2 must coalesce independently without touching display 0!
+        for h in 1..=50 {
+            coord.enqueue_fast_input(FastInputEvent {
+                kind: 5, // Hover
+                display_id: 2,
+                action: 2,
+                pointer_count: 1,
+                x1: h as f32,
+                y1: h as f32 * 2.0,
+                timing_us: h * 500,
+                ..Default::default()
+            });
+        }
+        coord.enqueue_fast_input(FastInputEvent {
+            kind: 0,
+            display_id: 0,
+            action: 1, // Up barrier!
+            pointer_count: 1,
+            x1: 510.0,
+            y1: 520.0,
+            timing_us: 505_000,
+            ..Default::default()
+        });
+        // Second gesture after Up MUST NOT merge backwards across Up!
+        coord.enqueue_fast_input(FastInputEvent {
+            kind: 0,
+            display_id: 0,
+            action: 0, // Down #2
+            pointer_count: 1,
+            x1: 100.0,
+            y1: 100.0,
+            timing_us: 0,
+            ..Default::default()
+        });
+        for j in 1..=200 {
+            coord.enqueue_fast_input(FastInputEvent {
+                kind: 0,
+                display_id: 0,
+                action: 2, // Move #2
+                pointer_count: 1,
+                x1: 100.0 + j as f32,
+                y1: 100.0,
+                timing_us: j * 1000,
+                ..Default::default()
+            });
+        }
+
+        let drained = coord.drain_frames();
+        // Expected 6 coalesced packets out of 753 enqueued:
+        // 1) Down #1, 2) Coalesced Move #1 (x=510, y=520), 3) Coalesced Hover disp=2 (x=50, y=100),
+        // 4) Up #1, 5) Down #2, 6) Coalesced Move #2 (x=300, y=100)
+        assert_eq!(drained.len(), 6);
+        let parsed: Vec<FastInputEvent> = drained
+            .into_iter()
+            .map(|f| FastInputEvent::parse(f.payload).unwrap())
+            .collect();
+        assert_eq!((parsed[0].action, parsed[0].x1), (0, 10.0));
+        assert_eq!(
+            (parsed[1].action, parsed[1].x1, parsed[1].timing_us),
+            (2, 510.0, 500_000)
+        );
+        assert_eq!(
+            (parsed[2].kind, parsed[2].display_id, parsed[2].x1),
+            (5, 2, 50.0)
+        );
+        assert_eq!(parsed[3].action, 1);
+        assert_eq!((parsed[4].action, parsed[4].x1), (0, 100.0));
+        assert_eq!(
+            (parsed[5].action, parsed[5].x1, parsed[5].timing_us),
+            (2, 300.0, 200_000)
+        );
+    }
+
+    #[test]
+    fn mandatory_volume_safety_and_helper_version_constants() {
+        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.4.0");
+        assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 3 --set 1"));
+        assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 0 --set 1"));
+        assert_eq!(
+            parse_pm_install_session_id("Success: created install session [9182736]\n"),
+            Some("9182736".to_string())
+        );
     }
 
     #[test]
@@ -2222,7 +3909,6 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
         let (sx, sy, ex, ey) = compute_directional_swipe([0, 0, 1000, 2000], "down").unwrap();
         assert_eq!((sx, sy, ex, ey), (500.0, 1500.0, 500.0, 500.0));
 
-        // App launch resolver
         let catalog = vec![
             AppEntry {
                 package_name: "com.android.settings".into(),
@@ -2244,7 +3930,7 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
             "org.openmeld.helper"
         );
 
-        // Stable [ref] presentation
+        // Stable [ref] presentation matching McpPresentation.Line: `[ref] role "label" @x,y state`
         let mut st = McpSessionState::default();
         let elems = vec![
             UiNodeSummary {
@@ -2276,7 +3962,7 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
         );
         assert!(txt.contains("Toast · com.android.settings: \"Saved\""));
         assert!(txt.contains("[1] button \"Search\" @540,182"));
-        assert!(txt.contains("[2] input hint \"Type query\" @210,182 (focused)"));
+        assert!(txt.contains("[2] input hint \"Type query\" @210,182 focused"));
         assert_eq!(refs.len(), 2);
     }
 }

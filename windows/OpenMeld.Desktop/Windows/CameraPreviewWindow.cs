@@ -42,7 +42,7 @@ public sealed class CameraPreviewWindow : Window
         };
         var switchBtn = new Button
         {
-            Content = "🔄 切换前后镜头",
+            Content = FluentTheme.IconLabel(FluentIconKind.Rotate, "切换前后镜头", 12.5, FluentTheme.TextPrimaryBrush, 5.5, 12.0),
             Padding = new Thickness(12, 5, 12, 5),
             Margin = new Thickness(0, 0, 8, 0)
         };
@@ -55,7 +55,7 @@ public sealed class CameraPreviewWindow : Window
 
         var snapBtn = new Button
         {
-            Content = "📷 抓拍高清照片到剪贴板",
+            Content = FluentTheme.IconLabel(FluentIconKind.Camera, "抓拍高清照片到剪贴板", 12.5, FluentTheme.TextPrimaryBrush, 5.5, 12.0),
             Padding = new Thickness(12, 5, 12, 5)
         };
         snapBtn.Click += (_, _) =>

@@ -1,24 +1,32 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 using OpenMeld.Desktop.Interop;
+using OpenMeld.Desktop.Services;
 
 namespace OpenMeld.Desktop.Windows;
 
 /// <summary>
-/// Owned, click-through, non-activating transparent overlay layered directly over StreamHostControl (HwndHost)
-/// to defeat Win32 Airspace occlusion without stealing focus or blocking pointer input.
+/// Owned layered overlay window positioned directly over StreamHostControl (HwndHost) to defeat Win32 Airspace.
+/// Click-through (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) during normal streaming, and interactively hit-testable
+/// ONLY when RelaunchVeil or GameControlsEditor is actively presented.
 /// Renders:
-/// 1) Floating glass CJK ImeCompositionOverlay (1:1 AndroMeld parity, zero network pre-edit lag),
-/// 2) 520 ms PhoneScreen RotationFrost veil on device orientation flip,
+/// 1) Local zero-latency floating glass CJK ImeCompositionOverlay,
+/// 2) 520 ms PhoneScreen RotationFrost veil,
 /// 3) FusionWindow live-resize frosted badge,
-/// 4) FLAG_SECURE privacy shield indicator & transient HUD feedback.
+/// 4) FLAG_SECURE privacy shield indicator &amp; transient HUD feedback,
+/// 5) Supervised MCP [ref] bounding-box &amp; tap/swipe replay highlight,
+/// 6) FusionWindow Relaunch Veil ([App Icon + "重新启动 &lt;AppName&gt;"]),
+/// 7) Game Controls Keymapper HUD &amp; visual drag-and-bind editor (WASD D-Pad + custom tap markers).
 /// </summary>
 internal sealed class StreamStageOverlayWindow : Window
 {
+    private readonly Grid _rootGrid = new();
     private readonly Canvas _imeCanvas = new() { IsHitTestVisible = false };
     private readonly Border _imeGlassPill;
     private readonly TextBlock _imeTextBlock;
@@ -31,6 +39,29 @@ internal sealed class StreamStageOverlayWindow : Window
     private readonly Border _hudFeedbackPill;
     private readonly TextBlock _hudFeedbackText;
 
+    // MCP [ref] step highlight layer
+    private readonly Canvas _mcpHighlightCanvas = new() { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
+    private readonly DispatcherTimer _mcpHighlightTimer;
+
+    // Fusion Relaunch Veil
+    private readonly Border _relaunchVeilHost;
+    private readonly Border _relaunchIconHost;
+    private readonly TextBlock _relaunchTitleText;
+    private readonly Button _relaunchActionBtn;
+    private Action? _onRelaunchCallback;
+
+    // Game Controls Keymapper HUD & Interactive Editor
+    private readonly Grid _gameOverlayRoot = new() { Visibility = Visibility.Collapsed };
+    private readonly Canvas _gameMarkersCanvas = new() { Background = Brushes.Transparent };
+    private readonly Border _gameEditBanner;
+    private GameControlsProfile? _gameProfile;
+    private bool _gameEditMode;
+    private Rect _lastVideoRectDip = new(0, 0, 360, 640);
+    private GameTapKeyBinding? _selectedBindingForKeyCapture;
+    private GameTapKeyBinding? _draggingTapBinding;
+    private bool _draggingWasdStick;
+    private Action<GameControlsProfile>? _onGameProfileSaved;
+
     private readonly DispatcherTimer _rotationFrostTimer;
     private readonly DispatcherTimer _hudTimer;
 
@@ -39,6 +70,9 @@ internal sealed class StreamStageOverlayWindow : Window
     private bool _hasResize;
     private bool _hasSecure;
     private bool _hasHud;
+    private bool _hasMcpHighlight;
+    private bool _hasRelaunchVeil;
+    private bool _hasGameOverlay;
 
     public StreamStageOverlayWindow()
     {
@@ -51,12 +85,23 @@ internal sealed class StreamStageOverlayWindow : Window
         IsHitTestVisible = false;
         Focusable = false;
 
-        var root = new Grid { IsHitTestVisible = false };
+        // 1. Game Controls Keymapper Layer
+        _gameOverlayRoot.Children.Add(_gameMarkersCanvas);
+        _gameEditBanner = BuildGameEditorBanner();
+        _gameOverlayRoot.Children.Add(_gameEditBanner);
+        _gameMarkersCanvas.MouseLeftButtonDown += OnGameCanvasMouseLeftDown;
+        _gameMarkersCanvas.MouseMove += OnGameCanvasMouseMove;
+        _gameMarkersCanvas.MouseLeftButtonUp += OnGameCanvasMouseLeftUp;
+        _rootGrid.Children.Add(_gameOverlayRoot);
 
-        // 1. 520ms RotationFrost veil
+        // 2. MCP [ref] Step Highlight Layer
+        _rootGrid.Children.Add(_mcpHighlightCanvas);
+
+        // 3. 520ms RotationFrost veil (pure vector icon)
+        var frostRow = FluentTheme.IconLabel(FluentIconKind.Rotate, "正在旋转画面...", 13.5, Brushes.White, 6.0, 12.5);
         _rotationFrost = new Border
         {
-            Background = new SolidColorBrush(Color.FromArgb(220, 11, 15, 25)),
+            Background = new SolidColorBrush(Color.FromArgb(224, 11, 15, 25)),
             Visibility = Visibility.Collapsed,
             IsHitTestVisible = false,
             Child = new Border
@@ -65,45 +110,46 @@ internal sealed class StreamStageOverlayWindow : Window
                 VerticalAlignment = VerticalAlignment.Center,
                 CornerRadius = new CornerRadius(14),
                 Padding = new Thickness(16, 8, 16, 8),
-                Background = new SolidColorBrush(Color.FromArgb(210, 30, 41, 59)),
+                Background = new SolidColorBrush(Color.FromArgb(215, 30, 41, 59)),
                 BorderBrush = new SolidColorBrush(Color.FromArgb(65, 255, 255, 255)),
                 BorderThickness = new Thickness(1),
-                Child = new TextBlock
-                {
-                    Text = "🔄 正在旋转画面...",
-                    Foreground = Brushes.White,
-                    FontSize = 12.5,
-                    FontWeight = FontWeights.SemiBold
-                }
+                Child = frostRow
             }
         };
-        root.Children.Add(_rotationFrost);
+        _rootGrid.Children.Add(_rotationFrost);
 
-        // 2. FusionWindow Frosted Resize Badge
+        // 4. FusionWindow Frosted Resize Badge
         _resizeBadgeText = new TextBlock
         {
-            Text = "◫ 正在适配窗口分辨率...",
+            Text = "正在适配窗口分辨率...",
             Foreground = Brushes.White,
             FontSize = 12,
-            FontWeight = FontWeights.SemiBold
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center
         };
+        var resizeRow = new StackPanel { Orientation = Orientation.Horizontal };
+        var resIcon = FluentTheme.Icon(FluentIconKind.WindowFusion, 13.0, FluentTheme.AccentBrush);
+        resIcon.Margin = new Thickness(0, 0, 6, 0);
+        resizeRow.Children.Add(resIcon);
+        resizeRow.Children.Add(_resizeBadgeText);
+
         _resizeBadge = new Border
         {
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
             CornerRadius = new CornerRadius(14),
             Padding = new Thickness(14, 7, 14, 7),
-            Background = new SolidColorBrush(Color.FromArgb(224, 24, 28, 38)),
+            Background = new SolidColorBrush(Color.FromArgb(226, 20, 27, 42)),
             BorderBrush = new SolidColorBrush(Color.FromArgb(65, 255, 255, 255)),
             BorderThickness = new Thickness(1),
             Visibility = Visibility.Collapsed,
             IsHitTestVisible = false,
             Effect = new DropShadowEffect { BlurRadius = 12, ShadowDepth = 3, Opacity = 0.25 },
-            Child = _resizeBadgeText
+            Child = resizeRow
         };
-        root.Children.Add(_resizeBadge);
+        _rootGrid.Children.Add(_resizeBadge);
 
-        // 3. FLAG_SECURE Indicator
+        // 5. FLAG_SECURE Indicator (pure vector icon)
         _secureShieldBadge = new Border
         {
             HorizontalAlignment = HorizontalAlignment.Right,
@@ -111,22 +157,74 @@ internal sealed class StreamStageOverlayWindow : Window
             Margin = new Thickness(10),
             CornerRadius = new CornerRadius(10),
             Padding = new Thickness(10, 4, 10, 4),
-            Background = new SolidColorBrush(Color.FromArgb(215, 127, 29, 29)),
+            Background = new SolidColorBrush(Color.FromArgb(220, 127, 29, 29)),
             BorderBrush = new SolidColorBrush(Color.FromArgb(90, 252, 165, 165)),
             BorderThickness = new Thickness(1),
             Visibility = Visibility.Collapsed,
             IsHitTestVisible = false,
-            Child = new TextBlock
+            Child = FluentTheme.IconLabel(FluentIconKind.Shield, "隐私保护界面 (FLAG_SECURE)", 12.5, Brushes.White, 5.0, 11.5)
+        };
+        _rootGrid.Children.Add(_secureShieldBadge);
+
+        // 6. Fusion Relaunch Veil ([App Icon + "重新启动 <AppName>"])
+        _relaunchIconHost = new Border
+        {
+            Width = 64,
+            Height = 64,
+            CornerRadius = new CornerRadius(16),
+            ClipToBounds = true,
+            Background = FluentTheme.SurfaceBrush,
+            BorderBrush = FluentTheme.BorderBrushSubtle,
+            BorderThickness = new Thickness(1),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 0, 0, 12)
+        };
+        _relaunchTitleText = new TextBlock
+        {
+            FontSize = 14,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = FluentTheme.TextPrimaryBrush,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            TextAlignment = TextAlignment.Center,
+            Margin = new Thickness(0, 0, 0, 14)
+        };
+        _relaunchActionBtn = new Button
+        {
+            Style = FluentTheme.TryGetStyle("FluentPrimaryButton"),
+            Padding = new Thickness(18, 8, 18, 8),
+            HorizontalAlignment = HorizontalAlignment.Center
+        };
+        _relaunchActionBtn.Click += (_, _) => _onRelaunchCallback?.Invoke();
+
+        _relaunchVeilHost = new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(236, 12, 16, 24)),
+            Visibility = Visibility.Collapsed,
+            Child = new Border
             {
-                Text = "🔒 隐私保护界面 (FLAG_SECURE)",
-                Foreground = Brushes.White,
-                FontSize = 11.5,
-                FontWeight = FontWeights.SemiBold
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                CornerRadius = new CornerRadius(16),
+                Background = FluentTheme.CardBrush,
+                BorderBrush = FluentTheme.BorderBrushStrong,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(26, 22, 26, 22),
+                Effect = new DropShadowEffect { BlurRadius = 22, ShadowDepth = 6, Opacity = 0.38 },
+                Child = new StackPanel
+                {
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Children =
+                    {
+                        _relaunchIconHost,
+                        _relaunchTitleText,
+                        _relaunchActionBtn
+                    }
+                }
             }
         };
-        root.Children.Add(_secureShieldBadge);
+        _rootGrid.Children.Add(_relaunchVeilHost);
 
-        // 4. Transient HUD Feedback Pill (drag-drop saved / screenshot)
+        // 7. Transient HUD Feedback Pill
         _hudFeedbackText = new TextBlock
         {
             Foreground = Brushes.White,
@@ -147,9 +245,9 @@ internal sealed class StreamStageOverlayWindow : Window
             IsHitTestVisible = false,
             Child = _hudFeedbackText
         };
-        root.Children.Add(_hudFeedbackPill);
+        _rootGrid.Children.Add(_hudFeedbackPill);
 
-        // 5. Floating Glass ImeCompositionOverlay (1:1 AndroMeld ImeCompositionOverlay.cs parity)
+        // 8. Floating Glass ImeCompositionOverlay
         _imeTextBlock = new TextBlock
         {
             TextWrapping = TextWrapping.NoWrap,
@@ -191,9 +289,9 @@ internal sealed class StreamStageOverlayWindow : Window
             Child = imeInnerRow
         };
         _imeCanvas.Children.Add(_imeGlassPill);
-        root.Children.Add(_imeCanvas);
+        _rootGrid.Children.Add(_imeCanvas);
 
-        Content = root;
+        Content = _rootGrid;
 
         _rotationFrostTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(520) };
         _rotationFrostTimer.Tick += (_, _) =>
@@ -213,17 +311,57 @@ internal sealed class StreamStageOverlayWindow : Window
             RefreshVisibility();
         };
 
-        SourceInitialized += (_, _) =>
+        _mcpHighlightTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4.5) };
+        _mcpHighlightTimer.Tick += (_, _) =>
         {
-            IntPtr hwnd = new WindowInteropHelper(this).Handle;
-            long ex = NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE).ToInt64();
-            ex |= NativeMethods.WS_EX_TRANSPARENT | NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE;
-            NativeMethods.SetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE, new IntPtr(ex));
+            _mcpHighlightTimer.Stop();
+            _hasMcpHighlight = false;
+            _mcpHighlightCanvas.Children.Clear();
+            _mcpHighlightCanvas.Visibility = Visibility.Collapsed;
+            RefreshVisibility();
         };
+
+        PreviewKeyDown += OnOverlayPreviewKeyDown;
+        SizeChanged += (_, _) =>
+        {
+            if (_hasGameOverlay) RedrawGameControlsCanvas();
+        };
+
+        SourceInitialized += (_, _) => ApplyWin32InteractivityFlags();
     }
 
-    public void SyncBoundsToHost(Window ownerWindow, FrameworkElement streamHost)
+    private bool RequiresMouseInteractivity => _hasRelaunchVeil || (_hasGameOverlay && _gameEditMode);
+
+    private void ApplyWin32InteractivityFlags()
     {
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
+
+        bool interactive = RequiresMouseInteractivity;
+        IsHitTestVisible = interactive;
+        Focusable = interactive;
+        _rootGrid.IsHitTestVisible = interactive;
+
+        long ex = NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE).ToInt64();
+        ex |= NativeMethods.WS_EX_TOOLWINDOW;
+        if (interactive)
+        {
+            ex &= ~(NativeMethods.WS_EX_TRANSPARENT | NativeMethods.WS_EX_NOACTIVATE);
+        }
+        else
+        {
+            ex |= NativeMethods.WS_EX_TRANSPARENT | NativeMethods.WS_EX_NOACTIVATE;
+        }
+        NativeMethods.SetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE, new IntPtr(ex));
+    }
+
+    public void SyncBoundsToHost(Window ownerWindow, FrameworkElement streamHost, Rect? videoRectDip = null)
+    {
+        if (videoRectDip.HasValue && videoRectDip.Value.Width > 8 && videoRectDip.Value.Height > 8)
+        {
+            _lastVideoRectDip = videoRectDip.Value;
+        }
+
         if (!ownerWindow.IsVisible || ownerWindow.WindowState == WindowState.Minimized || !streamHost.IsVisible || streamHost.ActualWidth < 16 || streamHost.ActualHeight < 16)
         {
             if (IsVisible) Hide();
@@ -241,6 +379,7 @@ internal sealed class StreamStageOverlayWindow : Window
             Top = screenTopLeft.Y / sy;
             Width = streamHost.ActualWidth;
             Height = streamHost.ActualHeight;
+            if (_hasGameOverlay) RedrawGameControlsCanvas();
             RefreshVisibility(ownerWindow);
         }
         catch { }
@@ -258,7 +397,7 @@ internal sealed class StreamStageOverlayWindow : Window
     public void ShowResizeBadge(string? label = null)
     {
         _hasResize = true;
-        _resizeBadgeText.Text = string.IsNullOrEmpty(label) ? "◫ 正在适配窗口分辨率..." : label;
+        _resizeBadgeText.Text = string.IsNullOrEmpty(label) ? "正在适配窗口分辨率..." : label;
         _resizeBadge.Visibility = Visibility.Visible;
         RefreshVisibility();
     }
@@ -288,10 +427,440 @@ internal sealed class StreamStageOverlayWindow : Window
         RefreshVisibility();
     }
 
-    /// <summary>
-    /// Updates local zero-latency floating glass IME pre-edit composition pill tracking the Android caret,
-    /// flipping above the caret near the bottom edge of videoRectDip.
-    /// </summary>
+    // ==================== Fusion Relaunch Veil ====================
+    public void ShowRelaunchVeil(string appLabel, ImageSource? appIcon, Action onRelaunch)
+    {
+        _onRelaunchCallback = onRelaunch;
+        _hasRelaunchVeil = true;
+
+        _relaunchIconHost.Child = appIcon != null
+            ? new Image { Source = appIcon, Width = 64, Height = 64, Stretch = Stretch.UniformToFill }
+            : FluentTheme.Icon(FluentIconKind.WindowFusion, 28.0, FluentTheme.AccentBrush);
+
+        _relaunchTitleText.Text = $"{appLabel} 已退出";
+        _relaunchActionBtn.Content = FluentTheme.IconLabel(FluentIconKind.Refresh, $"重新启动 {appLabel}", 13.0, Brushes.White, 6.0, 12.5);
+        _relaunchVeilHost.Visibility = Visibility.Visible;
+        ApplyWin32InteractivityFlags();
+        RefreshVisibility();
+    }
+
+    public void HideRelaunchVeil()
+    {
+        if (!_hasRelaunchVeil) return;
+        _hasRelaunchVeil = false;
+        _onRelaunchCallback = null;
+        _relaunchVeilHost.Visibility = Visibility.Collapsed;
+        ApplyWin32InteractivityFlags();
+        RefreshVisibility();
+    }
+
+    // ==================== Supervised MCP [ref] Bounding-Box Overlay ====================
+    public void ShowMcpStepHighlight(
+        Rect videoRectDip,
+        int remoteWidth,
+        int remoteHeight,
+        McpStepRecord step)
+    {
+        _mcpHighlightCanvas.Children.Clear();
+        double vw = Math.Max(1.0, remoteWidth);
+        double vh = Math.Max(1.0, remoteHeight);
+        double sx = videoRectDip.Width / vw;
+        double sy = videoRectDip.Height / vh;
+
+        Rect? boxDip = null;
+        if (step.ElementBoundsPx.HasValue)
+        {
+            Rect r = step.ElementBoundsPx.Value;
+            boxDip = new Rect(
+                videoRectDip.X + r.X * sx,
+                videoRectDip.Y + r.Y * sy,
+                Math.Max(12.0, r.Width * sx),
+                Math.Max(12.0, r.Height * sy));
+        }
+        else if (step.TapPx.HasValue)
+        {
+            double cx = videoRectDip.X + step.TapPx.Value.X * sx;
+            double cy = videoRectDip.Y + step.TapPx.Value.Y * sy;
+            boxDip = new Rect(cx - 24, cy - 24, 48, 48);
+        }
+        else
+        {
+            boxDip = new Rect(
+                videoRectDip.X + videoRectDip.Width * 0.15,
+                videoRectDip.Y + videoRectDip.Height * 0.18,
+                videoRectDip.Width * 0.70,
+                Math.Max(44.0, videoRectDip.Height * 0.12));
+        }
+
+        var highlightBorder = new Border
+        {
+            Width = boxDip.Value.Width,
+            Height = boxDip.Value.Height,
+            CornerRadius = new CornerRadius(8),
+            Background = new SolidColorBrush(Color.FromArgb(46, 59, 130, 246)),
+            BorderBrush = FluentTheme.AccentBrush,
+            BorderThickness = new Thickness(2.2)
+        };
+        Canvas.SetLeft(highlightBorder, boxDip.Value.X);
+        Canvas.SetTop(highlightBorder, boxDip.Value.Y);
+        _mcpHighlightCanvas.Children.Add(highlightBorder);
+
+        if (step.TapPx.HasValue && step.SwipeEndPx.HasValue)
+        {
+            var line = new Line
+            {
+                X1 = videoRectDip.X + step.TapPx.Value.X * sx,
+                Y1 = videoRectDip.Y + step.TapPx.Value.Y * sy,
+                X2 = videoRectDip.X + step.SwipeEndPx.Value.X * sx,
+                Y2 = videoRectDip.Y + step.SwipeEndPx.Value.Y * sy,
+                Stroke = new SolidColorBrush(Color.FromRgb(52, 211, 153)),
+                StrokeThickness = 3.0,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Triangle
+            };
+            _mcpHighlightCanvas.Children.Add(line);
+        }
+
+        string tagCaption = step.RefId.HasValue
+            ? $"[ref={step.RefId.Value}] {step.Command}"
+            : $"MCP · {step.Command}";
+        var tagBadge = new Border
+        {
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(7, 2, 7, 2),
+            Background = FluentTheme.AccentBrush,
+            Child = new TextBlock
+            {
+                Text = tagCaption,
+                FontSize = 10.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = Brushes.White
+            }
+        };
+        Canvas.SetLeft(tagBadge, Math.Max(4, boxDip.Value.X));
+        Canvas.SetTop(tagBadge, Math.Max(4, boxDip.Value.Y - 22));
+        _mcpHighlightCanvas.Children.Add(tagBadge);
+
+        _hasMcpHighlight = true;
+        _mcpHighlightCanvas.Visibility = Visibility.Visible;
+        _mcpHighlightTimer.Stop();
+        _mcpHighlightTimer.Start();
+        RefreshVisibility();
+    }
+
+    // ==================== Game Controls Keymapper Overlay & Visual Editor ====================
+    private Border BuildGameEditorBanner()
+    {
+        var dock = new DockPanel();
+
+        var saveBtn = new Button
+        {
+            Style = FluentTheme.TryGetStyle("FluentPrimaryButton"),
+            Content = "保存键位",
+            FontSize = 11.5,
+            Padding = new Thickness(12, 4, 12, 4)
+        };
+        saveBtn.Click += (_, _) => CommitGameEditor();
+        DockPanel.SetDock(saveBtn, Dock.Right);
+        dock.Children.Add(saveBtn);
+
+        var wasdBtn = new Button
+        {
+            Style = FluentTheme.TryGetStyle("FluentCapsuleButton"),
+            Content = "切换 WASD 摇杆",
+            FontSize = 11,
+            Padding = new Thickness(9, 3, 9, 3),
+            Margin = new Thickness(0, 0, 6, 0)
+        };
+        wasdBtn.Click += (_, _) =>
+        {
+            if (_gameProfile != null)
+            {
+                _gameProfile.WasdStickEnabled = !_gameProfile.WasdStickEnabled;
+                RedrawGameControlsCanvas();
+            }
+        };
+        DockPanel.SetDock(wasdBtn, Dock.Right);
+        dock.Children.Add(wasdBtn);
+
+        dock.Children.Add(new TextBlock
+        {
+            Text = "键位编辑：点击空白处新建按键并敲击键盘绑定，拖动调整位置，右键删除",
+            FontSize = 11,
+            Foreground = Brushes.White,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Margin = new Thickness(0, 0, 8, 0)
+        });
+
+        return new Border
+        {
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(8),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(10, 6, 10, 6),
+            Background = new SolidColorBrush(Color.FromArgb(236, 17, 24, 39)),
+            BorderBrush = FluentTheme.AccentBrush,
+            BorderThickness = new Thickness(1),
+            Visibility = Visibility.Collapsed,
+            Child = dock
+        };
+    }
+
+    public void SetGameControlsState(
+        GameControlsProfile? profile,
+        bool editMode,
+        Rect videoRectDip,
+        Action<GameControlsProfile>? onSaveProfile = null)
+    {
+        _gameProfile = profile;
+        _gameEditMode = editMode;
+        _onGameProfileSaved = onSaveProfile;
+        if (videoRectDip.Width > 8 && videoRectDip.Height > 8)
+        {
+            _lastVideoRectDip = videoRectDip;
+        }
+
+        _hasGameOverlay = profile != null && (profile.Enabled || editMode);
+        _gameOverlayRoot.Visibility = _hasGameOverlay ? Visibility.Visible : Visibility.Collapsed;
+        _gameEditBanner.Visibility = editMode ? Visibility.Visible : Visibility.Collapsed;
+        _selectedBindingForKeyCapture = null;
+
+        ApplyWin32InteractivityFlags();
+        if (_hasGameOverlay)
+        {
+            RedrawGameControlsCanvas();
+            if (editMode)
+            {
+                RefreshVisibility();
+                Activate();
+                Focus();
+                return;
+            }
+        }
+        RefreshVisibility();
+    }
+
+    private void CommitGameEditor()
+    {
+        if (_gameProfile != null)
+        {
+            _gameProfile.Enabled = true;
+            _onGameProfileSaved?.Invoke(_gameProfile);
+        }
+        _gameEditMode = false;
+        _selectedBindingForKeyCapture = null;
+        _gameEditBanner.Visibility = Visibility.Collapsed;
+        ApplyWin32InteractivityFlags();
+        RedrawGameControlsCanvas();
+        RefreshVisibility();
+    }
+
+    private void RedrawGameControlsCanvas()
+    {
+        _gameMarkersCanvas.Children.Clear();
+        if (_gameProfile == null) return;
+
+        Rect vr = _lastVideoRectDip.Width > 20 && _lastVideoRectDip.Height > 20
+            ? _lastVideoRectDip
+            : new Rect(0, 0, Math.Max(64, ActualWidth), Math.Max(64, ActualHeight));
+
+        if (_gameEditMode)
+        {
+            var tint = new Rectangle
+            {
+                Width = Math.Max(1, ActualWidth),
+                Height = Math.Max(1, ActualHeight),
+                Fill = new SolidColorBrush(Color.FromArgb(65, 8, 12, 20))
+            };
+            _gameMarkersCanvas.Children.Add(tint);
+        }
+
+        // 1. WASD Virtual D-Pad / Joystick Ring
+        if (_gameProfile.WasdStickEnabled)
+        {
+            double radiusDip = Math.Clamp(_gameProfile.StickRadiusNorm * Math.Min(vr.Width, vr.Height), 34.0, 84.0);
+            double cx = vr.X + _gameProfile.StickCenterX * vr.Width;
+            double cy = vr.Y + _gameProfile.StickCenterY * vr.Height;
+
+            var stickGrid = new Grid
+            {
+                Width = radiusDip * 2,
+                Height = radiusDip * 2,
+                Cursor = _gameEditMode ? Cursors.SizeAll : Cursors.Arrow
+            };
+            stickGrid.Children.Add(new Ellipse
+            {
+                Fill = new SolidColorBrush(Color.FromArgb(_gameEditMode ? (byte)95 : (byte)38, 59, 130, 246)),
+                Stroke = new SolidColorBrush(Color.FromArgb(_gameEditMode ? (byte)220 : (byte)125, 96, 165, 250)),
+                StrokeThickness = 1.6
+            });
+            stickGrid.Children.Add(BuildMiniKeyLabel("W", HorizontalAlignment.Center, VerticalAlignment.Top, new Thickness(0, 4, 0, 0)));
+            stickGrid.Children.Add(BuildMiniKeyLabel("S", HorizontalAlignment.Center, VerticalAlignment.Bottom, new Thickness(0, 0, 0, 4)));
+            stickGrid.Children.Add(BuildMiniKeyLabel("A", HorizontalAlignment.Left, VerticalAlignment.Center, new Thickness(6, 0, 0, 0)));
+            stickGrid.Children.Add(BuildMiniKeyLabel("D", HorizontalAlignment.Right, VerticalAlignment.Center, new Thickness(0, 0, 6, 0)));
+
+            if (_gameEditMode)
+            {
+                stickGrid.MouseLeftButtonDown += (_, e) =>
+                {
+                    _draggingWasdStick = true;
+                    _selectedBindingForKeyCapture = null;
+                    e.Handled = true;
+                };
+            }
+
+            Canvas.SetLeft(stickGrid, cx - radiusDip);
+            Canvas.SetTop(stickGrid, cy - radiusDip);
+            _gameMarkersCanvas.Children.Add(stickGrid);
+        }
+
+        // 2. Custom Tap-Key Markers
+        foreach (var tap in _gameProfile.TapKeys)
+        {
+            bool capturing = ReferenceEquals(tap, _selectedBindingForKeyCapture);
+            double tx = vr.X + tap.NormX * vr.Width;
+            double ty = vr.Y + tap.NormY * vr.Height;
+
+            var marker = new Border
+            {
+                MinWidth = 32,
+                Height = 32,
+                CornerRadius = new CornerRadius(16),
+                Padding = new Thickness(8, 0, 8, 0),
+                Background = capturing
+                    ? FluentTheme.AccentBrush
+                    : new SolidColorBrush(Color.FromArgb(_gameEditMode ? (byte)215 : (byte)130, 17, 24, 39)),
+                BorderBrush = capturing
+                    ? Brushes.White
+                    : new SolidColorBrush(Color.FromArgb(_gameEditMode ? (byte)220 : (byte)135, 96, 165, 250)),
+                BorderThickness = new Thickness(1.6),
+                Cursor = _gameEditMode ? Cursors.Hand : Cursors.Arrow,
+                Child = new TextBlock
+                {
+                    Text = capturing ? "按键..." : tap.Label,
+                    FontSize = 11,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = Brushes.White,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                }
+            };
+
+            if (_gameEditMode)
+            {
+                var capturedTap = tap;
+                marker.MouseLeftButtonDown += (_, e) =>
+                {
+                    _selectedBindingForKeyCapture = capturedTap;
+                    _draggingTapBinding = capturedTap;
+                    Focus();
+                    RedrawGameControlsCanvas();
+                    e.Handled = true;
+                };
+                marker.MouseRightButtonUp += (_, e) =>
+                {
+                    _gameProfile.TapKeys.Remove(capturedTap);
+                    if (ReferenceEquals(_selectedBindingForKeyCapture, capturedTap)) _selectedBindingForKeyCapture = null;
+                    RedrawGameControlsCanvas();
+                    e.Handled = true;
+                };
+            }
+
+            marker.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            double mw = Math.Max(32, marker.DesiredSize.Width);
+            Canvas.SetLeft(marker, tx - mw / 2.0);
+            Canvas.SetTop(marker, ty - 16.0);
+            _gameMarkersCanvas.Children.Add(marker);
+        }
+    }
+
+    private static TextBlock BuildMiniKeyLabel(string key, HorizontalAlignment ha, VerticalAlignment va, Thickness margin) =>
+        new()
+        {
+            Text = key,
+            FontSize = 10,
+            FontWeight = FontWeights.Bold,
+            Foreground = Brushes.White,
+            HorizontalAlignment = ha,
+            VerticalAlignment = va,
+            Margin = margin
+        };
+
+    private void OnGameCanvasMouseLeftDown(object sender, MouseButtonEventArgs e)
+    {
+        if (!_gameEditMode || _gameProfile == null) return;
+        Point pt = e.GetPosition(_gameMarkersCanvas);
+        if (pt.Y < 48) return; // Don't place markers behind top banner
+
+        Rect vr = _lastVideoRectDip.Width > 20 ? _lastVideoRectDip : new Rect(0, 0, Math.Max(64, ActualWidth), Math.Max(64, ActualHeight));
+        double nx = Math.Clamp((pt.X - vr.X) / vr.Width, 0.04, 0.96);
+        double ny = Math.Clamp((pt.Y - vr.Y) / vr.Height, 0.06, 0.96);
+
+        var newTap = new GameTapKeyBinding
+        {
+            Key = Key.E,
+            Label = "E",
+            NormX = nx,
+            NormY = ny
+        };
+        _gameProfile.TapKeys.Add(newTap);
+        _selectedBindingForKeyCapture = newTap;
+        Focus();
+        RedrawGameControlsCanvas();
+    }
+
+    private void OnGameCanvasMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_gameEditMode || _gameProfile == null || e.LeftButton != MouseButtonState.Pressed) return;
+        Rect vr = _lastVideoRectDip.Width > 20 ? _lastVideoRectDip : new Rect(0, 0, Math.Max(64, ActualWidth), Math.Max(64, ActualHeight));
+        Point pt = e.GetPosition(_gameMarkersCanvas);
+        double nx = Math.Clamp((pt.X - vr.X) / vr.Width, 0.05, 0.95);
+        double ny = Math.Clamp((pt.Y - vr.Y) / vr.Height, 0.08, 0.95);
+
+        if (_draggingWasdStick)
+        {
+            _gameProfile.StickCenterX = nx;
+            _gameProfile.StickCenterY = ny;
+            RedrawGameControlsCanvas();
+        }
+        else if (_draggingTapBinding != null)
+        {
+            _draggingTapBinding.NormX = nx;
+            _draggingTapBinding.NormY = ny;
+            RedrawGameControlsCanvas();
+        }
+    }
+
+    private void OnGameCanvasMouseLeftUp(object sender, MouseButtonEventArgs e)
+    {
+        _draggingWasdStick = false;
+        _draggingTapBinding = null;
+    }
+
+    private void OnOverlayPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (!_gameEditMode || _gameProfile == null) return;
+        Key key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (key == Key.Escape)
+        {
+            CommitGameEditor();
+            e.Handled = true;
+            return;
+        }
+        if (_selectedBindingForKeyCapture != null && key != Key.None)
+        {
+            _selectedBindingForKeyCapture.Key = key;
+            _selectedBindingForKeyCapture.Label = key >= Key.D0 && key <= Key.D9
+                ? ((char)('0' + (key - Key.D0))).ToString()
+                : key.ToString();
+            _selectedBindingForKeyCapture = null;
+            RedrawGameControlsCanvas();
+            e.Handled = true;
+        }
+    }
+
+    // ==================== Floating Glass CJK IME Composition Pill ====================
     public void UpdateImeComposition(
         string composingText,
         Rect videoRectDip,
@@ -344,7 +913,6 @@ internal sealed class StreamStageOverlayWindow : Window
 
         double localX = Math.Clamp(cx, 4.0, Math.Max(4.0, videoRectDip.Width - pillW - 4.0));
 
-        // Smart vertical flip inside videoRectDip (below caret by default; flip above near bottom edge)
         double belowY = cy + ch + 2.0;
         double aboveY = cy - 2.0 - pillH;
         double localY;
@@ -369,7 +937,7 @@ internal sealed class StreamStageOverlayWindow : Window
 
     private void RefreshVisibility(Window? explicitOwner = null)
     {
-        bool any = _hasIme || _hasFrost || _hasResize || _hasSecure || _hasHud;
+        bool any = _hasIme || _hasFrost || _hasResize || _hasSecure || _hasHud || _hasMcpHighlight || _hasRelaunchVeil || _hasGameOverlay;
         Window? owner = explicitOwner ?? Owner;
         if (any && owner != null && owner.IsVisible && owner.WindowState != WindowState.Minimized)
         {

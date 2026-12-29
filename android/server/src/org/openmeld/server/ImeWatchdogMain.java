@@ -14,8 +14,10 @@ import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Crash-safe IME lease manager and standalone watchdog process (`org.openmeld.server.ImeWatchdogMain`).
- * Guarantees `default_input_method` and physical OLED display power are ALWAYS restored even if
+ * Crash-safe session lease manager and standalone watchdog process (`org.openmeld.server.ImeWatchdogMain` /
+ * `MirrorCleanupWatchdogMain` parity).
+ * Guarantees `default_input_method`, physical OLED display power, leased `.MeldLinkBrowserActivity` /
+ * `.MeldFileSaveActivity` components, and `android.app.role.BROWSER` are ALWAYS restored even if
  * `OpenMeldServer` is abruptly terminated (`SIGKILL`, ADB disconnect, or USB unplug).
  */
 public final class ImeWatchdogMain {
@@ -40,8 +42,9 @@ public final class ImeWatchdogMain {
 
     /**
      * Called on OpenMeldServer startup BEFORE touching `default_input_method`:
-     * If a previous server PID crashed while holding the IME lease, immediately restores
-     * the user's real keyboard and returns it so we never mistake MeldInputMethodService for the user's IME.
+     * If a previous server PID crashed while holding leases, immediately restores the user's keyboard
+     * and disables transient leased helper activities (`--dont-kill`) so we never mistake
+     * `MeldInputMethodService` for the user's IME.
      */
     public static synchronized String recoverStaleLeaseOnStartup() {
         LeaseInfo info = readLeaseFile();
@@ -49,9 +52,10 @@ public final class ImeWatchdogMain {
             return null;
         }
         if (info.pid > 0 && info.pid != Process.myPid() && !isPidAlive(info.pid)) {
-            System.err.println("[OpenMeld-Watchdog] Recovering stale IME lease from dead pid=" + info.pid
+            System.err.println("[OpenMeld-Watchdog] Recovering stale session lease from dead pid=" + info.pid
                     + " prevIme=" + info.prevIme);
             restoreImeWithRetry(info.prevIme);
+            disableLeasedHelperActivitiesAndBrowserRole();
             LEASE_FILE.delete();
             return info.prevIme;
         }
@@ -91,6 +95,7 @@ public final class ImeWatchdogMain {
         if (targetIme != null && !targetIme.isEmpty() && !MELD_IME_ID.equals(targetIme)) {
             restoreImeWithRetry(targetIme);
         }
+        disableLeasedHelperActivitiesAndBrowserRole();
     }
 
     public static void restoreImeWithRetry(String prevIme) {
@@ -107,6 +112,21 @@ public final class ImeWatchdogMain {
                 return;
             }
             SystemClock.sleep(350L);
+        }
+    }
+
+    /**
+     * Disables leased `.MeldLinkBrowserActivity` & `.MeldFileSaveActivity` (`--dont-kill`) and
+     * releases any orphaned `android.app.role.BROWSER` grant on `org.openmeld.helper`.
+     */
+    public static void disableLeasedHelperActivitiesAndBrowserRole() {
+        try {
+            String pkg = ShellAttributionContext.HELPER_PACKAGE;
+            WireProtocol.execShellCapture(
+                    "pm disable --user 0 --dont-kill " + pkg + "/.MeldLinkBrowserActivity >/dev/null 2>&1 || true; "
+                            + "pm disable --user 0 --dont-kill " + pkg + "/.MeldFileSaveActivity >/dev/null 2>&1 || true; "
+                            + "cmd role remove-role-holder --user 0 android.app.role.BROWSER " + pkg + " >/dev/null 2>&1 || true");
+        } catch (Throwable ignored) {
         }
     }
 
@@ -207,6 +227,7 @@ public final class ImeWatchdogMain {
                             System.err.println("[OpenMeld-Watchdog] Owner pid=" + lease.pid
                                     + " dead/stale (ageMs=" + ageMs + "), restoring IME=" + lease.prevIme);
                             restoreImeWithRetry(lease.prevIme);
+                            disableLeasedHelperActivitiesAndBrowserRole();
                             DisplayPowerController.recoverStalePowerOffIfNeeded();
                             LEASE_FILE.delete();
                             return;

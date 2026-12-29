@@ -8,6 +8,7 @@ import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Build;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.KeyEvent;
 
 import org.json.JSONObject;
@@ -25,6 +26,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -32,7 +34,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 /**
  * Main entry point for `openmeld-server.dex` launched via ADB `app_process` (UID 2000 shell).
  * Bridges OpenMeld Desktop continuity across USB ADB (`localabstract:openmeld`),
- * LAN/P2P TCP (`0.0.0.0:27185`), and the companion `openmeld-helper.apk` (`localabstract:openmeld_helper`).
+ * LAN/P2P TCP (`0.0.0.0:27185`), and the companion `openmeld-helper.apk` (`127.0.0.1:27186`).
  */
 public final class OpenMeldServer {
     private static final String MELD_IME_ID = ImeWatchdogMain.MELD_IME_ID;
@@ -48,6 +50,7 @@ public final class OpenMeldServer {
 
     private final List<WireProtocol.Writer> desktopClients = new CopyOnWriteArrayList<>();
     private final Set<Integer> helperBoundImeDisplays = ConcurrentHashMap.newKeySet();
+    private final Map<Integer, float[]> activeDragCatchersByDisplay = new ConcurrentHashMap<>();
     private volatile WireProtocol.Writer helperClient = null;
     private volatile boolean helperImeAnyBound = false;
     private volatile int helperLastImeDisplayId = 0;
@@ -55,6 +58,7 @@ public final class OpenMeldServer {
     private volatile String savedUserIme = null;
     private volatile String lastClipboardSha = "";
     private volatile boolean colorOsGrantBlocked = false;
+    private volatile long lastDragCatcherArmUptimeMs = 0L;
 
     public static void main(String[] args) throws Exception {
         int tcpPort = 27185;
@@ -96,10 +100,27 @@ public final class OpenMeldServer {
             @Override
             public void onDisplayResetInput(int displayId) {
                 inputAndCall.cancelDisplayPointers(displayId);
+                activeDragCatchersByDisplay.remove(displayId);
             }
         });
 
         this.inputAndCall.setCompatibilityListener((code, message) -> emitCompatibilityIssue(code, message));
+
+        // Arm MeldInputMethodService's zero-inset drag catcher when a touch press begins so global drags can be caught
+        this.inputAndCall.setTouchDownListener(displayId -> {
+            WireProtocol.Writer hc = helperClient;
+            if (!imeBridgeEnabled || hc == null) return;
+            long now = SystemClock.uptimeMillis();
+            if (now - lastDragCatcherArmUptimeMs < 600L) return;
+            lastDragCatcherArmUptimeMs = now;
+            try {
+                JSONObject arm = new JSONObject();
+                arm.put("type", "ime_arm_drag_catcher");
+                arm.put("display_id", Math.max(0, displayId));
+                hc.sendJson(arm);
+            } catch (Exception ignored) {
+            }
+        });
 
         this.audioEngine.setRouteEventSink(msg -> broadcastToDesktops(msg));
 
@@ -136,8 +157,6 @@ public final class OpenMeldServer {
     }
 
     public void start(final int tcpPort) {
-        // 0. Background startup self-configuration: auto-grant helper permissions, detect ColorOS block,
-        //    and start UID 2000 direct notification & PSTN call observers!
         Thread bootstrapThread = new Thread(() -> {
             try {
                 colorOsGrantBlocked = ShellAttributionContext.autoGrantHelperPermissions();
@@ -161,8 +180,7 @@ public final class OpenMeldServer {
         bootstrapThread.setDaemon(true);
         bootstrapThread.start();
 
-        // 1. Companion Helper APK localhost-only TCP loopback listener (127.0.0.1:27186 — permitted by Android 14-16 SELinux,
-        //    unlike untrusted_app -> u:r:shell abstract unix_stream_socket which triggers avc: denied { connectto }!)
+        // 1. Companion Helper APK localhost-only TCP loopback listener (127.0.0.1:27186)
         Thread helperTcpAccept = new Thread(() -> {
             try (ServerSocket hss = new ServerSocket(27186, 8, InetAddress.getByName("127.0.0.1"))) {
                 hss.setReuseAddress(true);
@@ -245,7 +263,6 @@ public final class OpenMeldServer {
                     Thread.sleep(2500L);
                     if (desktopClients.isEmpty()) continue;
 
-                    // Refresh crash-safe IME lease heartbeat every 2.5s while connected
                     if (imeBridgeEnabled && savedUserIme != null && !savedUserIme.isEmpty()) {
                         ImeWatchdogMain.acquireOrRefreshLease(savedUserIme);
                     }
@@ -334,6 +351,12 @@ public final class OpenMeldServer {
                                 helperImeAnyBound = !helperBoundImeDisplays.isEmpty();
                             }
                             continue;
+                        } else if ("helper_drag_started".equals(hType)) {
+                            int dId = Math.max(0, hObj.optInt("display_id", 0));
+                            float cx = (float) hObj.optDouble("catcher_x", 0.0);
+                            float cy = (float) hObj.optDouble("catcher_y", 0.0);
+                            activeDragCatchersByDisplay.put(dId, new float[]{cx, cy});
+                            continue;
                         } else if ("ime_fallback_inject".equals(hType)) {
                             int fbDisp = hObj.optInt("display_id", 0);
                             String fbText = hObj.optString("text", "");
@@ -345,10 +368,13 @@ public final class OpenMeldServer {
                             continue;
                         } else if (("notification_posted".equals(hType) || "notification_removed".equals(hType))
                                 && notificationEngine.isActive()) {
-                            // Deduplicate: UID 2000 direct listener is active, so ignore fallback NLS duplicates
                             continue;
                         } else if ("call_state_changed".equals(hType)) {
-                            // Enrich or skip if UID 2000 PstnCallEngine is active; only pass contact_name enrichment if needed
+                            String num = hObj.optString("phone_number", "");
+                            String cname = optNullable(hObj, "contact_name");
+                            if (!num.isEmpty() || cname != null) {
+                                pstnCallEngine.enrichCallerIdentity(num, cname);
+                            }
                             if (!hObj.has("is_audio_supported")) {
                                 hObj.put("is_audio_supported", pstnCallEngine.isPstnCallAudioSupported());
                             }
@@ -447,7 +473,7 @@ public final class OpenMeldServer {
         if (imeBridgeEnabled) {
             activateCollaborativeImeIfAvailable();
         }
-        setLinkBrowserEnabled(true);
+        setLeasedHelperActivitiesEnabled(true);
         try {
             writer.sendJson(buildDeviceHello());
             if (colorOsGrantBlocked) {
@@ -501,8 +527,9 @@ public final class OpenMeldServer {
                 audioEngine.stop();
                 pstnCallEngine.setCallAudioOnHost(false);
                 displayManager.closeAll();
+                activeDragCatchersByDisplay.clear();
                 DisplayPowerController.restoreOnShutdown();
-                setLinkBrowserEnabled(false);
+                setLeasedHelperActivitiesEnabled(false);
                 restoreUserIme();
             }
         }
@@ -520,9 +547,6 @@ public final class OpenMeldServer {
         if (!imeBridgeEnabled || helperClient == null || !helperImeAnyBound) {
             return false;
         }
-        // Note: Android's InputMethodService.onStartInput() often reports displayId == 0 before its 0-px input window
-        // moves to a secondary VirtualDisplay (even with setDisplayImePolicy(vdId, LOCAL)), while holding the live
-        // InputConnection for the focused editor on targetDisplayId!
         return helperBoundImeDisplays.contains(targetDisplayId)
                 || helperLastImeDisplayId == targetDisplayId
                 || helperBoundImeDisplays.contains(0)
@@ -584,6 +608,14 @@ public final class OpenMeldServer {
                 resp.put("display_id", dispId);
                 resp.put("power_on", applied ? powerOn : true);
                 writer.sendJson(resp);
+                break;
+            }
+            case "set_display_night_mode": {
+                int dispId = msg.optInt("display_id", 0);
+                boolean dark = msg.has("dark_mode")
+                        ? msg.optBoolean("dark_mode", false)
+                        : msg.optBoolean("night_mode", msg.optBoolean("enabled", false));
+                displayManager.setDisplayNightMode(dispId, dark);
                 break;
             }
             case "set_forwarded_insets":
@@ -694,6 +726,21 @@ public final class OpenMeldServer {
                 }
                 break;
             }
+            case "notification_dismiss": {
+                String key = msg.optString("key", "");
+                if (!notificationEngine.handleDismiss(key) && helperClient != null) {
+                    helperClient.sendJson(msg);
+                }
+                break;
+            }
+            case "notification_snooze": {
+                String key = msg.optString("key", "");
+                long durationMs = msg.optLong("duration_ms", 900_000L);
+                if (!notificationEngine.handleSnooze(key, durationMs) && helperClient != null) {
+                    helperClient.sendJson(msg);
+                }
+                break;
+            }
             case "bind_widget":
                 WireProtocol.execShellCapture(
                         "cmd appwidget grantbind --package " + ShellAttributionContext.HELPER_PACKAGE + " --user 0 >/dev/null 2>&1 || true");
@@ -781,12 +828,28 @@ public final class OpenMeldServer {
                     helperClient.sendJson(msg);
                 }
                 break;
-            case "mcp_observe_request":
+            case "drag_out_drop_at_catcher": {
+                int dispId = Math.max(0, msg.optInt("display_id", 0));
+                float[] coords = activeDragCatchersByDisplay.remove(dispId);
+                if (coords == null && dispId != 0) {
+                    coords = activeDragCatchersByDisplay.remove(0);
+                }
+                if (coords != null) {
+                    inputAndCall.synthesizeDropAtDisplayPoint(dispId, coords[0], coords[1]);
+                }
+                break;
+            }
+            case "mcp_observe_request": {
+                int reqDisplayId = (msg.has("display_id") && !msg.isNull("display_id"))
+                        ? msg.optInt("display_id", -1)
+                        : -1;
                 mcpObserver.handleObserve(
                         msg.getLong("req_id"),
                         msg.optBoolean("include_screenshot", false),
+                        reqDisplayId,
                         writer);
                 break;
+            }
             default:
                 break;
         }
@@ -899,32 +962,45 @@ public final class OpenMeldServer {
         }, "OpenMeld-ImeRestore").start();
     }
 
-    private void setLinkBrowserEnabled(final boolean enabled) {
+    /**
+     * Enables/disables leased `.MeldLinkBrowserActivity` and `.MeldFileSaveActivity` ("Save to PC")
+     * using `PackageManager.DONT_KILL_APP` (`--dont-kill`) so toggling components NEVER kills
+     * `org.openmeld.helper` (`MeldInputMethodService` + `HelperWire`).
+     */
+    private void setLeasedHelperActivitiesEnabled(final boolean enabled) {
         new Thread(() -> {
-            // CRITICAL: Always pass PackageManager.DONT_KILL_APP (1) / --dont-kill so toggling MeldLinkBrowserActivity
-            // NEVER kills org.openmeld.helper (which hosts MeldInputMethodService, MainActivity, and HelperWire)!
+            String[] classes = new String[]{
+                    ShellAttributionContext.HELPER_PACKAGE + ".MeldLinkBrowserActivity",
+                    ShellAttributionContext.HELPER_PACKAGE + ".MeldFileSaveActivity"
+            };
+            int newState = enabled
+                    ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                    : PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
+            boolean allSucceededInProcess = false;
             try {
                 if (systemContext != null) {
                     PackageManager pm = systemContext.getPackageManager();
-                    ComponentName cn = new ComponentName(
-                            ShellAttributionContext.HELPER_PACKAGE,
-                            ShellAttributionContext.HELPER_PACKAGE + ".MeldLinkBrowserActivity");
-                    int newState = enabled
-                            ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-                            : PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
-                    pm.setComponentEnabledSetting(cn, newState, PackageManager.DONT_KILL_APP);
-                    return;
+                    if (pm != null) {
+                        for (String cls : classes) {
+                            ComponentName cn = new ComponentName(ShellAttributionContext.HELPER_PACKAGE, cls);
+                            pm.setComponentEnabledSetting(cn, newState, PackageManager.DONT_KILL_APP);
+                        }
+                        allSucceededInProcess = true;
+                    }
                 }
             } catch (Throwable ignored) {
             }
-            try {
-                String state = enabled ? "enable" : "disable";
-                WireProtocol.execShellCapture(
-                        "pm " + state + " --user 0 --dont-kill " + ShellAttributionContext.HELPER_PACKAGE
-                                + "/.MeldLinkBrowserActivity >/dev/null 2>&1 || true");
-            } catch (Throwable ignored) {
+            if (!allSucceededInProcess) {
+                try {
+                    String state = enabled ? "enable" : "disable";
+                    String pkg = ShellAttributionContext.HELPER_PACKAGE;
+                    WireProtocol.execShellCapture(
+                            "pm " + state + " --user 0 --dont-kill " + pkg + "/.MeldLinkBrowserActivity >/dev/null 2>&1 || true; "
+                                    + "pm " + state + " --user 0 --dont-kill " + pkg + "/.MeldFileSaveActivity >/dev/null 2>&1 || true");
+                } catch (Throwable ignored) {
+                }
             }
-        }, "OpenMeld-LinkLease").start();
+        }, "OpenMeld-ComponentLease").start();
     }
 
     private void setDeviceClipboardText(String text) {

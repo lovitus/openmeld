@@ -15,6 +15,7 @@
 #include <wrl/client.h>
 #include <atomic>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -45,6 +46,7 @@ static const GUID kCodecApiAvLowLatencyMode = {
 static constexpr DWORD kNv12FourCC = 0x3231564Eu; // 'NV12' (842094158)
 static constexpr UINT_PTR kTimerLongPress = 1001u;
 static constexpr UINT_PTR kTimerPinchEnd  = 1002u;
+static constexpr UINT kMsgApplyImeMode    = WM_APP + 0x4Du;
 static constexpr ULONGLONG kLumaSampleIntervalMs = 600ULL;
 
 // Fallback HLSL quad used ONLY if ID3D11VideoDevice / VideoProcessor creation fails on software WARP
@@ -235,14 +237,20 @@ bool CanDecodeH264Hardware(ID3D11VideoDevice* videoDev) {
     return false;
 }
 
-// Win32 VirtualKey -> Android KeyEvent keycode mapping
-int32_t MapWin32VkToAndroidKeycode(WPARAM vk, bool ctrlShortcut) {
-    if (ctrlShortcut) {
+// Win32 VirtualKey -> Android KeyEvent keycode mapping (1:1 AndroidKeys.cs & MirrorStage.OnKey)
+int32_t MapWin32VkToAndroidKeycode(WPARAM vk, bool mapPrintableRawKeys) {
+    if (mapPrintableRawKeys) {
         if (vk >= 'A' && vk <= 'Z') {
             return 29 + static_cast<int32_t>(vk - 'A'); // KEYCODE_A = 29 .. KEYCODE_Z = 54
         }
         if (vk >= '0' && vk <= '9') {
             return 7 + static_cast<int32_t>(vk - '0');  // KEYCODE_0 = 7  .. KEYCODE_9 = 16
+        }
+        if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+            return 7 + static_cast<int32_t>(vk - VK_NUMPAD0); // KEYCODE_0 = 7 .. KEYCODE_9 = 16
+        }
+        if (vk == VK_SPACE) {
+            return 62; // KEYCODE_SPACE
         }
     }
     if (vk >= VK_F1 && vk <= VK_F12) {
@@ -269,6 +277,13 @@ int32_t MapWin32VkToAndroidKeycode(WPARAM vk, bool ctrlShortcut) {
         case VK_BROWSER_BACK: return 4;   // KEYCODE_BACK
         default:              return 0;
     }
+}
+
+bool IsPrintableRawVk(WPARAM vk) {
+    return (vk >= 'A' && vk <= 'Z')
+        || (vk >= '0' && vk <= '9')
+        || (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9)
+        || (vk == VK_SPACE);
 }
 
 // Android MetaState bitmask: includes BOTH generic AND left-side modifier bits!
@@ -335,9 +350,30 @@ struct OmStreamSurface {
     uint32_t lumaStagingW = 0;
     uint32_t lumaStagingH = 0;
 
-    // Pointer, Hover, Right-Click Long-Press, Pinch & Keyboard/IME state
+    // Decoupled presentation thread & rotation hold state (1:1 VideoRenderer.cs)
+    std::atomic<bool> disposed{ false };
+    std::atomic<bool> holdPresentation{ false };
+    HANDLE presentRequestedEvent = nullptr;
+    std::thread presentThread;
+    bool viewportDirty = false;
+    int swapChainW = 640;
+    int swapChainH = 960;
+
+    // Pointer, Multi-Touch, Hover, Right-Click Long-Press, Pinch & Keyboard/IME state
     std::atomic<uint32_t> lastTimingUs{ 0 };
     std::atomic<int> rightClickMode{ 0 }; // 0 = 600ms Long-Press (default), 1 = Android BACK (4)
+    std::atomic<int> pcImeEnabled{ 1 };   // 1 = PC IME bridge enabled (default), 0 = raw keycodes for A-Z, 0-9, Space
+
+    struct TouchContactSlot {
+        bool active = false;
+        UINT32 pointerId = 0;
+        int slotIndex = 0; // 0..9 -> emitted as 1-based pointer_count (1..10)
+        LONGLONG downQpc = 0;
+        float lastAx = 0.0f;
+        float lastAy = 0.0f;
+    };
+    static constexpr int kMaxTouchSlots = 10;
+    TouchContactSlot touchSlots[kMaxTouchSlots]{};
 
     bool pointerDown = false;
     bool pointerDragging = false;
@@ -367,6 +403,7 @@ struct OmStreamSurface {
     float pinchSpan = 120.0f;
 
     bool imeComposing = false;
+    bool suppressNextCharFromRawKey = false;
     wchar_t pendingHighSurrogate = 0;
     std::unordered_map<uint32_t, std::pair<int32_t, int32_t>> pressedKeys;
 
@@ -446,7 +483,7 @@ struct OmStreamSurface {
     }
 
     void SyncImeWindowToAndroidCaret() {
-        if (!hwnd) return;
+        if (!hwnd || pcImeEnabled.load() == 0) return;
         int localX = 40, localY = 80, localH = 24;
         {
             std::lock_guard<std::recursive_mutex> lk(mtx);
@@ -457,6 +494,109 @@ struct OmStreamSurface {
             localH = (std::max)(18, static_cast<int>((androidCaretH / static_cast<float>((std::max)(1u, visibleH))) * vpH));
         }
         om_ime_set_caret_pos(hwnd, localX, localY, localH);
+    }
+
+    void ApplyImmAssociation() {
+        if (!hwnd) return;
+        if (pcImeEnabled.load() != 0) {
+            ImmAssociateContextEx(hwnd, nullptr, IACE_DEFAULT);
+            SyncImeWindowToAndroidCaret();
+        } else {
+            if (imeComposing) {
+                HIMC himc = ImmGetContext(hwnd);
+                if (himc) {
+                    ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                    ImmReleaseContext(hwnd, himc);
+                }
+                imeComposing = false;
+                if (eventCb) {
+                    eventCb(OM_SURFACE_EVENT_IME_COMPOSING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, L"");
+                }
+            }
+            ImmAssociateContext(hwnd, nullptr);
+        }
+    }
+
+    TouchContactSlot* FindTouchSlot(UINT32 pid) {
+        for (int i = 0; i < kMaxTouchSlots; ++i) {
+            if (touchSlots[i].active && touchSlots[i].pointerId == pid) {
+                return &touchSlots[i];
+            }
+        }
+        return nullptr;
+    }
+
+    TouchContactSlot* AllocateTouchSlot(UINT32 pid) {
+        if (auto* existing = FindTouchSlot(pid)) {
+            return existing;
+        }
+        bool slot0BusyByMouse = pointerDown || rightPressActive;
+        for (int i = 0; i < kMaxTouchSlots; ++i) {
+            if (i == 0 && slot0BusyByMouse) continue;
+            if (!touchSlots[i].active) {
+                touchSlots[i].active = true;
+                touchSlots[i].pointerId = pid;
+                touchSlots[i].slotIndex = i;
+                touchSlots[i].downQpc = 0;
+                touchSlots[i].lastAx = 0.0f;
+                touchSlots[i].lastAy = 0.0f;
+                return &touchSlots[i];
+            }
+        }
+        return nullptr;
+    }
+
+    bool HasActiveTouchSlots() const {
+        for (int i = 0; i < kMaxTouchSlots; ++i) {
+            if (touchSlots[i].active) return true;
+        }
+        return false;
+    }
+
+    void CancelAllTouchSlots() {
+        for (int i = 0; i < kMaxTouchSlots; ++i) {
+            if (touchSlots[i].active) {
+                uint32_t elapsed = ElapsedMicrosSince(touchSlots[i].downQpc);
+                int slotCount = touchSlots[i].slotIndex + 1;
+                float ax = touchSlots[i].lastAx;
+                float ay = touchSlots[i].lastAy;
+                touchSlots[i].active = false;
+                if (eventCb) {
+                    lastTimingUs.store(elapsed);
+                    eventCb(OM_SURFACE_EVENT_FAST_INPUT, 0, 3, slotCount, ax, ay, 0, 0, 0, 0, 0, 0, nullptr);
+                }
+            }
+        }
+    }
+
+    void RequestPresent() {
+        if (!disposed.load() && presentRequestedEvent != nullptr) {
+            SetEvent(presentRequestedEvent);
+        }
+    }
+
+    void SetHoldPresentation(bool hold) {
+        holdPresentation.store(hold);
+        if (!hold) {
+            RequestPresent();
+        }
+    }
+
+    void ShutdownPresentThread() {
+        {
+            std::lock_guard<std::recursive_mutex> lk(mtx);
+            disposed.store(true);
+        }
+        if (presentRequestedEvent != nullptr) {
+            SetEvent(presentRequestedEvent);
+        }
+        if (presentThread.joinable()) {
+            presentThread.join();
+        }
+        if (presentRequestedEvent != nullptr) {
+            CloseHandle(presentRequestedEvent);
+            presentRequestedEvent = nullptr;
+        }
     }
 
     void ReleaseAllKeys() {
@@ -631,9 +771,22 @@ struct OmStreamSurface {
             if (FAILED(hr)) return false;
         }
 
+        swapChainW = viewW;
+        swapChainH = viewH;
+        viewportDirty = false;
         RebuildSwapChainViewsLocked();
         PendingSurfaceNotifications ignored{};
-        return InitH264DecoderLocked(/*allowHardware=*/true, ignored);
+        if (!InitH264DecoderLocked(/*allowHardware=*/true, ignored)) {
+            return false;
+        }
+
+        presentRequestedEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!presentRequestedEvent) {
+            return false;
+        }
+        presentThread = std::thread([this]() { PresentLoop(); });
+        RequestPresent();
+        return true;
     }
 
     void ReleasePictureSurfaceLocked() {
@@ -1375,7 +1528,6 @@ struct OmStreamSurface {
                 hasValidPicture = true;
                 hasDecodedAnyFrame = true;
                 recoveredFromFailure = false;
-                RenderCurrentTextureLocked();
 
                 ULONGLONG nowTick = GetTickCount64();
                 if (nowTick - lastLumaSampleTickMs >= kLumaSampleIntervalMs) {
@@ -1386,6 +1538,7 @@ struct OmStreamSurface {
                         notify.lumaValue = avgLuma;
                     }
                 }
+                RequestPresent();
             }
             return;
         }
@@ -1421,7 +1574,6 @@ struct OmStreamSurface {
         }
         buf->Unlock();
 
-        RenderCurrentTextureLocked();
         ULONGLONG nowTick = GetTickCount64();
         if (nowTick - lastLumaSampleTickMs >= kLumaSampleIntervalMs) {
             float avgLuma = 0.0f;
@@ -1431,10 +1583,11 @@ struct OmStreamSurface {
                 notify.lumaValue = avgLuma;
             }
         }
+        RequestPresent();
     }
 
-    void RenderCurrentTextureLocked() {
-        if (!swapChain || !context) return;
+    bool PrepareBackBufferForPresentLocked() {
+        if (!swapChain || !context) return false;
 
         if (useVideoProcessor && hasValidPicture && videoContext && videoProcessor && pictureInputView) {
             if (!backBufferOutputView && videoDevice && processorEnum) {
@@ -1455,15 +1608,14 @@ struct OmStreamSurface {
                     static_cast<LONG>(std::lround(vpX + vpW)),
                     static_cast<LONG>(std::lround(vpY + vpH))
                 };
-                RECT targetBounds{ 0, 0, static_cast<LONG>(viewW), static_cast<LONG>(viewH) };
+                RECT targetBounds{ 0, 0, static_cast<LONG>(swapChainW), static_cast<LONG>(swapChainH) };
                 if (SUCCEEDED(BlitVideoProcessorLocked(backBufferOutputView.Get(), destRect, targetBounds))) {
-                    swapChain->Present(0, 0);
-                    return;
+                    return true;
                 }
             }
         }
 
-        if (!rtv) return;
+        if (!rtv) return false;
         const float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
         context->ClearRenderTargetView(rtv.Get(), clearColor);
 
@@ -1495,7 +1647,58 @@ struct OmStreamSurface {
             ID3D11ShaderResourceView* nullSrv[] = { nullptr };
             context->PSSetShaderResources(0, 1, nullSrv);
         }
-        swapChain->Present(0, 0);
+        return true;
+    }
+
+    // Dedicated background presentation loop (1:1 VideoRenderer.PresentLoop):
+    // Runs ResizeBuffers + VideoProcessorBlt under mtx, then releases mtx BEFORE swapChain->Present(0, 0)
+    // so neither H.264 decoding nor Win32 WndProc input/sizing ever stalls on DXGI Present!
+    void PresentLoop() {
+        while (true) {
+            DWORD waitRc = WaitForSingleObject(presentRequestedEvent, INFINITE);
+            if (waitRc != WAIT_OBJECT_0 || disposed.load()) {
+                break;
+            }
+
+            ComPtr<IDXGISwapChain1> scToPresent;
+            {
+                std::lock_guard<std::recursive_mutex> lk(mtx);
+                if (disposed.load()) {
+                    break;
+                }
+                if (holdPresentation.load()) {
+                    continue;
+                }
+                if (!swapChain || !context) {
+                    continue;
+                }
+
+                if (viewportDirty || viewW != swapChainW || viewH != swapChainH) {
+                    viewportDirty = false;
+                    context->OMSetRenderTargets(0, nullptr, nullptr);
+                    rtv.Reset();
+                    backBufferOutputView.Reset();
+                    if (SUCCEEDED(swapChain->ResizeBuffers(
+                            2,
+                            static_cast<UINT>(viewW),
+                            static_cast<UINT>(viewH),
+                            DXGI_FORMAT_B8G8R8A8_UNORM,
+                            0))) {
+                        swapChainW = viewW;
+                        swapChainH = viewH;
+                    }
+                    RebuildSwapChainViewsLocked();
+                }
+
+                if (PrepareBackBufferForPresentLocked()) {
+                    scToPresent = swapChain;
+                }
+            }
+
+            if (scToPresent && !disposed.load()) {
+                scToPresent->Present(0, 0);
+            }
+        }
     }
 
     int CaptureBgraLocked(uint8_t* outBgra, uint32_t capacity, int32_t* outW, int32_t* outH) {
@@ -1599,7 +1802,7 @@ struct OmStreamSurface {
                         EnsurePictureSurfaceLocked();
                         if (hasValidPicture) {
                             FillPaddingLocked();
-                            RenderCurrentTextureLocked();
+                            RequestPresent();
                         }
                         if (visibleW != lastReportedW || visibleH != lastReportedH) {
                             lastReportedW = visibleW;
@@ -1616,21 +1819,16 @@ struct OmStreamSurface {
     }
 
     void ResizeViewport(int w, int h) {
-        std::lock_guard<std::recursive_mutex> lk(mtx);
         int nw = (std::max)(64, w);
         int nh = (std::max)(64, h);
-        if (nw == viewW && nh == viewH) return;
-        viewW = nw;
-        viewH = nh;
-        if (swapChain && context) {
-            context->OMSetRenderTargets(0, nullptr, nullptr);
-            rtv.Reset();
-            backBufferOutputView.Reset();
-            if (SUCCEEDED(swapChain->ResizeBuffers(2, static_cast<UINT>(viewW), static_cast<UINT>(viewH), DXGI_FORMAT_B8G8R8A8_UNORM, 0))) {
-                RebuildSwapChainViewsLocked();
-                RenderCurrentTextureLocked();
-            }
+        {
+            std::lock_guard<std::recursive_mutex> lk(mtx);
+            if (nw == viewW && nh == viewH && !viewportDirty) return;
+            viewW = nw;
+            viewH = nh;
+            viewportDirty = true;
         }
+        RequestPresent();
     }
 };
 
@@ -1666,27 +1864,33 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (surf) {
                 PAINTSTRUCT ps{};
                 BeginPaint(hwnd, &ps);
-                {
-                    std::lock_guard<std::recursive_mutex> lk(surf->mtx);
-                    surf->RenderCurrentTextureLocked();
-                }
                 EndPaint(hwnd, &ps);
+                surf->RequestPresent();
                 return 0;
             }
             break;
 
-        case WM_SETFOCUS:
-            ImmAssociateContextEx(hwnd, nullptr, IACE_DEFAULT);
+        case kMsgApplyImeMode:
             if (surf) {
-                surf->SyncImeWindowToAndroidCaret();
+                surf->ApplyImmAssociation();
+            }
+            return 0;
+
+        case WM_SETFOCUS:
+            if (surf) {
+                surf->ApplyImmAssociation();
+            } else {
+                ImmAssociateContextEx(hwnd, nullptr, IACE_DEFAULT);
             }
             break;
 
         case WM_KILLFOCUS:
             if (surf) {
                 surf->imeComposing = false;
+                surf->suppressNextCharFromRawKey = false;
                 surf->pendingHighSurrogate = 0;
                 surf->ReleaseAllKeys();
+                surf->CancelAllTouchSlots();
                 surf->FinishActivePinch();
                 surf->FinishActiveRightPress();
             }
@@ -1735,10 +1939,121 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             break;
 
+        case WM_POINTERDOWN:
+        case WM_POINTERUPDATE:
+        case WM_POINTERUP: {
+            if (!surf || !surf->eventCb) break;
+            UINT32 pid = GET_POINTERID_WPARAM(wParam);
+            POINTER_INPUT_TYPE ptType = PT_POINTER;
+            // CRITICAL: Ignore PT_MOUSE so DefWindowProcW routes mouse events exclusively to WM_LBUTTON* (zero double-clicks!)
+            if (!GetPointerType(pid, &ptType) || ptType == PT_MOUSE) {
+                break;
+            }
+            if (ptType != PT_TOUCH && ptType != PT_PEN) {
+                break;
+            }
+            POINTER_INFO pi{};
+            if (!GetPointerInfo(pid, &pi)) {
+                break;
+            }
+            POINT clientPt = pi.ptPixelLocation;
+            ScreenToClient(hwnd, &clientPt);
+
+            if (msg == WM_POINTERDOWN) {
+                SetFocus(hwnd);
+                surf->ApplyImmAssociation();
+                float ax = 0.0f, ay = 0.0f;
+                if (!surf->MapClientPointToAndroid(clientPt.x, clientPt.y, ax, ay, /*clampToRect=*/false)) {
+                    return 0;
+                }
+                auto* slot = surf->AllocateTouchSlot(pid);
+                if (!slot) {
+                    return 0;
+                }
+                surf->hoverActive = false;
+                LARGE_INTEGER qpc{};
+                QueryPerformanceCounter(&qpc);
+                slot->downQpc = qpc.QuadPart;
+                slot->lastAx = ax;
+                slot->lastAy = ay;
+                if (slot->slotIndex == 0) {
+                    {
+                        std::lock_guard<std::recursive_mutex> lk(surf->mtx);
+                        surf->androidCaretX = ax;
+                        surf->androidCaretY = ay;
+                    }
+                    surf->SyncImeWindowToAndroidCaret();
+                }
+                surf->lastTimingUs.store(0u);
+                surf->eventCb(OM_SURFACE_EVENT_FAST_INPUT, 0, 0, slot->slotIndex + 1, ax, ay, 0, 0, 0, 0, 0, 0, nullptr);
+                return 0;
+            }
+
+            if (msg == WM_POINTERUPDATE) {
+                auto* slot = surf->FindTouchSlot(pid);
+                if (!slot) {
+                    return 0;
+                }
+                if ((pi.pointerFlags & POINTER_FLAG_CANCELED) != 0 || IS_POINTER_CANCELED_WPARAM(wParam)) {
+                    uint32_t elapsed = ElapsedMicrosSince(slot->downQpc);
+                    int slotCount = slot->slotIndex + 1;
+                    float ax = slot->lastAx;
+                    float ay = slot->lastAy;
+                    slot->active = false;
+                    surf->lastTimingUs.store(elapsed);
+                    surf->eventCb(OM_SURFACE_EVENT_FAST_INPUT, 0, 3, slotCount, ax, ay, 0, 0, 0, 0, 0, 0, nullptr);
+                    return 0;
+                }
+                if ((pi.pointerFlags & POINTER_FLAG_INCONTACT) != 0) {
+                    float ax = slot->lastAx, ay = slot->lastAy;
+                    surf->MapClientPointToAndroid(clientPt.x, clientPt.y, ax, ay, /*clampToRect=*/true);
+                    slot->lastAx = ax;
+                    slot->lastAy = ay;
+                    surf->lastTimingUs.store(ElapsedMicrosSince(slot->downQpc));
+                    surf->eventCb(OM_SURFACE_EVENT_FAST_INPUT, 0, 2, slot->slotIndex + 1, ax, ay, 0, 0, 0, 0, 0, 0, nullptr);
+                }
+                return 0;
+            }
+
+            // WM_POINTERUP
+            auto* slot = surf->FindTouchSlot(pid);
+            if (slot) {
+                bool canceled = ((pi.pointerFlags & POINTER_FLAG_CANCELED) != 0) || IS_POINTER_CANCELED_WPARAM(wParam);
+                float ax = slot->lastAx, ay = slot->lastAy;
+                surf->MapClientPointToAndroid(clientPt.x, clientPt.y, ax, ay, /*clampToRect=*/true);
+                uint32_t elapsed = ElapsedMicrosSince(slot->downQpc);
+                int slotCount = slot->slotIndex + 1;
+                slot->active = false;
+                surf->lastTimingUs.store(elapsed);
+                surf->eventCb(OM_SURFACE_EVENT_FAST_INPUT, 0, canceled ? 3 : 1, slotCount, ax, ay, 0, 0, 0, 0, 0, 0, nullptr);
+            }
+            return 0;
+        }
+
+        case WM_POINTERCAPTURECHANGED: {
+            if (!surf || !surf->eventCb) break;
+            UINT32 pid = GET_POINTERID_WPARAM(wParam);
+            POINTER_INPUT_TYPE ptType = PT_POINTER;
+            if (GetPointerType(pid, &ptType) && ptType == PT_MOUSE) {
+                break;
+            }
+            if (auto* slot = surf->FindTouchSlot(pid)) {
+                uint32_t elapsed = ElapsedMicrosSince(slot->downQpc);
+                int slotCount = slot->slotIndex + 1;
+                float ax = slot->lastAx;
+                float ay = slot->lastAy;
+                slot->active = false;
+                surf->lastTimingUs.store(elapsed);
+                surf->eventCb(OM_SURFACE_EVENT_FAST_INPUT, 0, 3, slotCount, ax, ay, 0, 0, 0, 0, 0, 0, nullptr);
+                return 0;
+            }
+            break;
+        }
+
         case WM_LBUTTONDOWN:
         case WM_LBUTTONDBLCLK:
             SetFocus(hwnd);
-            ImmAssociateContextEx(hwnd, nullptr, IACE_DEFAULT);
+            if (surf) surf->ApplyImmAssociation();
             if (surf && surf->eventCb) {
                 int cx = GET_X_LPARAM(lParam);
                 int cy = GET_Y_LPARAM(lParam);
@@ -1789,7 +2104,7 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     surf->MapClientPointToAndroid(cx, cy, ax, ay, /*clampToRect=*/true);
                     surf->lastTimingUs.store(ElapsedMicrosSince(surf->pointerDownQpc));
                     surf->eventCb(OM_SURFACE_EVENT_FAST_INPUT, 0, 2, 1, ax, ay, 0, 0, 0, 0, 0, 0, nullptr);
-                } else if (!surf->rightPressActive) {
+                } else if (!surf->rightPressActive && !surf->HasActiveTouchSlots()) {
                     if (!surf->trackingMouseLeave) {
                         TRACKMOUSEEVENT tme{};
                         tme.cbSize = sizeof(tme);
@@ -2011,18 +2326,25 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
             if (!surf || !surf->eventCb) break;
+            surf->suppressNextCharFromRawKey = false;
             // CRITICAL: Never intercept keys while CJK IME composition is active!
             if (surf->imeComposing || wParam == VK_PROCESSKEY) {
                 break;
             }
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool alt  = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            bool pcIme = (surf->pcImeEnabled.load() != 0);
             if (ctrl && !alt && wParam == 'V') {
+                surf->suppressNextCharFromRawKey = true;
                 surf->eventCb(OM_SURFACE_EVENT_PASTE_REQUEST, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, nullptr);
                 return 0;
             }
-            int32_t ak = MapWin32VkToAndroidKeycode(wParam, ctrl && !alt);
+            bool mapPrintableRaw = (ctrl && !alt) || alt || !pcIme;
+            int32_t ak = MapWin32VkToAndroidKeycode(wParam, mapPrintableRaw);
             if (ak > 0) {
+                if (IsPrintableRawVk(wParam)) {
+                    surf->suppressNextCharFromRawKey = true;
+                }
                 uint32_t physKey = ExtractPhysicalKeyId(wParam, lParam);
                 int32_t meta = CurrentAndroidMetaState();
                 surf->pressedKeys[physKey] = { ak, meta };
@@ -2054,8 +2376,10 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool alt  = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            bool pcIme = (surf->pcImeEnabled.load() != 0);
             if (ctrl && !alt && wParam == 'V') return 0;
-            int32_t ak = MapWin32VkToAndroidKeycode(wParam, ctrl && !alt);
+            bool mapPrintableRaw = (ctrl && !alt) || alt || !pcIme;
+            int32_t ak = MapWin32VkToAndroidKeycode(wParam, mapPrintableRaw);
             if (ak > 0) {
                 surf->lastTimingUs.store(0u);
                 surf->eventCb(OM_SURFACE_EVENT_FAST_INPUT, 2, 1, 0, 0, 0, 0, 0, 0, 0, ak, CurrentAndroidMetaState(), nullptr);
@@ -2067,11 +2391,20 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_CHAR: {
             if (!surf || !surf->eventCb) break;
             if (surf->imeComposing) break;
+            if (surf->suppressNextCharFromRawKey) {
+                surf->suppressNextCharFromRawKey = false;
+                return 0;
+            }
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool alt  = (GetKeyState(VK_MENU) & 0x8000) != 0;
             if (ctrl && !alt) return 0; // Ctrl+key already handled in WM_KEYDOWN
 
             wchar_t ch = static_cast<wchar_t>(wParam);
+            if (surf->pcImeEnabled.load() == 0) {
+                if (ch == L' ' || (ch >= L'0' && ch <= L'9') || (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z')) {
+                    return 0;
+                }
+            }
             if (IS_HIGH_SURROGATE(ch)) {
                 surf->pendingHighSurrogate = ch;
                 return 0;
@@ -2142,6 +2475,7 @@ OM_API void* om_surface_create(
     }
     ImmAssociateContextEx(child, nullptr, IACE_DEFAULT);
     if (!s->InitD3dAndMf(child, w, h)) {
+        s->ShutdownPresentThread();
         DestroyWindow(child);
         delete s;
         return nullptr;
@@ -2206,10 +2540,30 @@ OM_API void om_surface_get_video_rect(void* handle, float* out_x, float* out_y, 
     if (out_h) *out_h = vh;
 }
 
+OM_API void om_surface_hold_presentation(void* handle, int hold) {
+    if (!handle) return;
+    static_cast<OmStreamSurface*>(handle)->SetHoldPresentation(hold != 0);
+}
+
+OM_API void om_surface_set_pc_keyboard_mode(void* handle, int pc_ime_enabled) {
+    if (!handle) return;
+    auto* s = static_cast<OmStreamSurface*>(handle);
+    s->pcImeEnabled.store(pc_ime_enabled != 0 ? 1 : 0);
+    if (s->hwnd) {
+        DWORD wndTid = GetWindowThreadProcessId(s->hwnd, nullptr);
+        if (wndTid == GetCurrentThreadId()) {
+            s->ApplyImmAssociation();
+        } else {
+            PostMessageW(s->hwnd, kMsgApplyImeMode, 0, 0);
+        }
+    }
+}
+
 OM_API void om_surface_destroy(void* handle) {
     if (!handle) return;
     auto* s = static_cast<OmStreamSurface*>(handle);
     s->eventCb = nullptr;
+    s->ShutdownPresentThread();
     if (s->hwnd) {
         KillTimer(s->hwnd, kTimerLongPress);
         KillTimer(s->hwnd, kTimerPinchEnd);
@@ -2228,6 +2582,7 @@ OM_API void* om_video_renderer_create(HWND target_hwnd, int initial_width, int i
     auto* s = new OmStreamSurface();
     s->ownsHwnd = false;
     if (!s->InitD3dAndMf(target_hwnd, initial_width, initial_height)) {
+        s->ShutdownPresentThread();
         delete s;
         return nullptr;
     }

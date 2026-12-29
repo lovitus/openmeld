@@ -1,7 +1,9 @@
 using System.Buffers.Binary;
 using System.IO;
 using System.Text;
+using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using OpenMeld.Desktop.Interop;
 using OpenMeld.Desktop.Services;
 using Xunit;
@@ -38,7 +40,7 @@ public class CoreTests
     }
 
     [Fact]
-    public void MirrorViewport_ForWindow_MatchesAndroMeldFormulaAndCapsAt1600()
+    public void MirrorViewport_ForWindow_MatchesAdaptiveFormulaAndCapsAt1600()
     {
         // Default 323.08 x 700 DIP @ 125% DPI scale -> 403.85 x 875 physical px
         var vp1 = MirrorViewport.ForWindow(403.85, 875.0, rasterizationScale: 1.25, zoom: 1.0, sessionMaxSize: 1600);
@@ -272,6 +274,232 @@ public class CoreTests
         finally
         {
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void CallRecordingUpsampler_ProducesExact3xOutputAndDcUnityGain()
+    {
+        var upsampler = new CallRecordingUpsampler();
+        short[] frame1 = Enumerable.Repeat((short)12000, 320).ToArray();
+        short[] frame2 = Enumerable.Repeat((short)12000, 320).ToArray();
+
+        short[] out1 = upsampler.Process(frame1);
+        short[] out2 = upsampler.Process(frame2);
+
+        Assert.Equal(320 * CallRecordingUpsampler.Factor, out1.Length);
+        Assert.Equal(320 * CallRecordingUpsampler.Factor, out2.Length);
+
+        // After 15-sample FIR history warmup in frame1, every polyphase branch in frame2 must preserve DC unity gain
+        foreach (short sample in out2)
+        {
+            Assert.InRange(sample, (short)11999, (short)12001);
+        }
+    }
+
+    [Fact]
+    public void Mp4MetadataWriter_InjectsIlstAtomsAndShiftsStcoAndCo64Offsets()
+    {
+        static byte[] MakeBox(string fourCc, params byte[][] parts)
+        {
+            int bodyLen = parts.Sum(p => p.Length);
+            byte[] buf = new byte[8 + bodyLen];
+            BinaryPrimitives.WriteUInt32BigEndian(buf.AsSpan(0, 4), (uint)buf.Length);
+            Encoding.Latin1.GetBytes(fourCc).CopyTo(buf, 4);
+            int pos = 8;
+            foreach (byte[] part in parts)
+            {
+                part.CopyTo(buf, pos);
+                pos += part.Length;
+            }
+            return buf;
+        }
+
+        byte[] ftyp = MakeBox("ftyp", Encoding.ASCII.GetBytes("M4A \0\0\0\0"));
+        byte[] samplePayload1 = Encoding.ASCII.GetBytes("AAC_CHUNK_ONE___");
+        byte[] samplePayload2 = Encoding.ASCII.GetBytes("AAC_CHUNK_TWO___");
+        byte[] mdat = MakeBox("mdat", samplePayload1, samplePayload2);
+
+        // Build stco (1 32-bit offset) + co64 (1 64-bit offset) inside moov/trak/mdia/minf/stbl
+        byte[] stcoBody = new byte[12];
+        BinaryPrimitives.WriteUInt32BigEndian(stcoBody.AsSpan(4, 4), 1u);
+        byte[] co64Body = new byte[16];
+        BinaryPrimitives.WriteUInt32BigEndian(co64Body.AsSpan(4, 4), 1u);
+
+        // Placeholder pass to compute initial mdat start offset when ftyp -> moov -> mdat
+        byte[] mvhd = MakeBox("mvhd", new byte[16]);
+        byte[] dummyMoov = MakeBox("moov", mvhd, MakeBox("trak", MakeBox("mdia", MakeBox("minf", MakeBox("stbl", MakeBox("stco", stcoBody), MakeBox("co64", co64Body))))));
+        uint initialChunk1Offset = (uint)(ftyp.Length + dummyMoov.Length + 8);
+        ulong initialChunk2Offset = initialChunk1Offset + (ulong)samplePayload1.Length;
+
+        BinaryPrimitives.WriteUInt32BigEndian(stcoBody.AsSpan(8, 4), initialChunk1Offset);
+        BinaryPrimitives.WriteUInt64BigEndian(co64Body.AsSpan(8, 8), initialChunk2Offset);
+
+        byte[] moov = MakeBox("moov", mvhd, MakeBox("trak", MakeBox("mdia", MakeBox("minf", MakeBox("stbl", MakeBox("stco", stcoBody), MakeBox("co64", co64Body))))));
+        byte[] mp4MoovFirst = ftyp.Concat(moov).Concat(mdat).ToArray();
+
+        Assert.Equal("AAC_CHUNK_ONE___", Encoding.ASCII.GetString(mp4MoovFirst, (int)initialChunk1Offset, 16));
+        Assert.Equal("AAC_CHUNK_TWO___", Encoding.ASCII.GetString(mp4MoovFirst, (int)initialChunk2Offset, 16));
+
+        byte[] coverPng = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4 };
+        byte[] tagged = Mp4MetadataWriter.With(mp4MoovFirst, "Call +8613800138000", "OpenMeld Device", coverPng);
+
+        Assert.Equal("Call +8613800138000", Encoding.UTF8.GetString(Mp4MetadataWriter.ReadItem(tagged, "nam")!));
+        Assert.Equal("OpenMeld Device", Encoding.UTF8.GetString(Mp4MetadataWriter.ReadItem(tagged, "ART")!));
+        Assert.Equal(coverPng, Mp4MetadataWriter.ReadItem(tagged, "covr"));
+
+        int delta = tagged.Length - mp4MoovFirst.Length;
+        Assert.True(delta > 0);
+
+        // Locate stco and co64 in tagged MP4 and verify chunk offsets shifted by exact delta
+        int stcoIdx = IndexOfFourCc(tagged, "stco");
+        int co64Idx = IndexOfFourCc(tagged, "co64");
+        Assert.True(stcoIdx >= 4);
+        Assert.True(co64Idx >= 4);
+
+        uint shiftedChunk1 = BinaryPrimitives.ReadUInt32BigEndian(tagged.AsSpan(stcoIdx + 12, 4));
+        ulong shiftedChunk2 = BinaryPrimitives.ReadUInt64BigEndian(tagged.AsSpan(co64Idx + 12, 8));
+
+        Assert.Equal(initialChunk1Offset + (uint)delta, shiftedChunk1);
+        Assert.Equal(initialChunk2Offset + (ulong)delta, shiftedChunk2);
+        Assert.Equal("AAC_CHUNK_ONE___", Encoding.ASCII.GetString(tagged, (int)shiftedChunk1, 16));
+        Assert.Equal("AAC_CHUNK_TWO___", Encoding.ASCII.GetString(tagged, (int)shiftedChunk2, 16));
+
+        // When mdat precedes moov (ftyp -> mdat -> moov), stco offsets must NOT shift
+        uint mdatFirstOffset = (uint)(ftyp.Length + 8);
+        BinaryPrimitives.WriteUInt32BigEndian(stcoBody.AsSpan(8, 4), mdatFirstOffset);
+        byte[] moovAfter = MakeBox("moov", mvhd, MakeBox("trak", MakeBox("stbl", MakeBox("stco", stcoBody))));
+        byte[] mp4MdatFirst = ftyp.Concat(mdat).Concat(moovAfter).ToArray();
+        byte[] taggedMdatFirst = Mp4MetadataWriter.With(mp4MdatFirst, "Title2", "Artist2", null);
+        int stcoAfterIdx = IndexOfFourCc(taggedMdatFirst, "stco");
+        uint unshiftedOffset = BinaryPrimitives.ReadUInt32BigEndian(taggedMdatFirst.AsSpan(stcoAfterIdx + 12, 4));
+        Assert.Equal(mdatFirstOffset, unshiftedOffset);
+    }
+
+    private static int IndexOfFourCc(ReadOnlySpan<byte> data, string fourCc)
+    {
+        byte[] target = Encoding.Latin1.GetBytes(fourCc);
+        return data.IndexOf(target);
+    }
+
+    [Fact]
+    public void ClipboardLedger_ImagePixelHash_PreventsEchoLoopsAcrossPngReencode()
+    {
+        // 4x4 opaque BGRA image
+        byte[] bgra = new byte[4 * 4 * 4];
+        for (int i = 0; i < bgra.Length; i += 4)
+        {
+            bgra[i] = 200;     // B
+            bgra[i + 1] = 120; // G
+            bgra[i + 2] = 60;  // R
+            bgra[i + 3] = 255; // A
+        }
+        var bmpOriginal = BitmapSource.Create(4, 4, 96, 96, PixelFormats.Bgra32, null, bgra, 16);
+        var content1 = ClipboardContent.FromBitmap(bmpOriginal);
+        Assert.NotNull(content1);
+        Assert.StartsWith("image:", content1!.Identity);
+
+        var ledger = new ClipboardLedger();
+        Assert.True(ledger.ShouldSend("DEV_IMG", content1, sequence: 42));
+        ledger.RecordSend("DEV_IMG", content1, sequence: 42);
+
+        // Decode PNG bytes back into a fresh BitmapSource (simulating Android round-trip PNG re-encode)
+        using var ms = new MemoryStream(content1.PngBytes!);
+        var decoder = new PngBitmapDecoder(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+        BitmapSource decodedBmp = decoder.Frames[0];
+        string roundtripHash = ClipboardContent.ComputePixelSha256(decodedBmp);
+
+        Assert.Equal(content1.Sha256Hex, roundtripHash);
+        Assert.False(ledger.AcceptDevice("DEV_IMG", "image:" + roundtripHash));
+
+        // Modifying a single pixel produces a distinct identity that IS accepted
+        bgra[0] = 45;
+        var bmpModified = BitmapSource.Create(4, 4, 96, 96, PixelFormats.Bgra32, null, bgra, 16);
+        string modifiedHash = ClipboardContent.ComputePixelSha256(bmpModified);
+        Assert.NotEqual(roundtripHash, modifiedHash);
+        Assert.True(ledger.AcceptDevice("DEV_IMG", "image:" + modifiedHash));
+    }
+
+    [Fact]
+    public void DragOutFileNames_SanitizesDosReservedIllegalCharsSurrogateBoundariesAndDuplicates()
+    {
+        // 1. 239 ASCII 'a' + 1 supplementary astral char (2 UTF-16 code units = 241 total) -> truncates cleanly to 239 without dangling high surrogate
+        string surrogateBoundaryInput = new string('a', 239) + "\U0001F600";
+        Assert.Equal(241, surrogateBoundaryInput.Length);
+
+        string[] sanitized = DragOutFileNames.SanitizeBatch(new[]
+        {
+            "CON.txt",
+            "aux",
+            "com9.log",
+            "LPT1.doc",
+            "a<b>c:d\"e/f\\g|h?i*.png . ",
+            "   ...   ",
+            surrogateBoundaryInput,
+            "Photo.jpg",
+            "photo.JPG",
+            "Photo.jpg"
+        });
+
+        Assert.Equal("_CON.txt", sanitized[0]);
+        Assert.Equal("_aux", sanitized[1]);
+        Assert.Equal("_com9.log", sanitized[2]);
+        Assert.Equal("_LPT1.doc", sanitized[3]);
+        Assert.Equal("a_b_c_d_e_f_g_h_i_.png", sanitized[4]);
+        Assert.Equal("file", sanitized[5]);
+
+        Assert.Equal(239, sanitized[6].Length);
+        Assert.False(char.IsHighSurrogate(sanitized[6][^1]));
+        Assert.DoesNotContain(sanitized[6], char.IsSurrogate);
+
+        Assert.Equal("Photo.jpg", sanitized[7]);
+        Assert.Equal("photo (2).JPG", sanitized[8]);
+        Assert.Equal("Photo (3).jpg", sanitized[9]);
+    }
+
+    [Fact]
+    public void PackagePreviewData_WritesApk2Magic_And_NavigationShortcuts_Roundtrip()
+    {
+        var preview = new PackagePreviewData(
+            Name: "OpenMeld Notes",
+            Version: "v2.4.0",
+            Package: "org.openmeld.notes",
+            PermissionsTitle: "Permissions",
+            PermissionsEmpty: "None",
+            PermissionsMore: "",
+            DetailsTitle: "Details",
+            SignatureTitle: "Signature",
+            SignatureEmpty: "Unsigned",
+            SignerLabel: "Signer",
+            Warnings: "",
+            Permissions: new[] { ("Camera", "android.permission.CAMERA") },
+            Details: new[] { ("16 KB Pages", "Yes") },
+            Signers: new[] { new PackageSignerInfo("CN=OpenMeld", "AA:BB:CC", "11:22:33") });
+
+        using var ms = new MemoryStream();
+        byte[] iconBytes = { 1, 2, 3, 4, 5 };
+        preview.Write(ms, iconBytes);
+        byte[] raw = ms.ToArray();
+
+        Assert.Equal(PackagePreviewData.MagicApk2, BinaryPrimitives.ReadInt32LittleEndian(raw.AsSpan(0, 4)));
+        Assert.Equal("APK2", Encoding.ASCII.GetString(raw, 0, 4));
+
+        string tempPref = Path.Combine(Path.GetTempPath(), $"openmeld_nav_{Guid.NewGuid():N}.json");
+        try
+        {
+            var prefs = new MeldPreferences(tempPref);
+            var mouseBinding = new NavigationShortcut(Key.None, ModifierKeys.None, ShortcutMouseButton.X1);
+            NavigationShortcuts.Set(NavigationAction.Back, mouseBinding, prefs);
+            Assert.Equal(NavigationAction.Back, NavigationShortcuts.Match(ShortcutMouseButton.X1, ModifierKeys.None, prefs));
+
+            // Binding Recents to the same shortcut automatically clears Back back to default Esc
+            NavigationShortcuts.Set(NavigationAction.Recents, mouseBinding, prefs);
+            Assert.Equal(NavigationAction.Recents, NavigationShortcuts.Match(ShortcutMouseButton.X1, ModifierKeys.None, prefs));
+            Assert.Equal(NavigationAction.Back, NavigationShortcuts.Match(Key.Escape, ModifierKeys.None, prefs));
+        }
+        finally
+        {
+            if (File.Exists(tempPref)) File.Delete(tempPref);
         }
     }
 }

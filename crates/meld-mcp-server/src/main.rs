@@ -21,7 +21,7 @@ const SUPPORTED_MCP_VERSIONS: &[&str] = &[
     "2025-11-25",
 ];
 
-const SERVER_INSTRUCTIONS: &str = "This server is Android Use, the user's connection to their Android phone through OpenMeld. Start every task on the phone's screen with phone_connect; for the phone's files, call phone_files and use your own file tools on the folders it returns. A screen is listed one element per line as `[ref] role \"label\" @x,y (state)`; a ref stays valid across screens while its element keeps its label, so act on refs and use x,y only for things without one. Every action waits for the UI to settle and returns the new screen, or only what changed, so do not call phone_observe after an action; use it to wait for loading (waitMs) or when you need a screenshot. Toasts and foreground app notifications are reported above the screen. Ask the user before payments, sending messages, deleting data, or account and security changes.";
+const SERVER_INSTRUCTIONS: &str = "This server is Android Use, the user's connection to their Android phone through OpenMeld. Start every task on the phone's screen with phone_connect (or list phones with phone_devices); for the phone's files, call phone_files and use your own file tools on the folders it returns. A screen is listed one element per line as `[ref] role \"label\" @x,y state`; a ref stays valid across screens while its element keeps its label, so act on refs (via phone_click, phone_long_press, phone_type, phone_swipe, phone_scroll) and use x,y only for elements without one. Every action waits for the UI to settle and returns the new screen, or only what changed, so do not call phone_screen / phone_observe after an action; use phone_screen / phone_observe or phone_wait_for to wait for loading or when you need a screenshot. Toasts and foreground app notifications are reported above the screen. Ask the user before payments, sending messages, deleting data, or account and security changes.";
 
 #[derive(Default)]
 struct McpClientContext {
@@ -139,7 +139,6 @@ async fn read_mcp_payload<R: AsyncBufRead + Unpin>(
                 .parse()
                 .map_err(|_| anyhow!("invalid Content-Length value"))?;
 
-            // Read remaining headers until blank line (`\r\n`)
             let mut header_count = 1usize;
             loop {
                 if header_count > 32 {
@@ -195,7 +194,10 @@ async fn write_mcp_payload<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn send_stdio_json(out: &Arc<tokio::sync::Mutex<StdioOutput>>, response: &Value) -> Result<()> {
+async fn send_stdio_json(
+    out: &Arc<tokio::sync::Mutex<StdioOutput>>,
+    response: &Value,
+) -> Result<()> {
     let mut guard = out.lock().await;
     let use_cl = guard.use_content_length;
     write_mcp_payload(&mut guard.writer, response, use_cl).await
@@ -273,7 +275,6 @@ async fn main() -> Result<()> {
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        // Handle notifications/cancelled before generic notification filter
         if method == "notifications/cancelled" {
             if let Some(req_id_val) = params.get("requestId") {
                 if let Some(key) = canonical_request_id_key(req_id_val) {
@@ -285,7 +286,6 @@ async fn main() -> Result<()> {
             continue;
         }
 
-        // JSON-RPC notifications have no id (e.g. notifications/initialized)
         if id.is_none() || id == Some(Value::Null) || method.starts_with("notifications/") {
             continue;
         }
@@ -419,7 +419,6 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Cancel any remaining in-flight tool calls on EOF / shutdown
     {
         let active = in_flight.lock();
         for tx in active.values() {
@@ -445,13 +444,30 @@ fn openmeld_windows_pipe_path() -> String {
 }
 
 #[cfg(windows)]
+fn map_tool_to_legacy_pipe_command(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "phone_connect" => Some("connect"),
+        "phone_observe" | "phone_screen" => Some("observe"),
+        "phone_click" | "phone_tap" | "phone_long_press" => Some("tap"),
+        "phone_swipe" => Some("swipe"),
+        "phone_type" => Some("type"),
+        "phone_press_key" | "phone_key" => Some("key"),
+        "phone_launch_app" | "phone_launch" => Some("launch"),
+        "phone_apps" => Some("apps"),
+        "phone_files" => Some("files"),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
 async fn try_call_windows_mcp_pipe(
-    command: &str,
+    tool_name: &str,
     args: &Value,
     ctx: &Arc<RwLock<McpClientContext>>,
     explicit_device: Option<&str>,
 ) -> Option<Result<Vec<Value>>> {
     use tokio::net::windows::named_pipe::ClientOptions;
+    let command = map_tool_to_legacy_pipe_command(tool_name)?;
     let pipe_path = openmeld_windows_pipe_path();
     let mut pipe = ClientOptions::new().open(&pipe_path).ok()?;
 
@@ -460,6 +476,14 @@ async fn try_call_windows_mcp_pipe(
     req_obj.remove("serial");
     req_obj.remove("task");
     req_obj.remove("confirm");
+    if tool_name == "phone_long_press" {
+        req_obj.insert("longPress".into(), Value::Bool(true));
+    }
+    if let Some(cf) = req_obj.remove("clear_first").or_else(|| req_obj.remove("clearFirst")) {
+        if let Some(b) = cf.as_bool() {
+            req_obj.insert("append".into(), Value::Bool(!b));
+        }
+    }
 
     {
         let g = ctx.read();
@@ -605,6 +629,7 @@ async fn ensure_headless_session(
         .unwrap_or_else(|| PathBuf::from("."));
     let dex = exe_dir.join("Payload").join("openmeld-server.dex");
     let apk = exe_dir.join("Payload").join("openmeld-helper.apk");
+    let _ = adb.enforce_minimum_safe_volume(&target.serial).await;
     let port = adb
         .bootstrap_device_server(&target.serial, &dex, Some(&apk), 27185)
         .await?;
@@ -625,7 +650,6 @@ fn format_observation_blocks(obs: &Value, prefix: Option<&str>) -> Vec<Value> {
     let body_text = if let Some(formatted) = obs.get("formatted_text").and_then(|v| v.as_str()) {
         formatted.to_string()
     } else {
-        // Fallback synthesis using `[ref] role "label" @cx,cy (state)` presentation
         let mut lines = Vec::new();
         let pkg = obs
             .get("foreground_package")
@@ -715,10 +739,37 @@ fn format_observation_blocks(obs: &Value, prefix: Option<&str>) -> Vec<Value> {
                     (0, 0)
                 };
 
-                if label_part.is_empty() {
-                    lines.push(format!("[{ref_num}] {role} @{cx},{cy}"));
+                let mut state_words = Vec::new();
+                if el.get("checkable").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    state_words.push(
+                        if el.get("checked").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            "on"
+                        } else {
+                            "off"
+                        },
+                    );
+                }
+                if el.get("selected").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    state_words.push("selected");
+                }
+                if el.get("focused").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    state_words.push("focused");
+                }
+                if !el.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) {
+                    state_words.push("disabled");
+                }
+                let state_suffix = if state_words.is_empty() {
+                    String::new()
                 } else {
-                    lines.push(format!("[{ref_num}] {role} {label_part} @{cx},{cy}"));
+                    format!(" {}", state_words.join(" "))
+                };
+
+                if label_part.is_empty() {
+                    lines.push(format!("[{ref_num}] {role} @{cx},{cy}{state_suffix}"));
+                } else {
+                    lines.push(format!(
+                        "[{ref_num}] {role} {label_part} @{cx},{cy}{state_suffix}"
+                    ));
                 }
             }
         }
@@ -743,6 +794,26 @@ fn format_observation_blocks(obs: &Value, prefix: Option<&str>) -> Vec<Value> {
     blocks
 }
 
+fn extract_serial_from_req(req: &DaemonIpcRequest) -> Option<String> {
+    match req {
+        DaemonIpcRequest::ListSessions => None,
+        DaemonIpcRequest::ConnectDevice { serial, .. }
+        | DaemonIpcRequest::DisconnectDevice { serial, .. }
+        | DaemonIpcRequest::GetMountedFilesPath { serial }
+        | DaemonIpcRequest::Observe { serial, .. }
+        | DaemonIpcRequest::Tap { serial, .. }
+        | DaemonIpcRequest::Swipe { serial, .. }
+        | DaemonIpcRequest::Scroll { serial, .. }
+        | DaemonIpcRequest::TypeText { serial, .. }
+        | DaemonIpcRequest::PressKey { serial, .. }
+        | DaemonIpcRequest::LaunchApp { serial, .. }
+        | DaemonIpcRequest::ListApps { serial, .. }
+        | DaemonIpcRequest::WaitFor { serial, .. }
+        | DaemonIpcRequest::Clipboard { serial, .. }
+        | DaemonIpcRequest::SetMcpPaused { serial, .. } => serial.clone(),
+    }
+}
+
 async fn dispatch_or_fallback(
     ipc_port: u16,
     req: DaemonIpcRequest,
@@ -752,7 +823,6 @@ async fn dispatch_or_fallback(
         if val.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
             return Ok(val);
         }
-        // If daemon is online and returned a specific action validation error (other than no active session), propagate it
         if let Some(err_str) = val.get("error").and_then(|e| e.as_str()) {
             if err_str != "no active Android session" {
                 return Err(anyhow!("{err_str}"));
@@ -760,12 +830,36 @@ async fn dispatch_or_fallback(
         }
     }
 
-    // Headless fallback directly via ADB session
     match req {
         DaemonIpcRequest::ListSessions => {
             let adb = AdbBridge::discover(None);
             let devs = adb.list_devices().await?;
-            Ok(json!({ "ok": true, "devices": devs }))
+            let headless: Vec<Value> = fallback_sessions
+                .lock()
+                .await
+                .values()
+                .map(|s| {
+                    json!({
+                        "serial": s.serial,
+                        "connected": s.is_connected(),
+                    })
+                })
+                .collect();
+            Ok(json!({ "ok": true, "sessions": headless, "devices": devs }))
+        }
+        DaemonIpcRequest::DisconnectDevice { serial, .. } => {
+            let mut map = fallback_sessions.lock().await;
+            if let Some(s) = serial {
+                if let Some(sess) = map.remove(&s) {
+                    sess.shutdown();
+                }
+            } else {
+                for sess in map.values() {
+                    sess.shutdown();
+                }
+                map.clear();
+            }
+            Ok(json!({ "ok": true, "disconnected": true }))
         }
         DaemonIpcRequest::GetMountedFilesPath { serial } => {
             let sess = ensure_headless_session(serial, fallback_sessions).await?;
@@ -777,16 +871,7 @@ async fn dispatch_or_fallback(
             }))
         }
         other => {
-            let serial_opt = match &other {
-                DaemonIpcRequest::Observe { serial, .. }
-                | DaemonIpcRequest::Tap { serial, .. }
-                | DaemonIpcRequest::Swipe { serial, .. }
-                | DaemonIpcRequest::TypeText { serial, .. }
-                | DaemonIpcRequest::PressKey { serial, .. }
-                | DaemonIpcRequest::LaunchApp { serial, .. }
-                | DaemonIpcRequest::ListApps { serial, .. } => serial.clone(),
-                _ => None,
-            };
+            let serial_opt = extract_serial_from_req(&other);
             let sess = ensure_headless_session(serial_opt, fallback_sessions).await?;
             let val = meld_transport::execute_ipc_on_single_session(sess, other).await;
             if val.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
@@ -808,6 +893,13 @@ fn dirs_mount_path(serial: &str) -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
     home.join("OpenMeld").join(serial)
+}
+
+fn extract_display_id(args: &Value) -> Option<i32> {
+    args.get("display_id")
+        .or_else(|| args.get("displayId"))
+        .and_then(|v| v.as_i64())
+        .map(|n| n as i32)
 }
 
 async fn execute_mcp_tool(
@@ -841,26 +933,89 @@ async fn execute_mcp_tool(
     }
 
     #[cfg(windows)]
-    if let Some(cmd_suffix) = name.strip_prefix("phone_") {
-        if let Some(pipe_result) =
-            try_call_windows_mcp_pipe(cmd_suffix, &args, ctx, explicit_device.as_deref()).await
-        {
-            return pipe_result;
-        }
+    if let Some(pipe_result) =
+        try_call_windows_mcp_pipe(name, &args, ctx, explicit_device.as_deref()).await
+    {
+        return pipe_result;
     }
 
-    let serial = explicit_device
-        .clone()
-        .or_else(|| ctx.read().selected_device.clone());
+    let (serial, task_id, task_name) = {
+        let g = ctx.read();
+        (
+            explicit_device
+                .clone()
+                .or_else(|| g.selected_device.clone()),
+            Some(g.task_id.clone()),
+            g.task_name.clone(),
+        )
+    };
+    let display_id = extract_display_id(&args);
 
     match name {
+        "phone_devices" => {
+            let res = dispatch_or_fallback(
+                ipc_port,
+                DaemonIpcRequest::ListSessions,
+                fallback_sessions,
+            )
+            .await?;
+            let mut lines = Vec::new();
+            if let Some(sessions) = res.get("sessions").and_then(|v| v.as_array()) {
+                for s in sessions {
+                    let ser = s.get("serial").and_then(|x| x.as_str()).unwrap_or("unknown");
+                    let conn = s.get("connected").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let model = s
+                        .get("device")
+                        .and_then(|d| d.get("model"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    lines.push(format!(
+                        "{ser}{} — session {}",
+                        if model.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({model})")
+                        },
+                        if conn { "connected" } else { "disconnected" }
+                    ));
+                }
+            }
+            if let Some(devs) = res.get("devices").and_then(|v| v.as_array()) {
+                for d in devs {
+                    let ser = d.get("serial").and_then(|x| x.as_str()).unwrap_or("");
+                    let state = d.get("state").and_then(|x| x.as_str()).unwrap_or("");
+                    let model = d.get("model").and_then(|x| x.as_str()).unwrap_or("");
+                    let tr = d
+                        .get("transport_type")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("usb");
+                    if !ser.is_empty() {
+                        lines.push(format!(
+                            "{ser}{} — adb {state} ({tr})",
+                            if model.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({model})")
+                            }
+                        ));
+                    }
+                }
+            }
+            if lines.is_empty() {
+                lines.push("No Android phones detected via OpenMeld or ADB.".to_string());
+            }
+            Ok(vec![json!({
+                "type": "text",
+                "text": lines.join("\n")
+            })])
+        }
         "phone_connect" => {
             let obs = dispatch_or_fallback(
                 ipc_port,
-                DaemonIpcRequest::Observe {
+                DaemonIpcRequest::ConnectDevice {
                     serial: explicit_device.clone(),
-                    wait_ms: None,
-                    include_screenshot: false,
+                    task_id,
+                    task_name,
                 },
                 fallback_sessions,
             )
@@ -883,7 +1038,39 @@ async fn execute_mcp_tool(
             );
             Ok(format_observation_blocks(&obs, Some(&header)))
         }
-        "phone_observe" => {
+        "phone_disconnect" => {
+            let target = explicit_device.or(serial);
+            let _ = dispatch_or_fallback(
+                ipc_port,
+                DaemonIpcRequest::DisconnectDevice {
+                    serial: target.clone(),
+                    task_id,
+                    task_name,
+                },
+                fallback_sessions,
+            )
+            .await;
+            {
+                let mut map = fallback_sessions.lock().await;
+                if let Some(ref s) = target {
+                    if let Some(sess) = map.remove(s) {
+                        sess.shutdown();
+                    }
+                } else {
+                    for sess in map.values() {
+                        sess.shutdown();
+                    }
+                    map.clear();
+                }
+            }
+            ctx.write().selected_device = None;
+            let msg = match target {
+                Some(s) => format!("Disconnected MCP session from Android phone ({s})."),
+                None => "Disconnected active MCP phone session.".to_string(),
+            };
+            Ok(vec![json!({ "type": "text", "text": msg })])
+        }
+        "phone_screen" | "phone_observe" => {
             let wait_ms = args
                 .get("waitMs")
                 .or_else(|| args.get("wait_ms"))
@@ -897,15 +1084,19 @@ async fn execute_mcp_tool(
                 ipc_port,
                 DaemonIpcRequest::Observe {
                     serial,
+                    display_id,
                     wait_ms,
                     include_screenshot,
+                    task_id,
+                    task_name,
+                    tool_name: Some(name.to_string()),
                 },
                 fallback_sessions,
             )
             .await?;
             Ok(format_observation_blocks(&obs, None))
         }
-        "phone_tap" => {
+        "phone_click" | "phone_tap" => {
             let element_ref = args
                 .get("ref")
                 .and_then(|v| v.as_u64())
@@ -919,17 +1110,58 @@ async fn execute_mcp_tool(
                 .unwrap_or(false);
 
             if element_ref.is_none() && (x.is_none() || y.is_none()) {
-                return Err(anyhow!("phone_tap needs ref, or both x and y."));
+                return Err(anyhow!("{name} requires ref, or both x and y."));
             }
 
             let obs = dispatch_or_fallback(
                 ipc_port,
                 DaemonIpcRequest::Tap {
                     serial,
+                    display_id,
                     element_ref,
                     x,
                     y,
                     long_press,
+                    duration_ms: None,
+                    task_id,
+                    task_name,
+                    tool_name: Some(name.to_string()),
+                },
+                fallback_sessions,
+            )
+            .await?;
+            Ok(format_observation_blocks(&obs, None))
+        }
+        "phone_long_press" => {
+            let element_ref = args
+                .get("ref")
+                .and_then(|v| v.as_u64())
+                .map(|r| r as u32);
+            let x = args.get("x").and_then(|v| v.as_f64()).map(|n| n as f32);
+            let y = args.get("y").and_then(|v| v.as_f64()).map(|n| n as f32);
+            let duration_ms = args
+                .get("durationMs")
+                .or_else(|| args.get("duration_ms"))
+                .and_then(|v| v.as_u64())
+                .map(|d| d.clamp(300, 3000));
+
+            if element_ref.is_none() && (x.is_none() || y.is_none()) {
+                return Err(anyhow!("phone_long_press requires ref, or both x and y."));
+            }
+
+            let obs = dispatch_or_fallback(
+                ipc_port,
+                DaemonIpcRequest::Tap {
+                    serial,
+                    display_id,
+                    element_ref,
+                    x,
+                    y,
+                    long_press: true,
+                    duration_ms,
+                    task_id,
+                    task_name,
+                    tool_name: Some("phone_long_press".to_string()),
                 },
                 fallback_sessions,
             )
@@ -972,7 +1204,8 @@ async fn execute_mcp_tool(
                 .unwrap_or(300)
                 .clamp(80, 1200);
 
-            if direction.is_none() && (x1.is_none() || y1.is_none() || x2.is_none() || y2.is_none())
+            if direction.is_none()
+                && (x1.is_none() || y1.is_none() || x2.is_none() || y2.is_none())
             {
                 return Err(anyhow!(
                     "phone_swipe needs direction (up|down|left|right), or startX, startY, endX and endY."
@@ -983,6 +1216,7 @@ async fn execute_mcp_tool(
                 ipc_port,
                 DaemonIpcRequest::Swipe {
                     serial,
+                    display_id,
                     direction,
                     element_ref,
                     x1,
@@ -990,6 +1224,55 @@ async fn execute_mcp_tool(
                     x2,
                     y2,
                     duration_ms,
+                    task_id,
+                    task_name,
+                },
+                fallback_sessions,
+            )
+            .await?;
+            Ok(format_observation_blocks(&obs, None))
+        }
+        "phone_scroll" => {
+            let direction = args
+                .get("direction")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let element_ref = args
+                .get("ref")
+                .and_then(|v| v.as_u64())
+                .map(|r| r as u32);
+            let x = args.get("x").and_then(|v| v.as_f64()).map(|n| n as f32);
+            let y = args.get("y").and_then(|v| v.as_f64()).map(|n| n as f32);
+            let delta_x = args
+                .get("deltaX")
+                .or_else(|| args.get("delta_x"))
+                .and_then(|v| v.as_f64())
+                .map(|n| n as f32);
+            let delta_y = args
+                .get("deltaY")
+                .or_else(|| args.get("delta_y"))
+                .and_then(|v| v.as_f64())
+                .map(|n| n as f32);
+
+            if direction.is_none() && delta_x.is_none() && delta_y.is_none() {
+                return Err(anyhow!(
+                    "phone_scroll requires direction (up|down|left|right) or deltaX/deltaY."
+                ));
+            }
+
+            let obs = dispatch_or_fallback(
+                ipc_port,
+                DaemonIpcRequest::Scroll {
+                    serial,
+                    display_id,
+                    direction,
+                    element_ref,
+                    x,
+                    y,
+                    delta_x,
+                    delta_y,
+                    task_id,
+                    task_name,
                 },
                 fallback_sessions,
             )
@@ -997,12 +1280,18 @@ async fn execute_mcp_tool(
             Ok(format_observation_blocks(&obs, None))
         }
         "phone_type" => {
+            let clear_first = args
+                .get("clear_first")
+                .or_else(|| args.get("clearFirst"))
+                .and_then(|v| v.as_bool());
             let text = args
                 .get("text")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("phone_type requires non-empty 'text'"))?
-                .to_string();
+                .map(String::from)
+                .unwrap_or_default();
+            if text.is_empty() && clear_first != Some(true) {
+                return Err(anyhow!("phone_type requires non-empty 'text'"));
+            }
             let element_ref = args
                 .get("ref")
                 .and_then(|v| v.as_u64())
@@ -1020,50 +1309,77 @@ async fn execute_mcp_tool(
                 ipc_port,
                 DaemonIpcRequest::TypeText {
                     serial,
+                    display_id,
                     text,
                     element_ref,
+                    clear_first,
                     append,
                     submit,
+                    task_id,
+                    task_name,
                 },
                 fallback_sessions,
             )
             .await?;
             Ok(format_observation_blocks(&obs, None))
         }
-        "phone_key" => {
+        "phone_press_key" | "phone_key" => {
             let key = args.get("key").and_then(|v| {
                 v.as_str()
                     .map(String::from)
                     .or_else(|| v.as_i64().map(|n| n.to_string()))
             });
-            let keycode = args.get("keycode").and_then(|v| v.as_i64()).map(|n| n as i32);
+            let keycode = args
+                .get("keycode")
+                .and_then(|v| v.as_i64())
+                .map(|n| n as i32);
             if key.is_none() && keycode.is_none() {
-                return Err(anyhow!("phone_key requires 'key' (e.g. \"back\", \"home\", \"enter\") or integer 'keycode'."));
+                return Err(anyhow!(
+                    "{name} requires 'key' (e.g. \"back\", \"home\", \"enter\") or integer 'keycode'."
+                ));
             }
 
             let obs = dispatch_or_fallback(
                 ipc_port,
                 DaemonIpcRequest::PressKey {
                     serial,
+                    display_id,
                     key,
                     keycode,
+                    task_id,
+                    task_name,
+                    tool_name: Some(name.to_string()),
                 },
                 fallback_sessions,
             )
             .await?;
             Ok(format_observation_blocks(&obs, None))
         }
-        "phone_launch" => {
+        "phone_launch_app" | "phone_launch" => {
             let app = args
                 .get("app")
                 .or_else(|| args.get("package"))
+                .or_else(|| args.get("package_name"))
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| anyhow!("phone_launch requires 'app' (display name or package name)"))?
+                .ok_or_else(|| anyhow!("{name} requires 'app' (display name or package name)"))?
                 .to_string();
+            let in_fusion_window = args
+                .get("in_fusion_window")
+                .or_else(|| args.get("inFusionWindow"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let obs = dispatch_or_fallback(
                 ipc_port,
-                DaemonIpcRequest::LaunchApp { serial, app },
+                DaemonIpcRequest::LaunchApp {
+                    serial,
+                    display_id,
+                    app,
+                    in_fusion_window,
+                    task_id,
+                    task_name,
+                    tool_name: Some(name.to_string()),
+                },
                 fallback_sessions,
             )
             .await?;
@@ -1089,6 +1405,101 @@ async fn execute_mcp_tool(
                 "type": "text",
                 "text": txt
             })])
+        }
+        "phone_wait_for" => {
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let element_ref = args
+                .get("ref")
+                .and_then(|v| v.as_u64())
+                .map(|r| r as u32);
+            let package = args
+                .get("package")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let gone = args
+                .get("gone")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let timeout_ms = args
+                .get("timeoutMs")
+                .or_else(|| args.get("timeout_ms"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5_000)
+                .clamp(100, 30_000);
+
+            let obs = dispatch_or_fallback(
+                ipc_port,
+                DaemonIpcRequest::WaitFor {
+                    serial,
+                    display_id,
+                    text,
+                    element_ref,
+                    package,
+                    gone,
+                    timeout_ms,
+                    task_id,
+                    task_name,
+                },
+                fallback_sessions,
+            )
+            .await?;
+            Ok(format_observation_blocks(&obs, None))
+        }
+        "phone_clipboard" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let paste = args
+                .get("paste")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let res = dispatch_or_fallback(
+                ipc_port,
+                DaemonIpcRequest::Clipboard {
+                    serial,
+                    display_id,
+                    action,
+                    text,
+                    paste,
+                    task_id,
+                    task_name,
+                },
+                fallback_sessions,
+            )
+            .await?;
+
+            let act = res.get("action").and_then(|v| v.as_str()).unwrap_or("get");
+            let clip_txt = res.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let msg = if act == "set" {
+                let pasted = res.get("pasted").and_then(|v| v.as_bool()).unwrap_or(false);
+                if pasted {
+                    format!(
+                        "Updated phone clipboard ({} chars) and pasted into active input.",
+                        clip_txt.chars().count()
+                    )
+                } else {
+                    format!(
+                        "Updated phone clipboard ({} chars).",
+                        clip_txt.chars().count()
+                    )
+                }
+            } else if clip_txt.is_empty() {
+                "Phone clipboard is currently empty (or has not synced text yet).".to_string()
+            } else {
+                format!("Phone clipboard:\n{clip_txt}")
+            };
+            Ok(vec![json!({ "type": "text", "text": msg })])
         }
         "phone_files" => {
             let res = dispatch_or_fallback(
@@ -1121,7 +1532,33 @@ async fn execute_mcp_tool(
 }
 
 fn mcp_tool_definitions() -> Value {
+    let key_enum = json!([
+        "back",
+        "home",
+        "recents",
+        "enter",
+        "tab",
+        "delete",
+        "forward_delete",
+        "escape",
+        "dpad_up",
+        "dpad_down",
+        "dpad_left",
+        "dpad_right",
+        "dpad_center",
+        "page_up",
+        "page_down"
+    ]);
+
     json!([
+        {
+            "name": "phone_devices",
+            "description": "List Android phones currently connected to OpenMeld or detected via ADB (USB & Wireless).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
         {
             "name": "phone_connect",
             "description": "Connect to the user's Android phone and return its current screen. Call first; call again to switch phones, start a new task, or pass on the user's confirmation.",
@@ -1129,19 +1566,58 @@ fn mcp_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "device": { "type": "string", "maxLength": 512, "description": "Device serial; needed only when several phones are connected." },
-                    "task": { "type": "string", "maxLength": 160, "description": "Short name of the user's task, shown to the user in OpenMeld." },
+                    "task": { "type": "string", "maxLength": 160, "description": "Short name of the user's task, shown to the user in OpenMeld McpConsole." },
                     "confirm": { "type": "string", "maxLength": 512, "description": "The user's exact words, only after OpenMeld asked for their explicit confirmation." }
                 }
             }
         },
         {
-            "name": "phone_observe",
-            "description": "Return the current screen as `[ref] role \"label\" @cx,cy (state)` lines plus flashed toasts and notifications. waitMs first waits up to that long for the next UI change; screenshot adds a PNG image.",
+            "name": "phone_disconnect",
+            "description": "Disconnect the active MCP Android session or clear the selected phone.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": { "type": "string", "maxLength": 512 }
+                }
+            }
+        },
+        {
+            "name": "phone_screen",
+            "description": "Return the current Android screen as compact `[ref] role \"label\" @x,y state` accessibility lines plus flashed toasts and notifications. waitMs waits up to that long for UI change; screenshot attaches a PNG image.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "waitMs": { "type": "integer", "minimum": 0, "maximum": 30000 },
                     "screenshot": { "type": "boolean" },
+                    "display_id": { "type": "integer", "minimum": 0, "description": "Target Android display ID (0 = main phone screen, >0 = Fusion virtual display)." },
+                    "device": { "type": "string", "maxLength": 512 }
+                }
+            }
+        },
+        {
+            "name": "phone_observe",
+            "description": "Return the current Android screen as compact `[ref] role \"label\" @x,y state` accessibility lines plus flashed toasts and notifications. waitMs waits up to that long for UI change; screenshot attaches a PNG image.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "waitMs": { "type": "integer", "minimum": 0, "maximum": 30000 },
+                    "screenshot": { "type": "boolean" },
+                    "display_id": { "type": "integer", "minimum": 0 },
+                    "device": { "type": "string", "maxLength": 512 }
+                }
+            }
+        },
+        {
+            "name": "phone_click",
+            "description": "Click/tap an element by ref, or coordinates x,y on display_id (default 0). Returns the resulting screen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "integer", "minimum": 1, "description": "Element ref from the latest screen listing." },
+                    "x": { "type": "number", "minimum": 0 },
+                    "y": { "type": "number", "minimum": 0 },
+                    "display_id": { "type": "integer", "minimum": 0 },
+                    "longPress": { "type": "boolean" },
                     "device": { "type": "string", "maxLength": 512 }
                 }
             }
@@ -1155,93 +1631,168 @@ fn mcp_tool_definitions() -> Value {
                     "ref": { "type": "integer", "minimum": 1, "description": "Element ref from the latest screen listing." },
                     "x": { "type": "number", "minimum": 0 },
                     "y": { "type": "number", "minimum": 0 },
+                    "display_id": { "type": "integer", "minimum": 0 },
                     "longPress": { "type": "boolean" },
                     "device": { "type": "string", "maxLength": 512 }
                 }
             }
         },
         {
+            "name": "phone_long_press",
+            "description": "Long-press an element by ref or coordinates x,y (default 650ms hold). Returns the resulting screen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "integer", "minimum": 1 },
+                    "x": { "type": "number", "minimum": 0 },
+                    "y": { "type": "number", "minimum": 0 },
+                    "durationMs": { "type": "integer", "minimum": 300, "maximum": 3000 },
+                    "display_id": { "type": "integer", "minimum": 0 },
+                    "device": { "type": "string", "maxLength": 512 }
+                }
+            }
+        },
+        {
             "name": "phone_swipe",
-            "description": "Scroll toward direction (down reveals content below) inside ref or the main scrollable area, or swipe from startX,startY to endX,endY. Returns the resulting screen.",
+            "description": "Scroll/swipe toward direction (down reveals content below) inside ref or main scrollable area, or swipe from startX,startY to endX,endY. Returns the resulting screen.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
-                    "ref": { "type": "integer", "minimum": 1, "description": "Element ref from the latest screen listing." },
+                    "ref": { "type": "integer", "minimum": 1 },
                     "startX": { "type": "number", "minimum": 0 },
                     "startY": { "type": "number", "minimum": 0 },
                     "endX": { "type": "number", "minimum": 0 },
                     "endY": { "type": "number", "minimum": 0 },
                     "durationMs": { "type": "integer", "minimum": 80, "maximum": 1200 },
+                    "display_id": { "type": "integer", "minimum": 0 },
+                    "device": { "type": "string", "maxLength": 512 }
+                }
+            }
+        },
+        {
+            "name": "phone_scroll",
+            "description": "Scroll a scrollable container (by ref or main viewport) in direction (up|down|left|right) or by deltaX/deltaY wheel ticks. Returns the resulting screen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                    "ref": { "type": "integer", "minimum": 1 },
+                    "x": { "type": "number", "minimum": 0 },
+                    "y": { "type": "number", "minimum": 0 },
+                    "deltaX": { "type": "number" },
+                    "deltaY": { "type": "number" },
+                    "display_id": { "type": "integer", "minimum": 0 },
                     "device": { "type": "string", "maxLength": 512 }
                 }
             }
         },
         {
             "name": "phone_type",
-            "description": "Type into the input ref, or the focused input. Replaces its text unless append is true; submit presses Enter afterwards. Returns the resulting screen.",
+            "description": "Type Unicode text into input ref or focused input. When clear_first is true (or append is false), sends ImeEditorCommand(SelectAll=3) + ImeCommitText to replace existing text; submit presses Enter afterwards.",
             "inputSchema": {
                 "type": "object",
                 "required": ["text"],
                 "properties": {
-                    "text": { "type": "string", "minLength": 1, "maxLength": 16384 },
-                    "ref": { "type": "integer", "minimum": 1, "description": "Element ref from the latest screen listing." },
+                    "text": { "type": "string", "maxLength": 16384 },
+                    "ref": { "type": "integer", "minimum": 1 },
+                    "clear_first": { "type": "boolean", "description": "Select-all (ImeEditorCommand=3) before committing text." },
                     "append": { "type": "boolean" },
                     "submit": { "type": "boolean" },
+                    "display_id": { "type": "integer", "minimum": 0 },
+                    "device": { "type": "string", "maxLength": 512 }
+                }
+            }
+        },
+        {
+            "name": "phone_press_key",
+            "description": "Press a named Android key (back, home, recents, enter, tab, delete, forward_delete, escape, dpad_*, page_*) or integer keycode. Returns the resulting screen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "enum": key_enum.clone() },
+                    "keycode": { "type": "integer" },
+                    "display_id": { "type": "integer", "minimum": 0 },
                     "device": { "type": "string", "maxLength": 512 }
                 }
             }
         },
         {
             "name": "phone_key",
-            "description": "Press a named Android key (e.g. back, home, recents, enter, tab, delete, forward_delete, escape, dpad_*, page_*) or integer keycode. Returns the resulting screen.",
+            "description": "Alias for phone_press_key: press a named Android key or integer keycode and return the resulting screen.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "key": {
-                        "type": "string",
-                        "enum": [
-                            "back",
-                            "home",
-                            "recents",
-                            "enter",
-                            "tab",
-                            "delete",
-                            "forward_delete",
-                            "escape",
-                            "dpad_up",
-                            "dpad_down",
-                            "dpad_left",
-                            "dpad_right",
-                            "dpad_center",
-                            "page_up",
-                            "page_down"
-                        ]
-                    },
-                    "keycode": { "type": "integer", "description": "Optional integer Android KeyEvent keycode." },
-                    "device": { "type": "string", "maxLength": 512 }
-                }
-            }
-        },
-        {
-            "name": "phone_launch",
-            "description": "Open an app by display name or package name. Returns the resulting screen.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "app": { "type": "string", "minLength": 1, "maxLength": 512, "description": "App display name or package name." },
-                    "package": { "type": "string", "maxLength": 512, "description": "Optional package name alias." },
+                    "key": { "type": "string", "enum": key_enum },
+                    "keycode": { "type": "integer" },
+                    "display_id": { "type": "integer", "minimum": 0 },
                     "device": { "type": "string", "maxLength": 512 }
                 }
             }
         },
         {
             "name": "phone_apps",
-            "description": "List launchable apps as `Name — package`, optionally filtered by query.",
+            "description": "List launchable Android apps as `Name — package`, optionally filtered by query.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "maxLength": 512 },
+                    "device": { "type": "string", "maxLength": 512 }
+                }
+            }
+        },
+        {
+            "name": "phone_launch_app",
+            "description": "Launch an Android app by display name or package name (optionally inside an independent Fusion desktop window). Returns the resulting screen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "minLength": 1, "maxLength": 512 },
+                    "package": { "type": "string", "maxLength": 512 },
+                    "in_fusion_window": { "type": "boolean" },
+                    "display_id": { "type": "integer", "minimum": 0 },
+                    "device": { "type": "string", "maxLength": 512 }
+                }
+            }
+        },
+        {
+            "name": "phone_launch",
+            "description": "Alias for phone_launch_app: open an app by display name or package name and return the resulting screen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "minLength": 1, "maxLength": 512 },
+                    "package": { "type": "string", "maxLength": 512 },
+                    "device": { "type": "string", "maxLength": 512 }
+                }
+            }
+        },
+        {
+            "name": "phone_wait_for",
+            "description": "Wait up to timeoutMs (default 5000, max 30000) until UI text, element ref, or foreground package appears (or disappears when gone=true), then return the screen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "maxLength": 512 },
+                    "ref": { "type": "integer", "minimum": 1 },
+                    "package": { "type": "string", "maxLength": 512 },
+                    "gone": { "type": "boolean" },
+                    "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 30000 },
+                    "display_id": { "type": "integer", "minimum": 0 },
+                    "device": { "type": "string", "maxLength": 512 }
+                }
+            }
+        },
+        {
+            "name": "phone_clipboard",
+            "description": "Read or set the Android phone clipboard (`action`: \"get\" or \"set\", optional `paste`: true to immediately paste into the focused Android input).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["get", "set"] },
+                    "text": { "type": "string", "maxLength": 65536 },
+                    "paste": { "type": "boolean" },
+                    "display_id": { "type": "integer", "minimum": 0 },
                     "device": { "type": "string", "maxLength": 512 }
                 }
             }
@@ -1252,7 +1803,7 @@ fn mcp_tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "device": { "type": "string", "maxLength": 512, "description": "Device serial; needed only when several phones are connected." }
+                    "device": { "type": "string", "maxLength": 512 }
                 }
             }
         }
@@ -1317,6 +1868,40 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(std::str::from_utf8(&np2).unwrap(), m2);
+    }
+
+    #[test]
+    fn mcp_tool_catalog_exposes_complete_android_use_toolset() {
+        let tools = mcp_tool_definitions();
+        let names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
+            .collect();
+        for required in [
+            "phone_devices",
+            "phone_connect",
+            "phone_disconnect",
+            "phone_screen",
+            "phone_observe",
+            "phone_click",
+            "phone_long_press",
+            "phone_swipe",
+            "phone_scroll",
+            "phone_type",
+            "phone_press_key",
+            "phone_apps",
+            "phone_launch_app",
+            "phone_wait_for",
+            "phone_clipboard",
+            "phone_files",
+        ] {
+            assert!(
+                names.contains(&required),
+                "missing required MCP tool '{required}'"
+            );
+        }
     }
 
     #[test]

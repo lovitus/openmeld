@@ -56,6 +56,7 @@ public sealed class StreamHostControl : HwndHost
     }
 
     public bool IsNativeSurfaceFocused => _hwnd != IntPtr.Zero && NativeMethods.GetFocus() == _hwnd;
+    public IntPtr SurfaceHwnd => _hwnd;
 
     public void FocusNativeSurface()
     {
@@ -63,6 +64,54 @@ public sealed class StreamHostControl : HwndHost
         {
             NativeMethods.SetFocus(_hwnd);
         }
+    }
+
+    public void HoldPresentation(bool hold)
+    {
+        if (_surfaceHandle == IntPtr.Zero) return;
+        NativeMethods.SurfaceHoldPresentationSafe(_surfaceHandle, hold);
+    }
+
+    public void SetPcKeyboardMode(bool pcImeEnabled)
+    {
+        if (_surfaceHandle == IntPtr.Zero) return;
+        NativeMethods.SurfaceSetPcKeyboardModeSafe(_surfaceHandle, pcImeEnabled);
+    }
+
+    private double _appliedCornerRadiusDip;
+
+    public void ApplyRoundedCornerRegion(double cornerRadiusDip)
+    {
+        _appliedCornerRadiusDip = Math.Max(0.0, cornerRadiusDip);
+        RefreshWin32RoundedRegion();
+    }
+
+    private void RefreshWin32RoundedRegion()
+    {
+        if (_hwnd == IntPtr.Zero) return;
+        try
+        {
+            if (_appliedCornerRadiusDip <= 0.5)
+            {
+                NativeMethods.SetWindowRgn(_hwnd, IntPtr.Zero, true);
+                return;
+            }
+            if (NativeMethods.GetClientRect(_hwnd, out var rc) && rc.Width > 8 && rc.Height > 8)
+            {
+                var dpi = VisualTreeHelper.GetDpi(this);
+                double scale = dpi.DpiScaleX > 0.1 ? dpi.DpiScaleX : 1.0;
+                int diamPx = Math.Max(2, (int)Math.Round(_appliedCornerRadiusDip * 2.0 * scale));
+                IntPtr hRgn = NativeMethods.CreateRoundRectRgn(0, 0, rc.Width + 1, rc.Height + 1, diamPx, diamPx);
+                if (hRgn != IntPtr.Zero)
+                {
+                    if (NativeMethods.SetWindowRgn(_hwnd, hRgn, true) == 0)
+                    {
+                        NativeMethods.DeleteObject(hRgn);
+                    }
+                }
+            }
+        }
+        catch { }
     }
 
     public void SetRightClickMode(int mode)
@@ -170,6 +219,10 @@ public sealed class StreamHostControl : HwndHost
                     _surfaceHandle,
                     Math.Max(64, (int)Math.Round(rcBoundingBox.Width)),
                     Math.Max(64, (int)Math.Round(rcBoundingBox.Height)));
+            }
+            if (_appliedCornerRadiusDip > 0.5)
+            {
+                RefreshWin32RoundedRegion();
             }
         }
     }

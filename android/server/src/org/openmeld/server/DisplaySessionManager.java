@@ -1,7 +1,11 @@
 package org.openmeld.server;
 
+import android.app.ActivityOptions;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
@@ -17,7 +21,10 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
+import android.os.Process;
 import android.os.SystemClock;
+import android.os.UserHandle;
+import android.os.UserManager;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.RoundedCorner;
@@ -30,6 +37,7 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -39,16 +47,21 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Multi-window display, VirtualDisplay (Fusion), async MediaCodec + FrameAck ABR,
- * `IWindowManager.setDisplayImePolicy(displayId, 0)`, forwarded titlebar insets, `FLAG_SECURE`
- * sweep-line coverage watcher, and `display_task_changed` monitor.
+ * Multi-window display, VirtualDisplay (Fusion), Android 16+ `VirtualDeviceManager` (`X0.H3` parity),
+ * async MediaCodec + FrameAck ABR (`X0.K1`/`S1`), `IWindowManager.setDisplayImePolicy(displayId, 0)`,
+ * forwarded titlebar insets with `24 x 250ms` retry (`X0.W1.c()`), per-display `DisplayKeepAwakeController`
+ * (`X0.Y2`/`Z2`), `FLAG_SECURE` sweep-line coverage watcher (`X0.C0107d3`), and `display_task_changed` monitor.
  */
 public final class DisplaySessionManager {
     // Public & hidden VirtualDisplay flags for Android 12-16 (0xFECB = 65227)
@@ -67,12 +80,16 @@ public final class DisplaySessionManager {
     private static final int VD_FLAG_OWN_FOCUS                      = 1 << 14; // 16384
     private static final int VD_FLAG_DEVICE_DISPLAY_GROUP           = 1 << 15; // 32768
     private static final int FUSION_BASE_FLAGS                      = 0xFECB;  // 65227
+    // Flags managed directly by Android 16+ VirtualDeviceManager (`X0.C0188u0`: 512 | 2048 | 4096 | 32768 = 0x9A00 = 39424)
+    private static final int VDM_STRIPPED_FLAGS_MASK                = 0x9A00;
 
     private static final int DISPLAY_IME_POLICY_LOCAL = 0;
     private static final int SCALED_MAX_CAP = 1600;
     private static final int PINNED_COMPAT_MAX_CAP = 2400;
     private static final int MIN_DIMENSION = 240;
     private static final long MAX_UNACKED_BYTES = 3L * 1024L * 1024L; // 3 MB congestion gate
+    private static final int MAX_INSET_RETRIES = 24; // 24 x 250ms = 6s (`X0.W1.c()`)
+    private static final long INSET_RETRY_INTERVAL_MS = 250L;
 
     public interface EventSink {
         void onControlEvent(JSONObject event);
@@ -81,8 +98,11 @@ public final class DisplaySessionManager {
 
     private final Context systemContext;
     private final DisplayKeepAwakeController keepAwakeController;
+    private final HandlerThread insetThread;
+    private final Handler insetHandler;
     private final Map<Integer, ActiveStream> activeStreams = new ConcurrentHashMap<>();
     private volatile EventSink eventSink;
+    private volatile Boolean defaultFusionDarkMode = null;
     private DisplayManager.DisplayListener rotationListener;
     private int lastMainMaxSize = 1920;
     private int lastMainBitrate = 12_000_000;
@@ -94,6 +114,9 @@ public final class DisplaySessionManager {
     public DisplaySessionManager(Context systemContext) {
         this.systemContext = systemContext;
         this.keepAwakeController = new DisplayKeepAwakeController(systemContext);
+        this.insetThread = new HandlerThread("OpenMeld-Insets");
+        this.insetThread.start();
+        this.insetHandler = new Handler(this.insetThread.getLooper());
         registerMainRotationWatcher();
         startTaskAndSecureMonitor();
     }
@@ -109,6 +132,15 @@ public final class DisplaySessionManager {
 
     public void setEventSink(EventSink sink) {
         this.eventSink = sink;
+    }
+
+    public boolean hasNonVdmImeStreamsOpen() {
+        for (ActiveStream s : activeStreams.values()) {
+            if (!s.vdmImeBound) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -201,7 +233,6 @@ public final class DisplaySessionManager {
     }
 
     public static int[] queryRotatedDisplayMetrics(Context ctx) {
-        // Prefer DisplayManagerGlobal.getDisplayInfo(0) for raw logicalWidth/Height/DensityDpi
         try {
             Class<?> dmgCls = Class.forName("android.hardware.display.DisplayManagerGlobal");
             Object dmg = dmgCls.getMethod("getInstance").invoke(null);
@@ -256,9 +287,6 @@ public final class DisplaySessionManager {
         return new int[]{w, h, dpi};
     }
 
-    /**
-     * Queries `wm density`, preferring `Override density:` over `Physical density:`, falling back to fallbackDpi.
-     */
     public static int queryPhoneDensityDpi(int fallbackDpi) {
         int physical = fallbackDpi;
         int override = -1;
@@ -279,9 +307,6 @@ public final class DisplaySessionManager {
         return override > 0 ? override : (physical > 0 ? physical : fallbackDpi);
     }
 
-    /**
-     * Queries Display 0 physical corner radius in pixels (API 31+ RoundedCorner, fallback SystemUI resource).
-     */
     public static int queryDisplayCornerRadiusPx(Context ctx) {
         if (ctx != null && Build.VERSION.SDK_INT >= 31) {
             try {
@@ -370,7 +395,7 @@ public final class DisplaySessionManager {
         outH = alignEven2(outH);
 
         ActiveStream stream = new ActiveStream(
-                0, null, srcW, srcH, outW, outH, dpi, this.lastMainBitrate, this.lastMainFps, false, false);
+                0, null, srcW, srcH, outW, outH, dpi, this.lastMainBitrate, this.lastMainFps, false, false, insetHandler);
         stream.startMainMirror(systemContext, writer);
         activeStreams.put(0, stream);
         keepAwakeController.acquireForDisplay(0);
@@ -409,13 +434,18 @@ public final class DisplaySessionManager {
                 bitrate > 0 ? bitrate : 12_000_000,
                 60,
                 true,
-                pinsDensity);
+                pinsDensity,
+                insetHandler);
         int vdId = stream.startIndependentVirtualDisplay(systemContext, writer);
         activeStreams.put(vdId, stream);
         keepAwakeController.acquireForDisplay(vdId);
 
-        // Immediately bind IME policy to LOCAL (0) on this secondary VirtualDisplay!
+        // Enforce local IME policy on this secondary VirtualDisplay!
         enforceLocalDisplayImePolicy(vdId);
+
+        if (defaultFusionDarkMode != null) {
+            stream.applyNightMode(defaultFusionDarkMode.booleanValue());
+        }
 
         // Launch requested Android application onto this dedicated VirtualDisplay
         launchAppOnDisplay(packageName, activityOpt, vdId);
@@ -428,10 +458,15 @@ public final class DisplaySessionManager {
         opened.put("height", outH);
         opened.put("dpi", outDpi);
         opened.put("is_virtual", true);
+        opened.put("vdm_backed", stream.vdmHandle != null);
         writer.sendJson(opened);
         return vdId;
     }
 
+    /**
+     * Launches a target package/activity onto `displayId` with Xiaomi Dual Apps (`auth_to_call_xspace`)
+     * and Motorola multi-display (`Intent.addMotoFlags(1)`) compatibility (`S0.a.d()` parity).
+     */
     public void launchAppOnDisplay(String packageName, String activityOpt, int displayId) {
         String resolvedComponent = activityOpt;
         if (resolvedComponent == null || resolvedComponent.isEmpty()) {
@@ -441,7 +476,33 @@ public final class DisplaySessionManager {
                 resolvedComponent = resolved.trim();
             }
         }
-        // Include Xiaomi Dual Apps (`auth_to_call_xspace`) extra so cloned apps launch cleanly without prompts
+        if (resolvedComponent != null && resolvedComponent.contains("/") && systemContext != null) {
+            ComponentName cn = ComponentName.unflattenFromString(resolvedComponent);
+            if (cn != null) {
+                try {
+                    Intent launchIntent = new Intent(Intent.ACTION_MAIN)
+                            .addCategory(Intent.CATEGORY_LAUNCHER)
+                            .setComponent(cn)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                    launchIntent.putExtra("android.intent.extra.auth_to_call_xspace", true);
+                    // Motorola ReadyFor/SmartConnect secondary-display compatibility flag
+                    try {
+                        Method addMotoFlags = Intent.class.getMethod("addMotoFlags", int.class);
+                        addMotoFlags.invoke(launchIntent, 1);
+                    } catch (NoSuchMethodException ignored) {
+                    }
+                    Bundle opts = null;
+                    if (displayId > 0) {
+                        ActivityOptions ao = ActivityOptions.makeBasic();
+                        ao.setLaunchDisplayId(displayId);
+                        opts = ao.toBundle();
+                    }
+                    systemContext.startActivity(launchIntent, opts);
+                    return;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
         if (resolvedComponent != null && resolvedComponent.contains("/")) {
             WireProtocol.execShellCapture(
                     "am start --display " + displayId
@@ -476,7 +537,7 @@ public final class DisplaySessionManager {
             keepAwakeController.acquireForDisplay(displayId);
             enforceLocalDisplayImePolicy(displayId);
             if (stream.forwardedTopInsetPx > 0) {
-                stream.applyForwardedTopInset(stream.forwardedTopInsetPx);
+                stream.scheduleForwardedTopInset(stream.forwardedTopInsetPx);
             }
             if (writer != null) {
                 JSONObject resized = new JSONObject();
@@ -487,6 +548,7 @@ public final class DisplaySessionManager {
                 resized.put("height", newH);
                 resized.put("dpi", newDpi);
                 resized.put("is_virtual", true);
+                resized.put("vdm_backed", stream.vdmHandle != null);
                 writer.sendJson(resized);
             }
         } catch (Exception ignored) {
@@ -510,7 +572,27 @@ public final class DisplaySessionManager {
     public void setForwardedInsets(int displayId, int topPx) {
         ActiveStream stream = activeStreams.get(displayId);
         if (stream != null && stream.isVirtual) {
-            stream.applyForwardedTopInset(Math.max(0, topPx));
+            stream.scheduleForwardedTopInset(Math.max(0, topPx));
+        }
+    }
+
+    /**
+     * Live per-display dark/light mode sync (`set_display_night_mode`, `X0.H3.f1622k` parity):
+     * Calls `VirtualDevice.setDisplayUiMode(displayId, UI_MODE_NIGHT_YES / UI_MODE_NIGHT_NO)` on Android 16+ VDM displays.
+     */
+    public void setDisplayNightMode(int displayId, boolean darkMode) {
+        defaultFusionDarkMode = Boolean.valueOf(darkMode);
+        if (displayId > 0) {
+            ActiveStream target = activeStreams.get(displayId);
+            if (target != null && target.isVirtual) {
+                target.applyNightMode(darkMode);
+            }
+        } else {
+            for (ActiveStream s : activeStreams.values()) {
+                if (s.isVirtual) {
+                    s.applyNightMode(darkMode);
+                }
+            }
         }
     }
 
@@ -547,12 +629,6 @@ public final class DisplaySessionManager {
         keepAwakeController.releaseAll();
     }
 
-    /**
-     * Background monitor for:
-     * 0) Per-display PowerManager DisplayGroup keep-awake (`IPowerManager.wakeUpWithDisplayId` + `userActivity`)
-     * 1) `display_task_changed` on Fusion VirtualDisplays (`"app" | "home" | "empty"` for FusionLaunchRecovery)
-     * 2) `secure_window_changed` (`>= 70%` `FLAG_SECURE` window union coverage on open displays)
-     */
     private void startTaskAndSecureMonitor() {
         Thread monitor = new Thread(() -> {
             int tick = 0;
@@ -620,14 +696,18 @@ public final class DisplaySessionManager {
                     int tId = taskIdField != null ? taskIdField.getInt(task) : -1;
                     int actType = actTypeField != null ? actTypeField.getInt(task) : 1;
                     String pkg = "";
+                    String clsName = "";
                     if (topActField != null) {
                         Object cn = topActField.get(task);
-                        if (cn instanceof android.content.ComponentName) {
-                            pkg = ((android.content.ComponentName) cn).getPackageName();
+                        if (cn instanceof ComponentName) {
+                            pkg = ((ComponentName) cn).getPackageName();
+                            clsName = ((ComponentName) cn).getClassName();
                         }
                     }
-                    // ACTIVITY_TYPE_HOME == 2, ACTIVITY_TYPE_RECENTS == 3
-                    String state = (actType == 2 || actType == 3) ? "home" : (pkg.isEmpty() ? "empty" : "app");
+                    boolean isSecondaryHome = (actType == 2 || actType == 3)
+                            || (ShellAttributionContext.HELPER_PACKAGE.equals(pkg)
+                                    && clsName.endsWith("FusionSecondaryHomeActivity"));
+                    String state = isSecondaryHome ? "home" : (pkg.isEmpty() ? "empty" : "app");
                     topByDisplay.put(dId, new TaskSnapshot(state, pkg, tId));
                 }
             }
@@ -639,13 +719,12 @@ public final class DisplaySessionManager {
             if (!s.isVirtual || s.displayId <= 0) continue;
             TaskSnapshot snap = topByDisplay.get(s.displayId);
             if (snap == null) {
-                // Grace period of 2.5s right after display creation before reporting "empty"
                 if (SystemClock.uptimeMillis() - s.createdAtUptimeMs < 2500L) {
                     continue;
                 }
                 snap = new TaskSnapshot("empty", "", -1);
-            } else if (s.pendingInsetRetry && s.forwardedTopInsetPx > 0) {
-                s.applyForwardedTopInset(s.forwardedTopInsetPx);
+            } else if (s.pendingInsetRetry && s.forwardedTopInsetPx > 0 && "app".equals(snap.state)) {
+                s.scheduleForwardedTopInset(s.forwardedTopInsetPx);
             }
             String sig = snap.state + "|" + snap.packageName + "|" + snap.taskId;
             if (!sig.equals(s.lastTaskSignature)) {
@@ -672,7 +751,6 @@ public final class DisplaySessionManager {
 
         for (ActiveStream s : activeStreams.values()) {
             if (s.displayId < 0) continue;
-            // If CAPTURE_SECURE_VIDEO_OUTPUT is granted on a Fusion display, secure content is already captured
             if (s.isVirtual && s.capturesSecureOutput) {
                 continue;
             }
@@ -695,9 +773,6 @@ public final class DisplaySessionManager {
         }
     }
 
-    /**
-     * Zero-subprocess in-process `window` service pipe dump extracting visible `FLAG_SECURE` (`0x2000`) window frames.
-     */
     private static Map<Integer, List<Rect>> dumpVisibleSecureWindowsInProcess() {
         try {
             Class<?> smCls = Class.forName("android.os.ServiceManager");
@@ -778,9 +853,6 @@ public final class DisplaySessionManager {
         }
     }
 
-    /**
-     * 2D sweep-line rectangle union area ratio clipped to `[0, 0, displayW, displayH]`.
-     */
     private static double computeUnionCoverageRatio(List<Rect> rawRects, int displayW, int displayH) {
         Rect bounds = new Rect(0, 0, displayW, displayH);
         List<Rect> clipped = new ArrayList<>(rawRects.size());
@@ -819,7 +891,6 @@ public final class DisplaySessionManager {
                 }
             }
             if (xCount == 0) continue;
-            // Sort active horizontal intervals by start X
             long[][] intervals = new long[xCount / 2][2];
             for (int k = 0; k < xCount; k += 2) {
                 intervals[k / 2][0] = xs[k];
@@ -878,7 +949,6 @@ public final class DisplaySessionManager {
     }
 
     private static Rect parseBracketRect(String s) {
-        // Parses "[l,t][r,b]"
         try {
             int c1 = s.indexOf(',');
             int b1 = s.indexOf(']', c1);
@@ -934,6 +1004,339 @@ public final class DisplaySessionManager {
         }
     }
 
+    /**
+     * Android 16+ (`SDK_INT >= 36`) `VirtualDeviceManager` Companion App-Streaming VirtualDevice bridge.
+     * Invokes 100% of API 34-36 hidden/system classes via reflection so compilation against
+     * standard `android-34/android.jar` succeeds with zero compile-time dependencies!
+     */
+    private static final class FusionVirtualDeviceBridge implements AutoCloseable {
+        private static final Pattern ASSOC_ID_PATTERN = Pattern.compile("mId=(\\d+)");
+        private static final String PROFILE_APP_STREAMING = "android.app.role.COMPANION_DEVICE_APP_STREAMING";
+        private static final String SELF_MANAGED_MAC = "FA:CE:FE:ED:F0:18";
+
+        final Object virtualDevice;
+        final Method createVirtualDisplayMethod;
+        final Method setDisplayUiModeMethod;
+        final Method closeMethod;
+        final int virtualDeviceId;
+        final boolean imeBound;
+
+        private FusionVirtualDeviceBridge(
+                Object virtualDevice,
+                Method createVirtualDisplayMethod,
+                Method setDisplayUiModeMethod,
+                Method closeMethod,
+                int virtualDeviceId,
+                boolean imeBound) {
+            this.virtualDevice = virtualDevice;
+            this.createVirtualDisplayMethod = createVirtualDisplayMethod;
+            this.setDisplayUiModeMethod = setDisplayUiModeMethod;
+            this.closeMethod = closeMethod;
+            this.virtualDeviceId = virtualDeviceId;
+            this.imeBound = imeBound;
+        }
+
+        static FusionVirtualDeviceBridge tryCreate(Context shellCtx) {
+            if (shellCtx == null || Build.VERSION.SDK_INT < 36) {
+                return null;
+            }
+            String vdmProp = ShellAttributionContext.getSystemProperty("debug.openmeld.fusion.vdm");
+            if (!vdmProp.isEmpty()) {
+                String lower = vdmProp.toLowerCase(Locale.US);
+                if ("0".equals(lower) || "false".equals(lower) || "off".equals(lower)) {
+                    return null;
+                }
+            }
+            try {
+                Class<?> vdmCls = Class.forName("android.companion.virtual.VirtualDeviceManager");
+                Object rawVdm = shellCtx.getSystemService(vdmCls);
+                if (rawVdm == null) {
+                    return null;
+                }
+                Object contextualVdm = rawVdm;
+                try {
+                    Field serviceField = vdmCls.getDeclaredField("mService");
+                    serviceField.setAccessible(true);
+                    Object iService = serviceField.get(rawVdm);
+                    contextualVdm = vdmCls.getConstructor(serviceField.getType(), Context.class)
+                            .newInstance(iService, shellCtx);
+                } catch (Throwable ignored) {
+                }
+
+                int associationId = ensureShellAppStreamingAssociation();
+                if (associationId < 0) {
+                    System.err.println("[OpenMeld] Fusion VDM bridge: no CDM APP_STREAMING association available, falling back");
+                    return null;
+                }
+
+                BuiltParams built = buildVirtualDeviceParams(shellCtx);
+                Class<?> paramsCls = Class.forName("android.companion.virtual.VirtualDeviceParams");
+                Object vd = vdmCls.getMethod("createVirtualDevice", int.class, paramsCls)
+                        .invoke(contextualVdm, Integer.valueOf(associationId), built.params);
+                if (vd == null) {
+                    return null;
+                }
+
+                Class<?> vdCls = vd.getClass();
+                Class<?> vcCls = Class.forName("android.hardware.display.VirtualDisplayConfig");
+                Method createDisp = vdCls.getMethod(
+                        "createVirtualDisplay", vcCls, Executor.class, VirtualDisplay.Callback.class);
+                Method closeM = vdCls.getMethod("close");
+
+                Method uiModeM = null;
+                try {
+                    uiModeM = vdCls.getMethod("setDisplayUiMode", int.class, int.class);
+                } catch (NoSuchMethodException e1) {
+                    try {
+                        uiModeM = vdCls.getDeclaredMethod("setDisplayUiMode", int.class, int.class);
+                        uiModeM.setAccessible(true);
+                    } catch (NoSuchMethodException ignored) {
+                    }
+                }
+
+                int devId = 0;
+                try {
+                    Object idObj = vdCls.getMethod("getDeviceId").invoke(vd);
+                    if (idObj instanceof Integer) {
+                        devId = Math.max(0, ((Integer) idObj).intValue());
+                    }
+                } catch (Throwable ignored) {
+                }
+
+                System.err.println("[OpenMeld] Fusion VDM bridge created (assoc=" + associationId
+                        + ", vdmId=" + devId + ", imeBound=" + built.imeBound + ")");
+                return new FusionVirtualDeviceBridge(vd, createDisp, uiModeM, closeM, devId, built.imeBound);
+            } catch (Throwable t) {
+                Throwable cause = (t instanceof InvocationTargetException && t.getCause() != null) ? t.getCause() : t;
+                System.err.println("[OpenMeld] Fusion VDM bridge unavailable, using direct VirtualDisplayConfig fallback: " + cause);
+                return null;
+            }
+        }
+
+        VirtualDisplay createVirtualDisplay(
+                String name,
+                String uniqueId,
+                int width,
+                int height,
+                int dpi,
+                int baseFlags,
+                Surface surface) throws Exception {
+            int strippedFlags = baseFlags & ~VDM_STRIPPED_FLAGS_MASK;
+            Class<?> builderCls = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
+            Constructor<?> ctor = builderCls.getConstructor(String.class, int.class, int.class, int.class);
+            Object builder = ctor.newInstance(name, width, height, dpi);
+            builderCls.getMethod("setFlags", int.class).invoke(builder, strippedFlags);
+            builderCls.getMethod("setSurface", Surface.class).invoke(builder, surface);
+            if (uniqueId != null && !uniqueId.isEmpty()) {
+                try {
+                    builderCls.getMethod("setUniqueId", String.class).invoke(builder, uniqueId);
+                } catch (NoSuchMethodException ignored) {
+                }
+            }
+            try {
+                builderCls.getMethod("setHomeSupported", boolean.class).invoke(builder, Boolean.TRUE);
+            } catch (NoSuchMethodException ignored) {
+            }
+            try {
+                builderCls.getMethod("setIgnoreActivitySizeRestrictions", boolean.class).invoke(builder, Boolean.TRUE);
+            } catch (NoSuchMethodException ignored) {
+            }
+            Object config = builderCls.getMethod("build").invoke(builder);
+            return (VirtualDisplay) createVirtualDisplayMethod.invoke(virtualDevice, config, null, null);
+        }
+
+        void setDisplayNightMode(int displayId, boolean darkMode) {
+            if (setDisplayUiModeMethod == null || displayId <= 0) return;
+            int uiMode = darkMode ? Configuration.UI_MODE_NIGHT_YES : Configuration.UI_MODE_NIGHT_NO;
+            try {
+                setDisplayUiModeMethod.invoke(virtualDevice, Integer.valueOf(displayId), Integer.valueOf(uiMode));
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @Override
+        public synchronized void close() {
+            try {
+                closeMethod.invoke(virtualDevice);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        private static final class BuiltParams {
+            final Object params;
+            final boolean imeBound;
+
+            BuiltParams(Object params, boolean imeBound) {
+                this.params = params;
+                this.imeBound = imeBound;
+            }
+        }
+
+        private static BuiltParams buildVirtualDeviceParams(Context shellCtx) throws Exception {
+            Class<?> paramsCls = Class.forName("android.companion.virtual.VirtualDeviceParams");
+            Class<?> builderCls = Class.forName("android.companion.virtual.VirtualDeviceParams$Builder");
+            Object builder = builderCls.getConstructor().newInstance();
+
+            Object b1 = builderCls.getMethod("setName", String.class).invoke(builder, "OpenMeld");
+            if (b1 != null) builder = b1;
+            // LOCK_STATE_ALWAYS_UNLOCKED = 1
+            Object b2 = builderCls.getMethod("setLockState", int.class).invoke(builder, Integer.valueOf(1));
+            if (b2 != null) builder = b2;
+
+            builder = trySetCustomPolicy(paramsCls, builderCls, builder, "POLICY_TYPE_CLIPBOARD");
+            builder = trySetCustomPolicy(paramsCls, builderCls, builder, "POLICY_TYPE_CAMERA");
+            builder = trySetCustomPolicy(paramsCls, builderCls, builder, "POLICY_TYPE_AUDIO");
+
+            // Bind lightweight dark secondary home so closing a Fusion app never triggers Samsung DeX
+            try {
+                ComponentName homeCn = new ComponentName(
+                        ShellAttributionContext.HELPER_PACKAGE,
+                        ShellAttributionContext.HELPER_PACKAGE + ".FusionSecondaryHomeActivity");
+                Object bh = builderCls.getMethod("setHomeComponent", ComponentName.class).invoke(builder, homeCn);
+                if (bh != null) builder = bh;
+            } catch (Throwable ignored) {
+            }
+
+            // Bind MeldInputMethodService exclusively to this VirtualDevice (`imeBound = true`)
+            boolean imeBound = false;
+            try {
+                ComponentName imeCn = new ComponentName(
+                        ShellAttributionContext.HELPER_PACKAGE,
+                        ShellAttributionContext.HELPER_PACKAGE + ".MeldInputMethodService");
+                Object bi = builderCls.getMethod("setInputMethodComponent", ComponentName.class).invoke(builder, imeCn);
+                if (bi != null) {
+                    builder = bi;
+                    imeBound = true;
+                }
+            } catch (Throwable ignored) {
+            }
+
+            try {
+                UserManager um = shellCtx.getSystemService(UserManager.class);
+                if (um != null) {
+                    List<UserHandle> profiles = um.getUserProfiles();
+                    if (profiles != null && !profiles.isEmpty()) {
+                        Set<UserHandle> set = new HashSet<>(profiles);
+                        Object bu = builderCls.getMethod("setUsersWithMatchingAccounts", Set.class).invoke(builder, set);
+                        if (bu != null) builder = bu;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+
+            Object built = builderCls.getMethod("build").invoke(builder);
+            return new BuiltParams(built, imeBound);
+        }
+
+        private static Object trySetCustomPolicy(Class<?> paramsCls, Class<?> builderCls, Object builder, String fieldName) {
+            try {
+                int policyType = readStaticIntField(paramsCls, fieldName);
+                int customVal = readStaticIntField(paramsCls, "DEVICE_POLICY_CUSTOM");
+                Object next = builderCls.getMethod("setDevicePolicy", int.class, int.class)
+                        .invoke(builder, Integer.valueOf(policyType), Integer.valueOf(customVal));
+                return next != null ? next : builder;
+            } catch (Throwable ignored) {
+                return builder;
+            }
+        }
+
+        private static int readStaticIntField(Class<?> cls, String name) throws Exception {
+            try {
+                return cls.getField(name).getInt(null);
+            } catch (NoSuchFieldException e) {
+                Field f = cls.getDeclaredField(name);
+                f.setAccessible(true);
+                return f.getInt(null);
+            }
+        }
+
+        private static int ensureShellAppStreamingAssociation() {
+            int userId = Math.max(0, Process.myUid() / 100000);
+            String pkg = ShellAttributionContext.SHELL_PACKAGE;
+            int existing = queryAppStreamingAssociationId(userId, pkg);
+            if (existing >= 0) {
+                return existing;
+            }
+
+            WireProtocol.execShellCapture(
+                    "cmd companiondevice associate " + userId + " '" + pkg + "'"
+                            + " --mac-address '" + SELF_MANAGED_MAC + "'"
+                            + " --profile '" + PROFILE_APP_STREAMING + "'"
+                            + " --display-name 'OpenMeld'"
+                            + " --self-managed true");
+            int created = queryAppStreamingAssociationId(userId, pkg);
+            if (created >= 0) {
+                return created;
+            }
+
+            cleanupConflictingAssociation(userId, pkg);
+            WireProtocol.execShellCapture(
+                    "cmd companiondevice associate " + userId + " '" + pkg + "' '"
+                            + SELF_MANAGED_MAC + "' '" + PROFILE_APP_STREAMING + "' true");
+            int legacyCreated = queryAppStreamingAssociationId(userId, pkg);
+            if (legacyCreated >= 0) {
+                return legacyCreated;
+            }
+            cleanupConflictingAssociation(userId, pkg);
+            return -1;
+        }
+
+        private static int queryAppStreamingAssociationId(int userId, String pkg) {
+            int id = parseAssociationId(WireProtocol.execShellCapture("cmd companiondevice list " + userId), pkg);
+            if (id >= 0) return id;
+            return parseAssociationId(WireProtocol.execShellCapture("dumpsys companiondevice"), pkg);
+        }
+
+        private static int parseAssociationId(String dump, String pkg) {
+            if (dump == null || dump.isEmpty()) return -1;
+            for (String line : dump.split("\\r?\\n")) {
+                if (line.startsWith("Last Removed Association")) {
+                    break;
+                }
+                if (matchesField(line, "mPackageName", pkg)
+                        && matchesField(line, "mDeviceProfile", PROFILE_APP_STREAMING)
+                        && !line.contains("mRevoked=true")) {
+                    Matcher m = ASSOC_ID_PATTERN.matcher(line);
+                    if (m.find()) {
+                        try {
+                            return Integer.parseInt(m.group(1));
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                }
+            }
+            return -1;
+        }
+
+        private static void cleanupConflictingAssociation(int userId, String pkg) {
+            String dump = WireProtocol.execShellCapture("cmd companiondevice list " + userId);
+            if (dump == null || !dump.contains("mPackageName")) {
+                dump = WireProtocol.execShellCapture("dumpsys companiondevice");
+            }
+            if (dump == null || dump.isEmpty()) return;
+            for (String line : dump.split("\\r?\\n")) {
+                if (line.startsWith("Last Removed Association")) return;
+                if (matchesField(line, "mPackageName", pkg)
+                        && !matchesField(line, "mDeviceProfile", PROFILE_APP_STREAMING)
+                        && !line.contains("mRevoked=true")
+                        && (matchesField(line, "mDeviceMacAddress", SELF_MANAGED_MAC)
+                                || matchesField(line, "mMacAddress", SELF_MANAGED_MAC))) {
+                    Matcher m = ASSOC_ID_PATTERN.matcher(line);
+                    if (m.find()) {
+                        String id = m.group(1);
+                        WireProtocol.execShellCapture(
+                                "cmd companiondevice disassociate " + userId + " '" + pkg + "' --id " + id
+                                        + " >/dev/null 2>&1 || true");
+                    }
+                }
+            }
+        }
+
+        private static boolean matchesField(String line, String key, String val) {
+            return line.contains(key + "='" + val + "'") || line.contains(key + "=" + val);
+        }
+    }
+
     private static final class ActiveStream {
         int displayId;
         final String packageName;
@@ -948,18 +1351,22 @@ public final class DisplaySessionManager {
         final int maxFps;
         final boolean isVirtual;
         boolean pinsDensity;
+        final Handler insetHandler;
         final String uniqueToken = UUID.randomUUID().toString().substring(0, 8);
         final long createdAtUptimeMs = SystemClock.uptimeMillis();
 
         boolean capturesSecureOutput = false;
+        boolean vdmImeBound = false;
+        FusionVirtualDeviceBridge vdmHandle = null;
         String lastTaskSignature = "";
         Boolean lastSecureCovered = null;
 
-        // Forwarded top titlebar inset state (WindowContainerTransaction)
+        // Forwarded top titlebar inset state (`X0.W1` 24 x 250ms retry)
         final Binder insetsOwnerBinder = new Binder();
         Object insetTaskToken = null;
         int forwardedTopInsetPx = 0;
         boolean pendingInsetRetry = false;
+        int insetRequestGeneration = 0;
 
         // Async MediaCodec & FrameAck congestion control state
         private final AtomicBoolean running = new AtomicBoolean(false);
@@ -989,7 +1396,8 @@ public final class DisplaySessionManager {
                 int bitrate,
                 int maxFps,
                 boolean isVirtual,
-                boolean pinsDensity) {
+                boolean pinsDensity,
+                Handler insetHandler) {
             this.displayId = displayId;
             this.packageName = packageName;
             this.srcWidth = srcWidth;
@@ -1003,6 +1411,7 @@ public final class DisplaySessionManager {
             this.maxFps = maxFps;
             this.isVirtual = isVirtual;
             this.pinsDensity = pinsDensity;
+            this.insetHandler = insetHandler;
         }
 
         private Surface configureAndStartAsyncEncoder(final WireProtocol.Writer writer) throws Exception {
@@ -1010,12 +1419,9 @@ public final class DisplaySessionManager {
             fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             fmt.setInteger(MediaFormat.KEY_BIT_RATE, currentBitrate);
             fmt.setInteger(MediaFormat.KEY_FRAME_RATE, maxFps);
-            // Cap SurfaceFlinger capture rate on 120Hz LTPO panels,
-            // realtime priority = 0, 30s keyframe interval, and NO KEY_REPEAT_PREVIOUS_FRAME_AFTER!
             fmt.setFloat("max-fps-to-encoder", (float) maxFps);
             fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 30);
             fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
-            // Emit a repeated frame after 150ms when SurfaceFlinger attaches/resizes a static app screen
             fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 150_000L);
             if (Build.VERSION.SDK_INT >= 30) {
                 fmt.setInteger("low-latency", 1);
@@ -1088,7 +1494,6 @@ public final class DisplaySessionManager {
                 totalSentBytes += sizeBytes;
                 inFlightFrames.addLast(new SentFrameEntry(totalSentBytes, sizeBytes, SystemClock.elapsedRealtimeNanos()));
                 long unacked = totalSentBytes - totalAckedBytes;
-                // Only engage congestion gate if host is actively sending FrameAck (totalAckedBytes > 0)
                 if (totalAckedBytes > 0 && unacked > MAX_UNACKED_BYTES && !droppingInputFrames) {
                     droppingInputFrames = true;
                     shouldDrop = true;
@@ -1120,8 +1525,7 @@ public final class DisplaySessionManager {
                     resumeIngestion = true;
                 }
 
-                // AIMD dynamic video-bitrate scaling based on frame-ack queue delay
-                if (maxRttNs > 120_000_000L) { // > 120ms queue delay -> multiplicative decrease (* 0.85)
+                if (maxRttNs > 120_000_000L) {
                     healthySinceNs = 0L;
                     if (nowNs - lastBitrateAdjustNs >= 250_000_000L) {
                         int next = Math.max(minBitrate, (int) ((currentBitrate * 85L) / 100L));
@@ -1131,7 +1535,7 @@ public final class DisplaySessionManager {
                             lastBitrateAdjustNs = nowNs;
                         }
                     }
-                } else if (maxRttNs > 0L && maxRttNs < 50_000_000L) { // < 50ms healthy for 5s -> additive increase
+                } else if (maxRttNs > 0L && maxRttNs < 50_000_000L) {
                     if (healthySinceNs == 0L) {
                         healthySinceNs = nowNs;
                     } else if (nowNs - healthySinceNs >= 5_000_000_000L && currentBitrate < maxBitrate) {
@@ -1196,10 +1600,33 @@ public final class DisplaySessionManager {
             String uniqueId = "openmeld-fusion-" + uniqueToken;
             String vdName = "OpenMeld-" + (packageName != null ? packageName : "App");
 
-            virtualDisplay = createVirtualDisplayReflect(
-                    ctx, vdName, width, height, dpi, surface, flags, false, uniqueId);
+            // Tier 0 (Android 16+ / SDK >= 36): Companion App-Streaming VirtualDeviceManager (`X0.H3`)
+            if (Build.VERSION.SDK_INT >= 36) {
+                FusionVirtualDeviceBridge vdm = FusionVirtualDeviceBridge.tryCreate(ctx);
+                if (vdm != null) {
+                    try {
+                        VirtualDisplay vd = vdm.createVirtualDisplay(
+                                vdName, uniqueId, width, height, dpi, flags, surface);
+                        if (vd != null) {
+                            this.virtualDisplay = vd;
+                            this.vdmHandle = vdm;
+                            this.vdmImeBound = vdm.imeBound;
+                        } else {
+                            vdm.close();
+                        }
+                    } catch (Throwable t) {
+                        vdm.close();
+                        System.err.println("[OpenMeld] VDM createVirtualDisplay fallback: " + t);
+                    }
+                }
+            }
+
+            // Tier 1 (Android 12-15 or VDM fallback): Direct VirtualDisplayConfig (0xFECB)
             if (virtualDisplay == null) {
-                // Fallback without SYSTEM_DECORATIONS / DEVICE_DISPLAY_GROUP if OEM restricts full flag set
+                virtualDisplay = createVirtualDisplayReflect(
+                        ctx, vdName, width, height, dpi, surface, flags, false, uniqueId);
+            }
+            if (virtualDisplay == null) {
                 int fallbackFlags = VD_FLAG_PUBLIC | VD_FLAG_PRESENTATION | VD_FLAG_OWN_CONTENT_ONLY
                         | VD_FLAG_SUPPORTS_TOUCH | VD_FLAG_ROTATES_WITH_CONTENT | VD_FLAG_TRUSTED
                         | VD_FLAG_OWN_DISPLAY_GROUP | VD_FLAG_ALWAYS_UNLOCKED
@@ -1213,11 +1640,14 @@ public final class DisplaySessionManager {
                         VD_FLAG_PUBLIC | VD_FLAG_OWN_CONTENT_ONLY, false, uniqueId);
             }
             if (virtualDisplay == null) {
+                if (vdmHandle != null) {
+                    vdmHandle.close();
+                    vdmHandle = null;
+                }
                 releaseEncoderOnly();
                 throw new IllegalStateException("DisplayManager rejected independent VirtualDisplay creation");
             }
 
-            // Wait up to 1000ms for ready displayId > 0 (matching MirrorServerMain.a2())
             long deadline = SystemClock.uptimeMillis() + 1000L;
             int resolvedId = -1;
             while (SystemClock.uptimeMillis() < deadline) {
@@ -1236,12 +1666,18 @@ public final class DisplaySessionManager {
             return this.displayId;
         }
 
+        void applyNightMode(boolean darkMode) {
+            FusionVirtualDeviceBridge vdm = this.vdmHandle;
+            if (vdm != null && displayId > 0) {
+                vdm.setDisplayNightMode(displayId, darkMode);
+            }
+        }
+
         synchronized void resize(int newW, int newH, int newDpi, boolean newPinsDensity, WireProtocol.Writer writer) throws Exception {
             this.pinsDensity = newPinsDensity;
             if (virtualDisplay == null || (newW == width && newH == height && newDpi == dpi)) {
                 return;
             }
-            // Keep VirtualDisplay & running Activity alive; recreate only MediaCodec + InputSurface!
             virtualDisplay.resize(newW, newH, newDpi);
             releaseEncoderOnly();
 
@@ -1254,23 +1690,54 @@ public final class DisplaySessionManager {
             virtualDisplay.setSurface(newSurface);
         }
 
-        synchronized void applyForwardedTopInset(int topPx) {
+        /**
+         * Hardened `WindowContainerTransaction.addInsetsSource` (`X0.W1.c()` 24 x 250ms retry parity):
+         * Retries every 250ms up to 24 times while an app's root task is launching onto `displayId`,
+         * and keeps `pendingInsetRetry = true` if no foreground task appears within 6s.
+         */
+        synchronized void scheduleForwardedTopInset(final int topPx) {
             this.forwardedTopInsetPx = topPx;
-            if (displayId <= 0) return;
+            final int gen = ++insetRequestGeneration;
+            if (displayId <= 0 || !running.get()) {
+                return;
+            }
+            if (insetHandler != null) {
+                insetHandler.post(() -> attemptApplyInsetWithRetry(gen, topPx, 0));
+            } else {
+                attemptApplyInsetWithRetry(gen, topPx, MAX_INSET_RETRIES);
+            }
+        }
+
+        private synchronized void attemptApplyInsetWithRetry(final int gen, final int topPx, final int attempt) {
+            if (gen != insetRequestGeneration || displayId <= 0 || (!running.get() && topPx > 0)) {
+                return;
+            }
             try {
-                // Remove any existing inset source first
-                if (insetTaskToken != null) {
-                    removeInsetsSourceReflect(insetTaskToken, insetsOwnerBinder);
-                    insetTaskToken = null;
-                }
                 if (topPx <= 0) {
+                    if (insetTaskToken != null) {
+                        removeInsetsSourceReflect(insetTaskToken, insetsOwnerBinder);
+                        insetTaskToken = null;
+                    }
                     pendingInsetRetry = false;
                     return;
                 }
+
                 Object taskToken = findTopTaskTokenOnDisplay(displayId);
                 if (taskToken == null) {
-                    pendingInsetRetry = true;
+                    if (attempt + 1 < MAX_INSET_RETRIES && insetHandler != null && running.get()) {
+                        pendingInsetRetry = true;
+                        insetHandler.postDelayed(
+                                () -> attemptApplyInsetWithRetry(gen, topPx, attempt + 1),
+                                INSET_RETRY_INTERVAL_MS);
+                    } else {
+                        pendingInsetRetry = true;
+                    }
                     return;
+                }
+
+                if (insetTaskToken != null) {
+                    removeInsetsSourceReflect(insetTaskToken, insetsOwnerBinder);
+                    insetTaskToken = null;
                 }
                 addInsetsSourceReflect(taskToken, insetsOwnerBinder, new Rect(0, 0, width, topPx));
                 insetTaskToken = taskToken;
@@ -1360,84 +1827,99 @@ public final class DisplaySessionManager {
                 }
             }
 
-            // Tier 2: Android 14-16 VirtualDisplayConfig.Builder with uniqueId & setIgnoreActivitySizeRestrictions(true)
-            try {
-                Class<?> builderCls = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
-                Constructor<?> ctor = builderCls.getConstructor(String.class, int.class, int.class, int.class);
-                Object builder = ctor.newInstance(name, w, h, dpi);
-                builderCls.getMethod("setFlags", int.class).invoke(builder, flags);
-                builderCls.getMethod("setSurface", Surface.class).invoke(builder, surface);
-                if (uniqueId != null && !uniqueId.isEmpty()) {
-                    try {
-                        builderCls.getMethod("setUniqueId", String.class).invoke(builder, uniqueId);
-                    } catch (NoSuchMethodException ignored) {
-                    }
-                }
-                if (!mirrorDefaultDisplay) {
-                    // Android 16+ (API 36+): force unresizable portrait-only apps to fill arbitrary desktop Fusion windows!
-                    try {
-                        builderCls.getMethod("setIgnoreActivitySizeRestrictions", boolean.class).invoke(builder, true);
-                    } catch (NoSuchMethodException ignored) {
-                    }
-                } else {
-                    try {
-                        builderCls.getMethod("setDisplayIdToMirror", int.class).invoke(builder, 0);
-                    } catch (NoSuchMethodException ignored) {
-                    }
-                }
-                Object config = builderCls.getMethod("build").invoke(builder);
-                Class<?> vcCls = Class.forName("android.hardware.display.VirtualDisplayConfig");
-
-                // Prefer DisplayManager constructed directly with ShellAttributionContext (like X0.C0188u0.c())
-                DisplayManager dm = null;
-                if (ctx != null) {
-                    try {
-                        Constructor<DisplayManager> dmCtor = DisplayManager.class.getDeclaredConstructor(Context.class);
-                        dmCtor.setAccessible(true);
-                        dm = dmCtor.newInstance(ctx);
-                    } catch (Throwable ignored) {
-                        dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
-                    }
-                }
-                if (dm != null) {
-                    for (Method m : DisplayManager.class.getMethods()) {
-                        if ("createVirtualDisplay".equals(m.getName())
-                                && m.getParameterCount() >= 1
-                                && m.getParameterTypes()[0].equals(vcCls)) {
-                            Object[] args = new Object[m.getParameterCount()];
-                            args[0] = config;
-                            VirtualDisplay vd = (VirtualDisplay) m.invoke(dm, args);
-                            if (vd != null) return vd;
-                        }
-                    }
-                }
-
-                // Fallback 2b: DisplayManagerGlobal.createVirtualDisplay(ctx, null, config, null, null)
-                if (ctx != null) {
+            // Check DisplayInfo.flags bit 0 (`FLAG_SUPPORTS_PROTECTED_BUFFERS`) when mirroring Display 0 (`X0.C0188u0`)
+            boolean protectedBuffersOnMain = false;
+            if (mirrorDefaultDisplay) {
+                try {
                     Class<?> dmgCls = Class.forName("android.hardware.display.DisplayManagerGlobal");
                     Object dmg = dmgCls.getMethod("getInstance").invoke(null);
-                    for (Method m : dmgCls.getDeclaredMethods()) {
-                        if ("createVirtualDisplay".equals(m.getName()) && m.getParameterCount() == 5) {
-                            m.setAccessible(true);
-                            VirtualDisplay vd = (VirtualDisplay) m.invoke(dmg, ctx, null, config, null, null);
-                            if (vd != null) return vd;
-                        }
+                    Object info = dmgCls.getMethod("getDisplayInfo", int.class).invoke(dmg, 0);
+                    if (info != null) {
+                        Field flagsField = info.getClass().getDeclaredField("flags");
+                        flagsField.setAccessible(true);
+                        protectedBuffersOnMain = (flagsField.getInt(info) & 1) != 0;
                     }
+                } catch (Throwable ignored) {
                 }
-            } catch (Throwable t) {
-                System.err.println("[OpenMeld] VirtualDisplayConfig notice (" + flags + "): " + t);
             }
 
-            // Tier 3: Public DisplayManager.createVirtualDisplay
-            try {
-                if (ctx != null) {
-                    DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
-                    if (dm != null) {
-                        return dm.createVirtualDisplay(name, w, h, dpi, surface, flags);
+            // Tier 2: Android 14-16 VirtualDisplayConfig.Builder with uniqueId & setIgnoreActivitySizeRestrictions(true)
+            if (!protectedBuffersOnMain) {
+                try {
+                    Class<?> builderCls = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
+                    Constructor<?> ctor = builderCls.getConstructor(String.class, int.class, int.class, int.class);
+                    Object builder = ctor.newInstance(name, w, h, dpi);
+                    builderCls.getMethod("setFlags", int.class).invoke(builder, flags);
+                    builderCls.getMethod("setSurface", Surface.class).invoke(builder, surface);
+                    if (uniqueId != null && !uniqueId.isEmpty()) {
+                        try {
+                            builderCls.getMethod("setUniqueId", String.class).invoke(builder, uniqueId);
+                        } catch (NoSuchMethodException ignored) {
+                        }
                     }
+                    if (!mirrorDefaultDisplay) {
+                        try {
+                            builderCls.getMethod("setIgnoreActivitySizeRestrictions", boolean.class).invoke(builder, true);
+                        } catch (NoSuchMethodException ignored) {
+                        }
+                    } else {
+                        try {
+                            builderCls.getMethod("setDisplayIdToMirror", int.class).invoke(builder, 0);
+                        } catch (NoSuchMethodException ignored) {
+                        }
+                    }
+                    Object config = builderCls.getMethod("build").invoke(builder);
+                    Class<?> vcCls = Class.forName("android.hardware.display.VirtualDisplayConfig");
+
+                    DisplayManager dm = null;
+                    if (ctx != null) {
+                        try {
+                            Constructor<DisplayManager> dmCtor = DisplayManager.class.getDeclaredConstructor(Context.class);
+                            dmCtor.setAccessible(true);
+                            dm = dmCtor.newInstance(ctx);
+                        } catch (Throwable ignored) {
+                            dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+                        }
+                    }
+                    if (dm != null) {
+                        for (Method m : DisplayManager.class.getMethods()) {
+                            if ("createVirtualDisplay".equals(m.getName())
+                                    && m.getParameterCount() >= 1
+                                    && m.getParameterTypes()[0].equals(vcCls)) {
+                                Object[] args = new Object[m.getParameterCount()];
+                                args[0] = config;
+                                VirtualDisplay vd = (VirtualDisplay) m.invoke(dm, args);
+                                if (vd != null) return vd;
+                            }
+                        }
+                    }
+
+                    if (ctx != null) {
+                        Class<?> dmgCls = Class.forName("android.hardware.display.DisplayManagerGlobal");
+                        Object dmg = dmgCls.getMethod("getInstance").invoke(null);
+                        for (Method m : dmgCls.getDeclaredMethods()) {
+                            if ("createVirtualDisplay".equals(m.getName()) && m.getParameterCount() == 5) {
+                                m.setAccessible(true);
+                                VirtualDisplay vd = (VirtualDisplay) m.invoke(dmg, ctx, null, config, null, null);
+                                if (vd != null) return vd;
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    System.err.println("[OpenMeld] VirtualDisplayConfig notice (" + flags + "): " + t);
                 }
-            } catch (Throwable t) {
-                System.err.println("[OpenMeld] DisplayManager.createVirtualDisplay notice (" + flags + "): " + t);
+
+                // Tier 3: Public DisplayManager.createVirtualDisplay
+                try {
+                    if (ctx != null) {
+                        DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+                        if (dm != null) {
+                            return dm.createVirtualDisplay(name, w, h, dpi, surface, flags);
+                        }
+                    }
+                } catch (Throwable t) {
+                    System.err.println("[OpenMeld] DisplayManager.createVirtualDisplay notice (" + flags + "): " + t);
+                }
             }
             return null;
         }
@@ -1475,8 +1957,10 @@ public final class DisplaySessionManager {
             }
         }
 
-        void stop() {
+        synchronized void stop() {
             running.set(false);
+            insetRequestGeneration++;
+            pendingInsetRetry = false;
             if (insetTaskToken != null) {
                 removeInsetsSourceReflect(insetTaskToken, insetsOwnerBinder);
                 insetTaskToken = null;
@@ -1484,6 +1968,10 @@ public final class DisplaySessionManager {
             if (virtualDisplay != null) {
                 try { virtualDisplay.release(); } catch (Throwable ignored) {}
                 virtualDisplay = null;
+            }
+            if (vdmHandle != null) {
+                vdmHandle.close();
+                vdmHandle = null;
             }
             if (surfaceControlDisplay != null) {
                 try {
@@ -1502,7 +1990,7 @@ public final class DisplaySessionManager {
     }
 
     /**
-     * 1:1 port of AndroMeld `X0.Y2` & `X0.Z2`:
+     * Per-display wake & interactive DisplayGroup controller:
      * Keeps both `Display 0` and `FLAG_OWN_DISPLAY_GROUP` secondary Fusion VirtualDisplays
      * (`displayGroupId > 0`) interactive so Android's `PowerManagerService` never puts an active
      * VirtualDisplay into `mDisplayState=OFF` with a `ColorFade` touch-blocking layer or `DeviceResetEvent`.
@@ -1510,8 +1998,8 @@ public final class DisplaySessionManager {
     private static final class DisplayKeepAwakeController {
         // SCREEN_BRIGHT_WAKE_LOCK (10) | ON_AFTER_RELEASE (0x20000000) == 536870922
         private static final int DISPLAY_BRIGHT_WAKE_FLAGS = 536870922;
-        private static final int WAKE_REASON_APPLICATION = 2;
-        private static final int USER_ACTIVITY_EVENT_OTHER = 0;
+        private static final int WAKE_REASON_APPLICATION = resolveStaticInt(PowerManager.class, "WAKE_REASON_APPLICATION", 2);
+        private static final int USER_ACTIVITY_EVENT_OTHER = resolveStaticInt(PowerManager.class, "USER_ACTIVITY_EVENT_OTHER", 0);
 
         private final Context ctx;
         private final PowerManager powerManager;
@@ -1539,6 +2027,14 @@ public final class DisplaySessionManager {
             }
             this.powerManager = pm;
             this.displayManager = dm;
+        }
+
+        private static int resolveStaticInt(Class<?> cls, String fieldName, int fallback) {
+            try {
+                return cls.getField(fieldName).getInt(null);
+            } catch (Throwable ignored) {
+                return fallback;
+            }
         }
 
         private Object getIPowerManager() throws Exception {
@@ -1671,6 +2167,16 @@ public final class DisplaySessionManager {
         }
 
         boolean isDisplayInteractive(int displayId) {
+            // Also verify actual Display.getState() == STATE_ON so dozing secondary DisplayGroups wake immediately
+            if (displayManager != null) {
+                try {
+                    Display d = displayManager.getDisplay(displayId);
+                    if (d != null && d.getState() != Display.STATE_ON) {
+                        return false;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
             try {
                 Object ipm = getIPowerManager();
                 if (ipm != null) {
@@ -1686,13 +2192,6 @@ public final class DisplaySessionManager {
             }
             if (displayId == 0 && powerManager != null) {
                 try { return powerManager.isInteractive(); } catch (Throwable ignored) {}
-            }
-            if (displayManager != null) {
-                try {
-                    Display d = displayManager.getDisplay(displayId);
-                    if (d != null) return d.getState() != Display.STATE_OFF;
-                } catch (Throwable ignored) {
-                }
             }
             return true;
         }

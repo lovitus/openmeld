@@ -12,6 +12,8 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public final class HelperWire {
     public static final short WIRE_MAGIC = 0x4F4D;
@@ -26,6 +28,11 @@ public final class HelperWire {
     private static final List<MessageListener> LISTENERS = new CopyOnWriteArrayList<>();
     private static volatile DataOutputStream activeOut = null;
     private static final Object WRITE_LOCK = new Object();
+    private static final ExecutorService WRITE_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "OpenMeld-HelperWrite");
+        t.setDaemon(true);
+        return t;
+    });
     private static volatile boolean loopStarted = false;
 
     public static void addListener(MessageListener l) {
@@ -70,7 +77,7 @@ public final class HelperWire {
                         if (magic != WIRE_MAGIC) break;
                         byte ftype = in.readByte();
                         int len = in.readInt();
-                        if (len < 0 || len > 16 * 1024 * 1024) break;
+                        if (len < 0 || len > 32 * 1024 * 1024) break;
                         byte[] buf = new byte[len];
                         if (len > 0) in.readFully(buf);
                         if (ftype == FRAME_CONTROL_JSON) {
@@ -93,6 +100,7 @@ public final class HelperWire {
     }
 
     public static void sendJson(JSONObject obj) {
+        if (obj == null) return;
         byte[] bytes = obj.toString().getBytes(StandardCharsets.UTF_8);
         sendRaw(FRAME_CONTROL_JSON, bytes);
     }
@@ -116,22 +124,44 @@ public final class HelperWire {
         sendRaw(FRAME_WIDGET_FRAME, bb.array());
     }
 
-    public static void sendRaw(byte type, byte[] payload) {
+    public static void sendRaw(final byte type, final byte[] payload) {
+        final byte[] data = (payload != null) ? payload : new byte[0];
+        if (Looper.isMainThreadSafe()) {
+            WRITE_EXECUTOR.execute(() -> writeFrameBlocking(type, data));
+        } else {
+            // Even from background threads, serialize through WRITE_EXECUTOR to guarantee strict FIFO order
+            WRITE_EXECUTOR.execute(() -> writeFrameBlocking(type, data));
+        }
+    }
+
+    private static void writeFrameBlocking(byte type, byte[] payload) {
         DataOutputStream out = activeOut;
         if (out == null) return;
-        Thread ioThread = new Thread(() -> {
-            synchronized (WRITE_LOCK) {
-                try {
-                    out.writeShort(WIRE_MAGIC);
-                    out.writeByte(type);
-                    out.writeInt(payload.length);
-                    if (payload.length > 0) out.write(payload);
-                    out.flush();
-                } catch (IOException e) {
+        synchronized (WRITE_LOCK) {
+            try {
+                out.writeShort(WIRE_MAGIC);
+                out.writeByte(type);
+                out.writeInt(payload.length);
+                if (payload.length > 0) {
+                    out.write(payload);
+                }
+                out.flush();
+            } catch (IOException e) {
+                if (activeOut == out) {
                     activeOut = null;
                 }
             }
-        });
-        ioThread.start();
+        }
+    }
+
+    private static final class Looper {
+        static boolean isMainThreadSafe() {
+            try {
+                android.os.Looper main = android.os.Looper.getMainLooper();
+                return main != null && main.getThread() == Thread.currentThread();
+            } catch (Throwable ignored) {
+                return true;
+            }
+        }
     }
 }

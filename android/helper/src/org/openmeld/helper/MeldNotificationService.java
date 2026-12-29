@@ -139,6 +139,17 @@ public final class MeldNotificationService extends NotificationListenerService i
             String key = msg.optString("key", "");
             int idx = msg.optInt("action_index", -1);
             triggerAction(key, idx);
+        } else if ("notification_dismiss".equals(type)) {
+            String key = msg.optString("key", "");
+            if (!key.isEmpty()) {
+                try { cancelNotification(key); } catch (Throwable ignored) {}
+            }
+        } else if ("notification_snooze".equals(type)) {
+            String key = msg.optString("key", "");
+            long dur = msg.optLong("duration_ms", 900_000L);
+            if (!key.isEmpty() && dur > 0) {
+                try { snoozeNotification(key, dur); } catch (Throwable ignored) {}
+            }
         }
     }
 

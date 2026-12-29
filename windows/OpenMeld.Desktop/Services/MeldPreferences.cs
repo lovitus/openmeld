@@ -29,6 +29,10 @@ public sealed class MeldPreferencesData
     public bool AudioHeadphoneYield { get; set; } = true;
     public bool FusionOpenLinksOnPc { get; set; } = true;
     public bool CallRecordingConsentAccepted { get; set; } = false;
+    public bool ClipboardAutoSync { get; set; } = true;
+    public List<string> MutedNotificationPackages { get; set; } = new();
+    public Dictionary<string, string> NavigationShortcuts { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, GameControlsProfile> GameControlProfiles { get; set; } = new(StringComparer.Ordinal);
 }
 
 /// <summary>
@@ -369,5 +373,108 @@ public sealed class MeldPreferences
     {
         get { lock (_gate) return _data.CallRecordingConsentAccepted; }
         set { lock (_gate) _data.CallRecordingConsentAccepted = value; Save(); }
+    }
+
+    public bool ClipboardAutoSync
+    {
+        get { lock (_gate) return _data.ClipboardAutoSync; }
+        set { lock (_gate) _data.ClipboardAutoSync = value; Save(); }
+    }
+
+    public IReadOnlyList<string> MutedNotificationPackages
+    {
+        get { lock (_gate) return _data.MutedNotificationPackages.ToArray(); }
+    }
+
+    public bool IsNotificationPackageMuted(string? packageName)
+    {
+        if (string.IsNullOrWhiteSpace(packageName)) return false;
+        lock (_gate)
+        {
+            return _data.MutedNotificationPackages.Contains(packageName, StringComparer.Ordinal);
+        }
+    }
+
+    public bool ToggleNotificationPackageMuted(string? packageName)
+    {
+        if (string.IsNullOrWhiteSpace(packageName)) return false;
+        bool nowMuted;
+        lock (_gate)
+        {
+            int idx = _data.MutedNotificationPackages.FindIndex(p => string.Equals(p, packageName, StringComparison.Ordinal));
+            if (idx >= 0)
+            {
+                _data.MutedNotificationPackages.RemoveAt(idx);
+                nowMuted = false;
+            }
+            else
+            {
+                _data.MutedNotificationPackages.Add(packageName);
+                nowMuted = true;
+            }
+        }
+        Save();
+        return nowMuted;
+    }
+
+    public string? GetNavigationShortcutRaw(NavigationAction action)
+    {
+        lock (_gate)
+        {
+            return _data.NavigationShortcuts.TryGetValue(action.ToString(), out string? v) ? v : null;
+        }
+    }
+
+    public void SetNavigationShortcutRaw(NavigationAction action, string? encoded)
+    {
+        lock (_gate)
+        {
+            string key = action.ToString();
+            if (string.IsNullOrWhiteSpace(encoded))
+            {
+                _data.NavigationShortcuts.Remove(key);
+            }
+            else
+            {
+                _data.NavigationShortcuts[key] = encoded;
+            }
+        }
+        Save();
+    }
+
+    public GameControlsProfile GetGameControlsProfile(string appKey)
+    {
+        lock (_gate)
+        {
+            if (!string.IsNullOrWhiteSpace(appKey) && _data.GameControlProfiles.TryGetValue(appKey, out var existing))
+            {
+                return new GameControlsProfile
+                {
+                    Enabled = existing.Enabled,
+                    WasdStickEnabled = existing.WasdStickEnabled,
+                    StickCenterX = existing.StickCenterX,
+                    StickCenterY = existing.StickCenterY,
+                    StickRadiusNorm = existing.StickRadiusNorm,
+                    TapKeys = existing.TapKeys.Select(t => new GameTapKeyBinding
+                    {
+                        Key = t.Key,
+                        Label = t.Label,
+                        NormX = t.NormX,
+                        NormY = t.NormY
+                    }).ToList()
+                };
+            }
+        }
+        return new GameControlsProfile();
+    }
+
+    public void SetGameControlsProfile(string appKey, GameControlsProfile profile)
+    {
+        if (string.IsNullOrWhiteSpace(appKey)) return;
+        lock (_gate)
+        {
+            _data.GameControlProfiles[appKey] = profile;
+        }
+        Save();
     }
 }

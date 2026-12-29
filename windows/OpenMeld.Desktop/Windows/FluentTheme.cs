@@ -45,7 +45,35 @@ public enum FluentIconKind
     Minimize,
     Maximize,
     Restore,
-    Close
+    Close,
+    Clipboard,
+    PeelWindow,
+    BotMcp,
+    Gamepad,
+    AppsGrid,
+    Play,
+    Pause,
+    SkipPrev,
+    SkipNext,
+    Mic,
+    MicOff,
+    CallHangup,
+    Person,
+    Shield,
+    CheckCircle,
+    AlertTriangle,
+    MusicNote,
+    Bell,
+    BellOff,
+    ClockSnooze,
+    History,
+    HardDrive,
+    Eject,
+    Send,
+    LinkExternal,
+    ChevronDown,
+    ChevronRight,
+    Sliders
 }
 
 /// <summary>
@@ -222,7 +250,7 @@ public static class FluentTheme
         </Setter>
     </Style>
 
-    <!-- Fluent Titlebar Capsule Button (1:1 AndroMeld TitlebarCapsule) -->
+    <!-- FluentTitlebarCapsule -->
     <Style x:Key="FluentCapsuleButton" TargetType="{x:Type Button}">
         <Setter Property="Foreground" Value="#F1F5F9"/>
         <Setter Property="Background" Value="#1FFFFFFF"/>
@@ -779,6 +807,82 @@ public static class FluentTheme
             </Setter.Value>
         </Setter>
     </Style>
+
+    <!-- Dark Fluent Expander -->
+    <Style TargetType="{x:Type Expander}">
+        <Setter Property="Foreground" Value="#F5F7FA"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type Expander}">
+                    <StackPanel>
+                        <ToggleButton x:Name="ExpanderHeader"
+                                      IsChecked="{Binding IsExpanded, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                      OverridesDefaultStyle="True"
+                                      Cursor="Hand">
+                            <ToggleButton.Template>
+                                <ControlTemplate TargetType="{x:Type ToggleButton}">
+                                    <Border x:Name="HdrBd"
+                                            CornerRadius="8"
+                                            Background="#172033"
+                                            BorderBrush="#2C94A3B8"
+                                            BorderThickness="1"
+                                            Padding="10,6"
+                                            Margin="0,0,0,5">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <ContentPresenter Grid.Column="0" VerticalAlignment="Center"/>
+                                            <Path x:Name="Arrow"
+                                                  Grid.Column="1"
+                                                  Data="M 1,3 L 5,7 L 9,3"
+                                                  Stroke="#94A3B8"
+                                                  StrokeThickness="1.6"
+                                                  StrokeStartLineCap="Round"
+                                                  StrokeEndLineCap="Round"
+                                                  StrokeLineJoin="Round"
+                                                  VerticalAlignment="Center"
+                                                  Margin="8,0,2,0"
+                                                  RenderTransformOrigin="0.5,0.5">
+                                                <Path.RenderTransform>
+                                                    <RotateTransform Angle="-90"/>
+                                                </Path.RenderTransform>
+                                            </Path>
+                                        </Grid>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="HdrBd" Property="Background" Value="#1E2B44"/>
+                                        </Trigger>
+                                        <Trigger Property="IsChecked" Value="True">
+                                            <Setter TargetName="Arrow" Property="RenderTransform">
+                                                <Setter.Value>
+                                                    <RotateTransform Angle="0"/>
+                                                </Setter.Value>
+                                            </Setter>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </ToggleButton.Template>
+                            <ContentPresenter ContentSource="Header"/>
+                        </ToggleButton>
+                        <ContentPresenter x:Name="ExpandSite"
+                                          ContentSource="Content"
+                                          Visibility="Collapsed"
+                                          Margin="0,0,0,4"/>
+                    </StackPanel>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsExpanded" Value="True">
+                            <Setter TargetName="ExpandSite" Property="Visibility" Value="Visible"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
 </ResourceDictionary>
 """;
 
@@ -1010,6 +1114,90 @@ public static class FluentTheme
             FluentIconKind.Restore => (
                 "M 3.2,5.4 L 10.6,5.4 L 10.6,12.8 L 3.2,12.8 Z M 5.4,5.4 L 5.4,3.2 L 12.8,3.2 L 12.8,10.6 L 10.6,10.6",
                 false, 1.2),
+            FluentIconKind.Clipboard => (
+                "M 5.5,2.2 L 10.5,2.2 L 10.5,4.0 L 5.5,4.0 Z M 5.5,3.1 L 3.6,3.1 C 3.0,3.1 2.6,3.5 2.6,4.1 L 2.6,13.2 C 2.6,13.8 3.0,14.2 3.6,14.2 L 12.4,14.2 C 13.0,14.2 13.4,13.8 13.4,13.2 L 13.4,4.1 C 13.4,3.5 13.0,3.1 12.4,3.1 L 10.5,3.1",
+                false, 1.4),
+            FluentIconKind.PeelWindow => (
+                "M 2.4,4.4 L 2.4,13.4 L 11.4,13.4 L 11.4,9.6 M 7.2,2.4 L 13.6,2.4 L 13.6,8.8 M 13.4,2.6 L 6.6,9.4",
+                false, 1.5),
+            FluentIconKind.BotMcp => (
+                "M 8,1.8 L 8,3.8 M 3.2,5.0 C 3.2,4.3 3.8,3.8 4.5,3.8 L 11.5,3.8 C 12.2,3.8 12.8,4.3 12.8,5.0 L 12.8,11.8 C 12.8,12.5 12.2,13.0 11.5,13.0 L 4.5,13.0 C 3.8,13.0 3.2,12.5 3.2,11.8 Z M 5.8,7.4 L 5.8,8.4 M 10.2,7.4 L 10.2,8.4 M 5.8,10.6 L 10.2,10.6",
+                false, 1.4),
+            FluentIconKind.Gamepad => (
+                "M 3.2,5.2 L 12.8,5.2 C 13.8,5.2 14.4,6.2 14.2,7.4 L 13.6,11.4 C 13.4,12.4 12.4,12.8 11.6,12.0 L 10.0,10.4 L 6.0,10.4 L 4.4,12.0 C 3.6,12.8 2.6,12.4 2.4,11.4 L 1.8,7.4 C 1.6,6.2 2.2,5.2 3.2,5.2 Z M 5.2,6.8 L 5.2,9.2 M 4.0,8.0 L 6.4,8.0 M 10.6,7.4 L 10.7,7.4 M 12.0,8.6 L 12.1,8.6",
+                false, 1.35),
+            FluentIconKind.AppsGrid => (
+                "M 2.6,2.6 L 6.8,2.6 L 6.8,6.8 L 2.6,6.8 Z M 9.2,2.6 L 13.4,2.6 L 13.4,6.8 L 9.2,6.8 Z M 2.6,9.2 L 6.8,9.2 L 6.8,13.4 L 2.6,13.4 Z M 9.2,9.2 L 13.4,9.2 L 13.4,13.4 L 9.2,13.4 Z",
+                false, 1.35),
+            FluentIconKind.Play => (
+                "M 4.5,2.8 L 13.2,8.0 L 4.5,13.2 Z",
+                true, 0),
+            FluentIconKind.Pause => (
+                "M 4.2,3.0 L 6.8,3.0 L 6.8,13.0 L 4.2,13.0 Z M 9.2,3.0 L 11.8,3.0 L 11.8,13.0 L 9.2,13.0 Z",
+                true, 0),
+            FluentIconKind.SkipPrev => (
+                "M 3.2,3.2 L 4.8,3.2 L 4.8,12.8 L 3.2,12.8 Z M 12.8,3.2 L 5.8,8.0 L 12.8,12.8 Z",
+                true, 0),
+            FluentIconKind.SkipNext => (
+                "M 11.2,3.2 L 12.8,3.2 L 12.8,12.8 L 11.2,12.8 Z M 3.2,3.2 L 10.2,8.0 L 3.2,12.8 Z",
+                true, 0),
+            FluentIconKind.Mic => (
+                "M 8,2.0 C 6.6,2.0 5.6,3.0 5.6,4.4 L 5.6,8.0 C 5.6,9.4 6.6,10.4 8,10.4 C 9.4,10.4 10.4,9.4 10.4,8.0 L 10.4,4.4 C 10.4,3.0 9.4,2.0 8,2.0 Z M 3.6,7.8 A 4.4,4.4 0 0 0 12.4,7.8 M 8,12.2 L 8,14.2 M 5.6,14.2 L 10.4,14.2",
+                false, 1.4),
+            FluentIconKind.MicOff => (
+                "M 2.4,2.4 L 13.6,13.6 M 5.6,5.6 L 5.6,8.0 C 5.6,9.4 6.6,10.4 8,10.4 C 8.7,10.4 9.3,10.1 9.7,9.7 M 10.4,7.2 L 10.4,4.4 C 10.4,3.0 9.4,2.0 8,2.0 C 7.2,2.0 6.5,2.4 6.1,3.0 M 3.6,7.8 A 4.4,4.4 0 0 0 11.2,10.8 M 8,12.2 L 8,14.2",
+                false, 1.4),
+            FluentIconKind.CallHangup => (
+                "M 1.8,9.6 C 4.8,6.2 11.2,6.2 14.2,9.6 L 12.8,11.6 L 10.4,10.4 L 10.0,8.6 C 8.8,8.2 7.2,8.2 6.0,8.6 L 5.6,10.4 L 3.2,11.6 Z",
+                false, 1.4),
+            FluentIconKind.Person => (
+                "M 8,2.6 A 2.6,2.6 0 1 1 7.99,2.6 M 3.2,13.6 C 3.2,10.8 5.2,9.2 8,9.2 C 10.8,9.2 12.8,10.8 12.8,13.6",
+                false, 1.45),
+            FluentIconKind.Shield => (
+                "M 8,1.8 L 13.2,3.8 L 13.2,8.0 C 13.2,11.2 11.0,13.4 8,14.4 C 5.0,13.4 2.8,11.2 2.8,8.0 L 2.8,3.8 Z",
+                false, 1.4),
+            FluentIconKind.CheckCircle => (
+                "M 8,2.0 A 6.0,6.0 0 1 1 7.99,2.0 M 5.2,8.2 L 7.2,10.2 L 11.0,6.0",
+                false, 1.45),
+            FluentIconKind.AlertTriangle => (
+                "M 8,2.2 L 14.2,13.2 L 1.8,13.2 Z M 8,6.4 L 8,9.4 M 8,11.4 L 8.05,11.4",
+                false, 1.4),
+            FluentIconKind.MusicNote => (
+                "M 6.2,11.8 L 6.2,3.8 L 12.8,2.4 L 12.8,10.4 M 4.6,10.4 A 1.6,1.6 0 1 1 4.59,10.4 M 11.2,9.0 A 1.6,1.6 0 1 1 11.19,9.0",
+                false, 1.4),
+            FluentIconKind.Bell => (
+                "M 8,2.2 C 5.6,2.2 4.2,3.8 4.2,6.4 L 4.2,9.8 L 2.8,11.4 L 13.2,11.4 L 11.8,9.8 L 11.8,6.4 C 11.8,3.8 10.4,2.2 8,2.2 Z M 6.6,12.8 C 7.0,13.6 9.0,13.6 9.4,12.8",
+                false, 1.4),
+            FluentIconKind.BellOff => (
+                "M 2.4,2.4 L 13.6,13.6 M 5.2,3.4 C 5.9,2.6 6.8,2.2 8,2.2 C 10.4,2.2 11.8,3.8 11.8,6.4 L 11.8,9.2 M 4.2,6.4 L 4.2,9.8 L 2.8,11.4 L 11.4,11.4 M 6.6,12.8 C 7.0,13.6 9.0,13.6 9.4,12.8",
+                false, 1.4),
+            FluentIconKind.ClockSnooze => (
+                "M 8,2.2 A 5.8,5.8 0 1 1 7.99,2.2 M 8,5.0 L 8,8.2 L 10.4,9.6",
+                false, 1.4),
+            FluentIconKind.History => (
+                "M 3.0,5.2 A 5.6,5.6 0 1 1 2.6,8.8 M 2.6,2.6 L 2.6,5.6 L 5.6,5.6 M 8,5.2 L 8,8.2 L 10.4,9.6",
+                false, 1.4),
+            FluentIconKind.HardDrive => (
+                "M 2.2,4.4 L 13.8,4.4 L 13.8,11.6 L 2.2,11.6 Z M 2.2,8.4 L 13.8,8.4 M 11.2,10.0 L 11.4,10.0",
+                false, 1.4),
+            FluentIconKind.Eject => (
+                "M 8,3.2 L 13.0,9.4 L 3.0,9.4 Z M 3.2,12.2 L 12.8,12.2",
+                false, 1.45),
+            FluentIconKind.Send => (
+                "M 2.2,7.6 L 13.8,2.4 L 10.2,13.8 L 7.6,9.2 Z M 13.6,2.6 L 7.6,9.2",
+                false, 1.35),
+            FluentIconKind.LinkExternal => (
+                "M 6.4,3.4 L 3.2,3.4 L 3.2,12.8 L 12.6,12.8 L 12.6,9.6 M 8.8,2.4 L 13.6,2.4 L 13.6,7.2 M 13.4,2.6 L 7.4,8.6",
+                false, 1.4),
+            FluentIconKind.ChevronDown => (
+                "M 3.4,5.8 L 8.0,10.4 L 12.6,5.8",
+                false, 1.6),
+            FluentIconKind.ChevronRight => (
+                "M 5.8,3.4 L 10.4,8.0 L 5.8,12.6",
+                false, 1.6),
+            FluentIconKind.Sliders => (
+                "M 2.4,4.4 L 13.6,4.4 M 2.4,8.0 L 13.6,8.0 M 2.4,11.6 L 13.6,11.6 M 5.8,3.0 L 5.8,5.8 M 10.6,6.6 L 10.6,9.4 M 7.2,10.2 L 7.2,13.0",
+                false, 1.4),
             _ => ( // Close
                 "M 3.6,3.6 L 12.4,12.4 M 12.4,3.6 L 3.6,12.4",
                 false, 1.35)

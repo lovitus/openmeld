@@ -14,7 +14,7 @@ using OpenMeld.Desktop.Services;
 namespace OpenMeld.Desktop.Windows;
 
 /// <summary>
-/// Standalone 720 x 560 AndroMeld-parity PackageWindow opened on .apk/.apks/.apkm/.xapk drop or --inspect-apk CLI arg.
+/// Standalone 720 x 560 PackageWindow opened on .apk/.apks/.apkm/.xapk drop or --inspect-apk CLI arg.
 /// Displays app icon, 16 KB ELF page-alignment compatibility badge, native ABIs, permissions, SHA-256 signer,
 /// device selector, and 1-click streaming install -> "立即打开".
 /// </summary>
@@ -79,11 +79,8 @@ public sealed class PackageWindow : Window
 
         _actionBtn = new Button
         {
-            Content = "⬇ 安装到手机",
-            Foreground = Brushes.White,
-            Background = AccentBlue,
-            BorderThickness = new Thickness(0),
-            FontWeight = FontWeights.SemiBold,
+            Style = FluentTheme.TryGetStyle("FluentPrimaryButton"),
+            Content = "安装到手机",
             FontSize = 13.5,
             Padding = new Thickness(20, 8, 20, 8),
             Cursor = Cursors.Hand,
@@ -126,10 +123,16 @@ public sealed class PackageWindow : Window
                 && e.Data.GetData(DataFormats.FileDrop) is string[] dropped
                 && dropped.Length > 0)
             {
-                string ext = Path.GetExtension(dropped[0]).ToLowerInvariant();
-                if (ext is ".apk" or ".apks" or ".apkm" or ".xapk")
+                var pkgs = dropped
+                    .Where(f => Path.GetExtension(f).ToLowerInvariant() is ".apk" or ".apks" or ".apkm" or ".xapk")
+                    .ToArray();
+                if (pkgs.Length > 1)
                 {
-                    Open(dropped[0], SelectedDeviceSerial);
+                    PackageBatchWindow.Open(pkgs, SelectedDeviceSerial);
+                }
+                else if (pkgs.Length == 1)
+                {
+                    Open(pkgs[0], SelectedDeviceSerial);
                 }
             }
         };
@@ -206,7 +209,7 @@ public sealed class PackageWindow : Window
         _bodyHost.Children.Clear();
         _bodyHost.Children.Add(new TextBlock
         {
-            Text = "⏳ 正在解析 AndroidManifest、ELF 16 KB 页对齐与证书签名...",
+            Text = "正在解析 AndroidManifest、ELF 16 KB 页对齐与证书签名...",
             Foreground = TextSecondary,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
@@ -285,13 +288,7 @@ public sealed class PackageWindow : Window
                 BorderBrush = AccentBlue,
                 BorderThickness = new Thickness(1),
                 Margin = new Thickness(0, 0, 16, 0),
-                Child = new TextBlock
-                {
-                    Text = "📦",
-                    FontSize = 36,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                }
+                Child = FluentTheme.Icon(FluentIconKind.Package, 34.0, AccentBlue)
             };
         }
         DockPanel.SetDock(iconView, Dock.Left);
@@ -319,15 +316,15 @@ public sealed class PackageWindow : Window
         badgeRow.Children.Add(MakeBadge($"{fi.Length / (1024.0 * 1024.0):F2} MB", new SolidColorBrush(Color.FromRgb(71, 85, 105))));
         if (supports16Kb == null)
         {
-            badgeRow.Children.Add(MakeBadge("✅ 纯 DEX (兼容 16 KB 页)", SuccessGreen));
+            badgeRow.Children.Add(MakeBadge("纯 DEX (兼容 16 KB 页)", SuccessGreen));
         }
         else if (supports16Kb == true)
         {
-            badgeRow.Children.Add(MakeBadge("✅ 支持 16 KB 页对齐", SuccessGreen));
+            badgeRow.Children.Add(MakeBadge("支持 16 KB 页对齐", SuccessGreen));
         }
         else
         {
-            badgeRow.Children.Add(MakeBadge("⚠️ 4 KB 页对齐 (.so 未对齐 16 KB)", new SolidColorBrush(Color.FromRgb(217, 119, 6))));
+            badgeRow.Children.Add(MakeBadge("4 KB 页对齐 (.so 未对齐 16 KB)", new SolidColorBrush(Color.FromRgb(217, 119, 6))));
         }
         if (elfProbe.SplitCount > 1)
         {
@@ -350,7 +347,7 @@ public sealed class PackageWindow : Window
         panelsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
 
         // Left Card: Permissions
-        var permCard = MakeSectionCard("🔐 声明权限列表");
+        var permCard = MakeSectionCard("声明权限列表");
         var permStack = new StackPanel();
         if (data?["permissions"] is JsonArray perms && perms.Count > 0)
         {
@@ -383,7 +380,7 @@ public sealed class PackageWindow : Window
         panelsGrid.Children.Add(permCard.Card);
 
         // Right Card: ABIs, SDK & SHA-256 Signer
-        var detailCard = MakeSectionCard("🧬 架构兼容性与证书签名");
+        var detailCard = MakeSectionCard("架构兼容性与证书签名");
         var detailStack = new StackPanel();
         AddKvRow(detailStack, "容器格式", fmt);
         AddKvRow(detailStack, "文件大小", $"{fi.Length:N0} 字节 ({fi.Length / (1024.0 * 1024.0):F2} MB)");
@@ -421,14 +418,10 @@ public sealed class PackageWindow : Window
 
         var copySigBtn = new Button
         {
-            Content = "📋 复制 SHA-256 签名",
+            Content = FluentTheme.IconLabel(FluentIconKind.Copy, "复制 SHA-256 签名", 12.0, TextPrimary, 5.0, 11.5),
             HorizontalAlignment = HorizontalAlignment.Left,
             Margin = new Thickness(0, 6, 0, 0),
             Padding = new Thickness(10, 4, 10, 4),
-            FontSize = 11.5,
-            Foreground = TextPrimary,
-            Background = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)),
-            BorderBrush = BorderSubtle,
             Cursor = Cursors.Hand
         };
         copySigBtn.Click += (_, _) =>
@@ -465,7 +458,7 @@ public sealed class PackageWindow : Window
         }
         if (string.IsNullOrEmpty(serial))
         {
-            _statusLabel.Text = "❌ 未检测到可用 Android 设备";
+            _statusLabel.Text = "未检测到可用 Android 设备";
             return;
         }
 
@@ -478,7 +471,7 @@ public sealed class PackageWindow : Window
         if (_isInstalling) return;
         _isInstalling = true;
         _actionBtn.IsEnabled = false;
-        _actionBtn.Content = "⏳ 正在流式安装...";
+        _actionBtn.Content = "正在流式安装...";
         _statusLabel.Text = "正在通过 ADB Session 流式写入分包与 OBB...";
 
         var res = await Task.Run(() => MeldClientController.Instance.InstallPackage(serial, _packagePath));
@@ -490,15 +483,15 @@ public sealed class PackageWindow : Window
             _isInstalled = true;
             _actionBtn.IsEnabled = true;
             _actionBtn.Background = SuccessGreen;
-            _actionBtn.Content = "🚀 立即打开";
-            _statusLabel.Text = "✅ 安装完成！点击「立即打开」直接在桌面窗口运行";
+            _actionBtn.Content = "立即打开";
+            _statusLabel.Text = "安装完成！点击「立即打开」直接在桌面窗口运行";
             MeldClientController.Instance.SendControl(serial, new { type = "list_apps_request", include_icons = true });
         }
         else
         {
             _actionBtn.IsEnabled = true;
-            _actionBtn.Content = "🔄 重试安装";
-            _statusLabel.Text = $"❌ 安装失败：{res?["error"]}";
+            _actionBtn.Content = "重试安装";
+            _statusLabel.Text = $"安装失败：{res?["error"]}";
         }
     }
 

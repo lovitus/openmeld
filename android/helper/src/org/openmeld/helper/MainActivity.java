@@ -45,7 +45,7 @@ public final class MainActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("OpenMeld Continuity Helper v0.3.0");
+        title.setText("OpenMeld Continuity Helper v0.4.0");
         title.setTextSize(22f);
         root.addView(title);
 

@@ -3,8 +3,11 @@ typedef LONG NTSTATUS;
 #include <cfapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <atomic>
 #include <cstddef>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <sstream>
 #include <mutex>
@@ -16,8 +19,35 @@ typedef LONG NTSTATUS;
 #ifndef STATUS_UNSUCCESSFUL
 #define STATUS_UNSUCCESSFUL ((NTSTATUS)0xC0000001L)
 #endif
+#ifndef STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE
+#define STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE ((NTSTATUS)0xC000CF11L)
+#endif
+#ifndef STATUS_CLOUD_FILE_UNSUCCESSFUL
+#define STATUS_CLOUD_FILE_UNSUCCESSFUL ((NTSTATUS)0xC000CF12L)
+#endif
+#ifndef FILE_ATTRIBUTE_PINNED
+#define FILE_ATTRIBUTE_PINNED 0x00080000
+#endif
+#ifndef FILE_ATTRIBUTE_UNPINNED
+#define FILE_ATTRIBUTE_UNPINNED 0x00100000
+#endif
+#ifndef FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+#define FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS 0x00400000
+#endif
+#ifndef FIND_FIRST_EX_ON_DISK_ENTRIES_ONLY
+#define FIND_FIRST_EX_ON_DISK_ENTRIES_ONLY 0x00000004
+#endif
+#ifndef ERROR_CLOUD_FILE_METADATA_CORRUPT
+#define ERROR_CLOUD_FILE_METADATA_CORRUPT 363L
+#endif
 
 namespace {
+
+static constexpr uint32_t kHydrationChunkBytes = 1048576u; // 1 MiB (1:1 HydrationStream.ChunkSize)
+
+struct ActiveFetchCancelToken {
+    std::atomic<bool> cancelled{ false };
+};
 
 struct CloudMountContext {
     std::wstring deviceId;
@@ -26,8 +56,21 @@ struct CloudMountContext {
     std::wstring clsidStr;
     CF_CONNECTION_KEY connectionKey{};
     bool cfConnected = false;
+    std::atomic<bool> unmounting{ false };
     OmFetchRangeCallback fetchDataCb = nullptr;
     OmFetchDirEntriesCallback fetchDirCb = nullptr;
+
+    std::mutex fetchesMtx;
+    std::unordered_map<LONGLONG, std::vector<std::shared_ptr<ActiveFetchCancelToken>>> activeFetches;
+
+    void CancelAllFetches() {
+        std::lock_guard<std::mutex> lk(fetchesMtx);
+        for (auto& kv : activeFetches) {
+            for (auto& tok : kv.second) {
+                if (tok) tok->cancelled.store(true);
+            }
+        }
+    }
 };
 
 static std::mutex g_mountsMtx;
@@ -118,7 +161,7 @@ std::wstring EnsureExtendedLengthPath(const std::wstring& path) {
 }
 
 // Safely removes any stale/orphaned Cloud Files reparse placeholders from a previous crashed session
-// using DELETE | SYNCHRONIZE + FILE_FLAG_OPEN_REPARSE_POINT (1:1 AndroMeld Placeholders.DeleteCorrupt).
+// using DELETE | SYNCHRONIZE + FILE_FLAG_OPEN_REPARSE_POINT (corrupt placeholder self-healing).
 void DeleteRawReparseItem(const std::wstring& path) {
     std::wstring ext = EnsureExtendedLengthPath(path);
     SetFileAttributesW(ext.c_str(), FILE_ATTRIBUTE_NORMAL);
@@ -221,7 +264,7 @@ void CompleteTransferPlaceholders(
 }
 
 // Triggered automatically by Windows Explorer whenever the user opens ANY unpopulated directory (e.g. DCIM, Camera, Download)!
-// 1:1 AndroMeld SyncRoot.TransferPlaceholders parity: transfers 1 placeholder per CfExecute call with RequestKey
+// 1:1 SyncRoot.TransferPlaceholders parity: transfers 1 placeholder per CfExecute call with RequestKey
 // so NTFS inserts each entry natively via its own volume $UpCase B-tree without ever corrupting $I30 metadata!
 void CALLBACK OnCfFetchPlaceholders(
     const CF_CALLBACK_INFO* callbackInfo,
@@ -360,21 +403,52 @@ void CALLBACK OnCfFetchData(
 {
     if (!callbackInfo || !callbackParameters) return;
     auto* ctx = reinterpret_cast<CloudMountContext*>(callbackInfo->CallbackContext);
-    if (!ctx || !ctx->fetchDataCb) return;
+    if (!ctx || !ctx->fetchDataCb || ctx->unmounting.load()) return;
+
+    LONGLONG transferKeyId = callbackInfo->TransferKey.QuadPart;
+    auto cancelToken = std::make_shared<ActiveFetchCancelToken>();
+    {
+        std::lock_guard<std::mutex> lk(ctx->fetchesMtx);
+        ctx->activeFetches[transferKeyId].push_back(cancelToken);
+    }
+
+    struct FetchTokenScope {
+        CloudMountContext* ctx;
+        LONGLONG key;
+        std::shared_ptr<ActiveFetchCancelToken> token;
+        ~FetchTokenScope() {
+            std::lock_guard<std::mutex> lk(ctx->fetchesMtx);
+            auto it = ctx->activeFetches.find(key);
+            if (it != ctx->activeFetches.end()) {
+                auto& vec = it->second;
+                vec.erase(std::remove(vec.begin(), vec.end(), token), vec.end());
+                if (vec.empty()) {
+                    ctx->activeFetches.erase(it);
+                }
+            }
+        }
+    } tokenGuard{ ctx, transferKeyId, cancelToken };
 
     std::wstring relPath = ExtractRelativePathFromCallback(ctx, callbackInfo);
     uint64_t reqOffset = static_cast<uint64_t>(callbackParameters->FetchData.RequiredFileOffset.QuadPart);
     uint64_t reqLen = static_cast<uint64_t>(callbackParameters->FetchData.RequiredLength.QuadPart);
 
-    const uint32_t chunkCap = 256 * 1024;
-    std::vector<uint8_t> chunk(chunkCap);
+    std::vector<uint8_t> chunk(kHydrationChunkBytes);
     uint64_t curOffset = reqOffset;
     uint64_t remaining = reqLen;
 
     while (remaining > 0) {
-        uint32_t ask = static_cast<uint32_t>(remaining > chunkCap ? chunkCap : remaining);
+        if (cancelToken->cancelled.load() || ctx->unmounting.load()) {
+            return;
+        }
+
+        uint32_t ask = static_cast<uint32_t>(remaining > kHydrationChunkBytes ? kHydrationChunkBytes : remaining);
         uint32_t actualRead = 0;
         int rc = ctx->fetchDataCb(relPath.c_str(), curOffset, ask, chunk.data(), &actualRead);
+
+        if (cancelToken->cancelled.load() || ctx->unmounting.load()) {
+            return;
+        }
 
         CF_OPERATION_INFO opInfo{};
         opInfo.StructSize = sizeof(opInfo);
@@ -386,8 +460,9 @@ void CALLBACK OnCfFetchData(
         CF_OPERATION_PARAMETERS opParams{};
         opParams.ParamSize = static_cast<ULONG>(
             offsetof(CF_OPERATION_PARAMETERS, TransferData) + sizeof(opParams.TransferData));
-        if (rc != 0 || (actualRead == 0 && ask > 0)) {
-            opParams.TransferData.CompletionStatus = STATUS_UNSUCCESSFUL;
+        if (rc != 0 || (actualRead == 0 && ask > 0) || actualRead > remaining) {
+            opParams.TransferData.CompletionStatus = STATUS_CLOUD_FILE_UNSUCCESSFUL;
+            opParams.TransferData.Buffer = nullptr;
             opParams.TransferData.Offset.QuadPart = static_cast<LONGLONG>(curOffset);
             opParams.TransferData.Length.QuadPart = static_cast<LONGLONG>(remaining);
             CfExecute(&opInfo, &opParams);
@@ -397,18 +472,159 @@ void CALLBACK OnCfFetchData(
         opParams.TransferData.Buffer = chunk.data();
         opParams.TransferData.Offset.QuadPart = static_cast<LONGLONG>(curOffset);
         opParams.TransferData.Length.QuadPart = static_cast<LONGLONG>(actualRead);
-        CfExecute(&opInfo, &opParams);
+        HRESULT hrExec = CfExecute(&opInfo, &opParams);
 
         curOffset += actualRead;
-        remaining = (actualRead >= remaining) ? 0 : (remaining - actualRead);
+        remaining -= actualRead;
+
+        if (callbackInfo->FileSize.QuadPart > 0) {
+            LARGE_INTEGER completed{};
+            completed.QuadPart = (std::min)(
+                callbackInfo->FileSize.QuadPart,
+                static_cast<LONGLONG>(curOffset));
+            CfReportProviderProgress(
+                callbackInfo->ConnectionKey,
+                callbackInfo->TransferKey,
+                callbackInfo->FileSize,
+                completed);
+        }
+
+        if (FAILED(hrExec)) {
+            return;
+        }
+    }
+}
+
+void CALLBACK OnCfCancelFetchData(
+    const CF_CALLBACK_INFO* callbackInfo,
+    const CF_CALLBACK_PARAMETERS* /*callbackParameters*/)
+{
+    if (!callbackInfo) return;
+    auto* ctx = reinterpret_cast<CloudMountContext*>(callbackInfo->CallbackContext);
+    if (!ctx) return;
+
+    LONGLONG transferKeyId = callbackInfo->TransferKey.QuadPart;
+    std::lock_guard<std::mutex> lk(ctx->fetchesMtx);
+    auto it = ctx->activeFetches.find(transferKeyId);
+    if (it == ctx->activeFetches.end()) {
+        return;
+    }
+    for (auto& tok : it->second) {
+        if (tok) {
+            tok->cancelled.store(true);
+        }
     }
 }
 
 static CF_CALLBACK_REGISTRATION g_cfCallbacks[] = {
     { CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS, OnCfFetchPlaceholders },
     { CF_CALLBACK_TYPE_FETCH_DATA,         OnCfFetchData },
+    { CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,  OnCfCancelFetchData },
     CF_CALLBACK_REGISTRATION_END
 };
+
+int DehydratePlaceholderFileOrTree(const std::wstring& rawPath) {
+    if (rawPath.empty()) return -1;
+    std::wstring cleanPath = rawPath;
+    while (cleanPath.size() > 3 && (cleanPath.back() == L'\\' || cleanPath.back() == L'/')) {
+        cleanPath.pop_back();
+    }
+    std::wstring ext = EnsureExtendedLengthPath(cleanPath);
+    DWORD attrs = GetFileAttributesW(ext.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        if (GetLastError() == ERROR_CLOUD_FILE_METADATA_CORRUPT) {
+            DeleteRawReparseItem(cleanPath);
+        }
+        return -1;
+    }
+
+    // Never dehydrate files or trees pinned by the user ("Always keep on this device")
+    if ((attrs & FILE_ATTRIBUTE_PINNED) != 0) {
+        return 0;
+    }
+
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        WIN32_FIND_DATAW fd{};
+        // Non-hydrating on-disk enumeration (1:1 Placeholders.OnDisk) so unpopulated folders are NEVER hydrated!
+        HANDLE hf = FindFirstFileExW(
+            (ext + L"\\*").c_str(),
+            FindExInfoBasic,
+            &fd,
+            FindExSearchNameMatch,
+            nullptr,
+            FIND_FIRST_EX_ON_DISK_ENTRIES_ONLY);
+        if (hf == INVALID_HANDLE_VALUE) {
+            return 0;
+        }
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring childPath = cleanPath + L"\\" + fd.cFileName;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_PINNED) != 0) {
+                continue;
+            }
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                DehydratePlaceholderFileOrTree(childPath);
+            } else if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                       && (fd.dwFileAttributes & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) == 0) {
+                DehydratePlaceholderFileOrTree(childPath);
+            }
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+        return 0;
+    }
+
+    // Already dehydrated -> nothing to free
+    if ((attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0) {
+        return 0;
+    }
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+        return -1;
+    }
+
+    HANDLE hFile = CreateFileW(
+        ext.c_str(),
+        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_CLOUD_FILE_METADATA_CORRUPT) {
+            DeleteRawReparseItem(cleanPath);
+        }
+        return -1;
+    }
+
+    uint8_t infoBuf[1024]{};
+    DWORD retLen = 0;
+    HRESULT hrInfo = CfGetPlaceholderInfo(
+        hFile,
+        CF_PLACEHOLDER_INFO_BASIC,
+        infoBuf,
+        static_cast<DWORD>(sizeof(infoBuf)),
+        &retLen);
+    if (SUCCEEDED(hrInfo)) {
+        const auto* basic = reinterpret_cast<const CF_PLACEHOLDER_BASIC_INFO*>(infoBuf);
+        if (basic->PinState == CF_PIN_STATE_PINNED) {
+            CloseHandle(hFile);
+            return 0;
+        }
+        if (basic->InSyncState != CF_IN_SYNC_STATE_IN_SYNC) {
+            // Preserve unsynced local edits (1:1 LocalCopies.ReleaseAsync)
+            CloseHandle(hFile);
+            return -1;
+        }
+    }
+
+    LARGE_INTEGER startOffset{};
+    startOffset.QuadPart = 0;
+    LARGE_INTEGER length{};
+    length.QuadPart = -1; // CF_EOF
+    HRESULT hr = CfDehydratePlaceholder(hFile, startOffset, length, CF_DEHYDRATE_FLAG_NONE, nullptr);
+    CloseHandle(hFile);
+    return SUCCEEDED(hr) ? 0 : -1;
+}
 
 } // namespace
 
@@ -510,7 +726,7 @@ OM_API int om_cf_enable_dir_population(const wchar_t* local_dir_path) {
     if (!local_dir_path || local_dir_path[0] == L'\0') return -1;
 
     std::wstring ext = EnsureExtendedLengthPath(local_dir_path);
-    // 1:1 AndroMeld Placeholders.Open: FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE (262272u)
+    // Non-hydrating metadata handle: FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE (262272u)
     HANDLE hDir = CreateFileW(
         ext.c_str(),
         FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
@@ -519,7 +735,12 @@ OM_API int om_cf_enable_dir_population(const wchar_t* local_dir_path) {
         OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS,
         nullptr);
-    if (hDir == INVALID_HANDLE_VALUE) return -1;
+    if (hDir == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_CLOUD_FILE_METADATA_CORRUPT) {
+            DeleteRawReparseItem(local_dir_path);
+        }
+        return -1;
+    }
 
     HRESULT hr = CfUpdatePlaceholder(
         hDir,
@@ -535,9 +756,16 @@ OM_API int om_cf_enable_dir_population(const wchar_t* local_dir_path) {
     return SUCCEEDED(hr) ? 0 : -1;
 }
 
+OM_API int om_cf_dehydrate_placeholder(const wchar_t* local_file_path) {
+    if (!local_file_path || local_file_path[0] == L'\0') return -1;
+    return DehydratePlaceholderFileOrTree(local_file_path);
+}
+
 OM_API void om_cf_unmount_device(void* mount_handle) {
     if (!mount_handle) return;
     auto* ctx = static_cast<CloudMountContext*>(mount_handle);
+    ctx->unmounting.store(true);
+    ctx->CancelAllFetches();
     if (ctx->cfConnected) {
         CfDisconnectSyncRoot(ctx->connectionKey);
         CfUnregisterSyncRoot(ctx->rootPath.c_str());

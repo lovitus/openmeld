@@ -2,6 +2,7 @@ package org.openmeld.server;
 
 import android.app.Notification;
 import android.app.PendingIntent;
+import android.app.Person;
 import android.app.RemoteInput;
 import android.content.ComponentName;
 import android.content.Context;
@@ -18,6 +19,7 @@ import android.media.session.MediaSession;
 import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
 import android.os.Binder;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -44,15 +46,16 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Zero-Setup UID 2000 Direct Notification & MediaSession Listener:
+ * Zero-Setup UID 2000 Direct Notification & MediaSession Listener (`X0.D3` / `X0.U2` parity):
  * - Registers a raw `Binder implements IInterface` ("android.service.notification.INotificationListener")
  *   directly with `ServiceManager.getService("notification")` (`INotificationManager.registerListener`),
  *   requiring ZERO manual Settings -> Notification Access toggle on the phone!
  * - Extracts rich styles (`BigTextStyle`, `InboxStyle`, `MessagingStyle`, `CallStyle`, `MediaStyle`),
- *   OTP verification codes, app/contact icons (`icon_png_b64` cached per package/key), and live `MediaSession`
- *   track/artist/playing state (`media_playing`, `media_artist`, `category`).
+ *   OTP verification codes, album art (`MediaMetadata`), `AdaptiveIconDrawable` safe-inset app icons
+ *   (`icon_png_b64` cached per package/key), and live `MediaSession` track/artist/playing state.
  * - Executes inline `RemoteInput` replies (`notification_reply`), notification action buttons
- *   (`notification_trigger_action`), and `media_control_command` (`play`, `pause`, `next`, `previous`).
+ *   (`notification_trigger_action`), dismiss (`notification_dismiss`), snooze (`notification_snooze`),
+ *   and `media_control_command` (`play`, `pause`, `next`, `previous`).
  */
 public final class PrivilegedNotificationEngine {
     private static final String LISTENER_DESCRIPTOR = "android.service.notification.INotificationListener";
@@ -111,10 +114,10 @@ public final class PrivilegedNotificationEngine {
         }
     };
 
-    private final Map<String, String> appIconCache = new LinkedHashMap<String, String>(64, 0.75f, true) {
+    private final Map<String, String> appIconCache = new LinkedHashMap<String, String>(96, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
-            return size() > 64;
+            return size() > 96;
         }
     };
 
@@ -181,7 +184,6 @@ public final class PrivilegedNotificationEngine {
                 // USER_ALL = -1
                 regMethod.invoke(iNotificationManager, listenerProxy, LISTENER_COMPONENT, -1);
             } catch (Throwable t) {
-                // Fallback to user 0
                 regMethod.invoke(iNotificationManager, listenerProxy, LISTENER_COMPONENT, 0);
             }
             registered = true;
@@ -247,19 +249,20 @@ public final class PrivilegedNotificationEngine {
 
         Parcelable sessionObj = n.extras.getParcelable(Notification.EXTRA_MEDIA_SESSION);
         boolean isMedia = (sessionObj instanceof MediaSession.Token);
-        boolean isCall = Notification.CATEGORY_CALL.equals(n.category);
+        boolean isCall = Notification.CATEGORY_CALL.equals(n.category) || n.extras.containsKey("android.callType");
 
         // Skip non-media, non-call ongoing foreground service banners unless they carry actionable content
         if (sbn.isOngoing() && !isMedia && !isCall) {
             return;
         }
 
-        String title = extractTitle(n);
-        String body = extractRichBody(n);
+        String title = extractTitle(n, isCall);
+        String body = extractRichBody(n, isCall);
 
         MediaController mediaCtrl = null;
         boolean mediaPlaying = false;
         String mediaArtist = null;
+        Bitmap mediaAlbumArt = null;
 
         if (isMedia) {
             try {
@@ -273,21 +276,28 @@ public final class PrivilegedNotificationEngine {
                 if (meta != null) {
                     CharSequence metaTitle = meta.getText(MediaMetadata.METADATA_KEY_TITLE);
                     CharSequence metaArtist = meta.getText(MediaMetadata.METADATA_KEY_ARTIST);
+                    CharSequence metaAlbum = meta.getText(MediaMetadata.METADATA_KEY_ALBUM);
                     if (metaTitle != null && metaTitle.length() > 0) {
                         title = metaTitle.toString().trim();
                     }
                     if (metaArtist != null && metaArtist.length() > 0) {
                         mediaArtist = metaArtist.toString().trim();
                         if (body.isEmpty()) {
-                            body = mediaArtist;
+                            body = (metaAlbum != null && metaAlbum.length() > 0)
+                                    ? (mediaArtist + " · " + metaAlbum.toString().trim())
+                                    : mediaArtist;
                         }
+                    }
+                    mediaAlbumArt = meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+                    if (mediaAlbumArt == null) {
+                        mediaAlbumArt = meta.getBitmap(MediaMetadata.METADATA_KEY_ART);
                     }
                 }
             } catch (Throwable ignored) {
             }
         }
 
-        if (title.isEmpty() && body.isEmpty() && !isMedia) {
+        if (title.isEmpty() && body.isEmpty() && !isMedia && !isCall) {
             return;
         }
 
@@ -340,7 +350,7 @@ public final class PrivilegedNotificationEngine {
 
         String category = isMedia ? "media" : (isCall ? "call" : (sbn.isOngoing() ? "silent" : "active"));
         String appName = resolveAppLabel(pkg);
-        String iconB64 = resolveIconPngBase64(pkg, n);
+        String iconB64 = resolveIconPngBase64(pkg, n, mediaAlbumArt);
 
         try {
             JSONObject ev = new JSONObject();
@@ -433,6 +443,38 @@ public final class PrivilegedNotificationEngine {
         return false;
     }
 
+    public boolean handleDismiss(String key) {
+        if (!registered || iNotificationManager == null || listenerProxy == null || key == null || key.isEmpty()) {
+            return false;
+        }
+        try {
+            Class<?> listenerIface = Class.forName(LISTENER_DESCRIPTOR);
+            Method cancel = iNotificationManager.getClass().getMethod(
+                    "cancelNotificationsFromListener", listenerIface, String[].class);
+            cancel.invoke(iNotificationManager, listenerProxy, (Object) new String[]{key});
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public boolean handleSnooze(String key, long durationMs) {
+        if (!registered || iNotificationManager == null || listenerProxy == null || key == null || key.isEmpty()) {
+            return false;
+        }
+        long safeDuration = Math.max(10_000L, durationMs);
+        long untilWallClockMs = System.currentTimeMillis() + safeDuration;
+        try {
+            Class<?> listenerIface = Class.forName(LISTENER_DESCRIPTOR);
+            Method snooze = iNotificationManager.getClass().getMethod(
+                    "snoozeNotificationUntilFromListener", listenerIface, String.class, long.class);
+            snooze.invoke(iNotificationManager, listenerProxy, key, untilWallClockMs);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /**
      * Executes `media_control_command` (`"play" | "pause" | "next" | "previous"`)
      * via the active `MediaController`, `MediaSessionManager`, or fallback media keycode.
@@ -463,7 +505,6 @@ public final class PrivilegedNotificationEngine {
             }
         }
 
-        // Fallback: hardware media keycode
         if (eventSink != null) {
             switch (action) {
                 case "play":
@@ -524,7 +565,19 @@ public final class PrivilegedNotificationEngine {
         }
     }
 
-    private static String extractTitle(Notification n) {
+    private static String extractTitle(Notification n, boolean isCall) {
+        if (isCall && Build.VERSION.SDK_INT >= 31) {
+            try {
+                Parcelable personObj = n.extras.getParcelable("android.callPerson");
+                if (personObj instanceof Person) {
+                    CharSequence name = ((Person) personObj).getName();
+                    if (name != null && name.length() > 0) {
+                        return name.toString().trim();
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         CharSequence titleCs = n.extras.getCharSequence(Notification.EXTRA_TITLE_BIG);
         if (titleCs == null || titleCs.length() == 0) {
             titleCs = n.extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE);
@@ -535,16 +588,22 @@ public final class PrivilegedNotificationEngine {
         return titleCs != null ? titleCs.toString().trim() : "";
     }
 
-    private static String extractRichBody(Notification n) {
+    private static String extractRichBody(Notification n, boolean isCall) {
         // 1. MessagingStyle messages (`android.messages` Bundle array)
         Parcelable[] msgParcels = n.extras.getParcelableArray(Notification.EXTRA_MESSAGES);
         if (msgParcels != null && msgParcels.length > 0) {
             StringBuilder sb = new StringBuilder();
-            int start = Math.max(0, msgParcels.length - 3);
+            int start = Math.max(0, msgParcels.length - 4);
             for (int i = start; i < msgParcels.length; i++) {
                 if (msgParcels[i] instanceof Bundle) {
                     Bundle b = (Bundle) msgParcels[i];
                     CharSequence sender = b.getCharSequence("sender");
+                    if ((sender == null || sender.length() == 0) && Build.VERSION.SDK_INT >= 28) {
+                        Parcelable sp = b.getParcelable("sender_person");
+                        if (sp instanceof Person && ((Person) sp).getName() != null) {
+                            sender = ((Person) sp).getName();
+                        }
+                    }
                     CharSequence text = b.getCharSequence("text");
                     if (text != null && text.length() > 0) {
                         if (sb.length() > 0) sb.append("\n");
@@ -568,7 +627,7 @@ public final class PrivilegedNotificationEngine {
         CharSequence[] lines = n.extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
         if (lines != null && lines.length > 0) {
             StringBuilder sb = new StringBuilder();
-            int limit = Math.min(4, lines.length);
+            int limit = Math.min(5, lines.length);
             for (int i = 0; i < limit; i++) {
                 if (lines[i] != null && lines[i].length() > 0) {
                     if (sb.length() > 0) sb.append("\n");
@@ -578,13 +637,21 @@ public final class PrivilegedNotificationEngine {
             if (sb.length() > 0) return sb.toString().trim();
         }
 
-        // 4. Standard EXTRA_TEXT / EXTRA_SUB_TEXT
+        // 4. Standard EXTRA_TEXT / EXTRA_SUB_TEXT / CallStyle fallback
         CharSequence text = n.extras.getCharSequence(Notification.EXTRA_TEXT);
         if (text != null && text.length() > 0) {
             return text.toString().trim();
         }
         CharSequence sub = n.extras.getCharSequence(Notification.EXTRA_SUB_TEXT);
-        return sub != null ? sub.toString().trim() : "";
+        if (sub != null && sub.length() > 0) {
+            return sub.toString().trim();
+        }
+        if (isCall) {
+            int callType = n.extras.getInt("android.callType", 0);
+            // CALL_TYPE_INCOMING=1, CALL_TYPE_ONGOING=2, CALL_TYPE_SCREENING=3
+            return (callType == 1) ? "Incoming call" : "Active call";
+        }
+        return "";
     }
 
     private String resolveAppLabel(String pkg) {
@@ -598,19 +665,25 @@ public final class PrivilegedNotificationEngine {
         }
     }
 
-    private String resolveIconPngBase64(String pkg, Notification n) {
+    private String resolveIconPngBase64(String pkg, Notification n, Bitmap mediaAlbumArt) {
         if (shellContext == null) return null;
-        // Prefer largeIcon (contact avatar / album art) if present, else cached app icon
+        // 1. Prefer MediaMetadata album art for MediaStyle cards when available
+        if (mediaAlbumArt != null && !mediaAlbumArt.isRecycled()) {
+            String artB64 = encodeScaledBitmapPngBase64(mediaAlbumArt, 96);
+            if (artB64 != null) return artB64;
+        }
+        // 2. Notification LargeIcon (contact avatar / album art)
         try {
             Icon large = n.getLargeIcon();
             if (large != null) {
                 Drawable d = large.loadDrawable(shellContext);
                 if (d != null) {
-                    return renderDrawableToPngBase64(d, 64);
+                    return renderDrawableToPngBase64(d, 72);
                 }
             }
         } catch (Throwable ignored) {
         }
+        // 3. Cached normalized app icon
         synchronized (appIconCache) {
             String cached = appIconCache.get(pkg);
             if (cached != null) return cached;
@@ -618,8 +691,9 @@ public final class PrivilegedNotificationEngine {
         try {
             Drawable appDrawable = shellContext.getPackageManager().getApplicationIcon(pkg);
             if (appDrawable != null) {
-                String b64 = renderDrawableToPngBase64(appDrawable, 48);
-                if (b64 != null) {
+                byte[] png = FileAndPackageEngine.renderNormalizedIconPng(appDrawable, 64);
+                if (png != null && png.length > 0) {
+                    String b64 = Base64.encodeToString(png, Base64.NO_WRAP);
                     synchronized (appIconCache) {
                         appIconCache.put(pkg, b64);
                     }
@@ -631,6 +705,29 @@ public final class PrivilegedNotificationEngine {
         return null;
     }
 
+    private static String encodeScaledBitmapPngBase64(Bitmap src, int maxDim) {
+        try {
+            int w = src.getWidth();
+            int h = src.getHeight();
+            if (w <= 0 || h <= 0) return null;
+            Bitmap target = src;
+            if (w > maxDim || h > maxDim) {
+                float scale = (float) maxDim / (float) Math.max(w, h);
+                int nw = Math.max(1, Math.round(w * scale));
+                int nh = Math.max(1, Math.round(h * scale));
+                target = Bitmap.createScaledBitmap(src, nw, nh, true);
+            }
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            target.compress(Bitmap.CompressFormat.PNG, 90, bos);
+            if (target != src) {
+                target.recycle();
+            }
+            return Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private static String renderDrawableToPngBase64(Drawable d, int sizePx) {
         try {
             Bitmap bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888);
@@ -638,7 +735,7 @@ public final class PrivilegedNotificationEngine {
             d.setBounds(0, 0, sizePx, sizePx);
             d.draw(canvas);
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            bmp.compress(Bitmap.CompressFormat.PNG, 85, bos);
+            bmp.compress(Bitmap.CompressFormat.PNG, 88, bos);
             bmp.recycle();
             return Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
         } catch (Throwable ignored) {

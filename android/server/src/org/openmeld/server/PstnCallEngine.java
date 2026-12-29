@@ -1,21 +1,31 @@
 package org.openmeld.server;
 
 import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.content.pm.ServiceInfo;
+import android.database.Cursor;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
+import android.provider.CallLog;
+import android.provider.ContactsContract;
 import android.telecom.TelecomManager;
 import android.telephony.PhoneStateListener;
 import android.telephony.TelephonyManager;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -24,20 +34,24 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Zero-Bluetooth UID 2000 PSTN Call State & Two-Way 16 kHz Mono PCM16 Voice Engine:
+ * Zero-Bluetooth UID 2000 PSTN Call State & Two-Way 16 kHz Mono PCM16 Voice Engine (`X0.C0115f1` / `X0.C0110e1` / `X0.Z0` parity):
  * - Bootstraps Mainline Telephony (`ActivityThread.initializeMainlineModules()`) inside `app_process`.
- * - Observes precise 5-phase call state (`idle`, `ringing`, `dialing`, `active`, `holding` + `ended`).
+ * - Observes precise 5-phase call state (`idle`, `ringing`, `dialing`, `active`, `holding` + `ended`),
+ *   resolves caller ID (`CallLog` + `ContactsContract` + helper enrichment), and discovers active
+ *   `InCallService` UI dialer packages (`TelecomManager.getDefaultDialerPackage()` / `getSystemDialerPackage()`).
  * - Extracts 16 kHz Mono PCM16 cellular downlink via `AudioManager.getCallDownlinkExtractionAudioRecord`
  *   (falling back to `AudioRecord.Builder.setCallRedirectionMode(1)`) -> `FrameType 0x0A` (`direction = 0`).
  * - Injects incoming `FrameType 0x0A` (`direction = 1`) 16 kHz Mono PCM16 desktop mic audio into cellular TX
  *   via `AudioTrack.Builder.setCallRedirectionMode(1)` routed to `AudioDeviceInfo.TYPE_TELEPHONY (18)`
  *   under `AudioManager.MODE_CALL_REDIRECT (5)` (or Samsung `kalama` `l_voice_tx_control_mode=1`).
- * - Strictly enforces OpenMeld's mandatory audio safety rule (never raises Android volume above 1/15).
+ * - Strictly enforces OpenMeld's mandatory audio safety rule (never raises Android volume above `1/15`).
  */
 @SuppressWarnings("deprecation")
 public final class PstnCallEngine {
@@ -45,8 +59,8 @@ public final class PstnCallEngine {
     public static final int CALL_FRAME_BYTES = 640; // 20ms @ 16kHz Mono PCM16LE
     private static final int MODE_CALL_REDIRECT_FALLBACK = 5;
     private static final int CALL_REDIRECT_PSTN = 1;
-    private static final boolean IS_SAMSUNG_KALAMA =
-            "samsung".equalsIgnoreCase(Build.MANUFACTURER) && "kalama".equals(Build.BOARD);
+    private static final int MAX_BRIDGE_RETRIES = 6;
+    private static final boolean IS_SAMSUNG_KALAMA = isSamsungKalamaDevice();
 
     public interface EventCallback {
         void onCallStateJson(JSONObject msg);
@@ -70,9 +84,13 @@ public final class PstnCallEngine {
     private volatile boolean wantAudioOnHost = false;
     private volatile boolean audioUnsupportedOrDenied = false;
     private volatile boolean handsetTakeoverActive = false;
+    private volatile int transientBridgeRetries = 0;
     private volatile String currentState = "idle";
     private volatile boolean currentHolding = false;
     private volatile String currentNumber = "";
+    private volatile String currentContactName = null;
+    private final List<String> dialerPackages = new ArrayList<>();
+    private volatile String primaryDialerPackage = "";
 
     private AudioRecord downlinkRecord;
     private AudioTrack uplinkTrack;
@@ -80,10 +98,23 @@ public final class PstnCallEngine {
     private Thread uplinkThread;
     private volatile ArrayBlockingQueue<byte[]> uplinkQueue;
 
+    private final Runnable bridgeRetryRunnable = this::syncCallAudioBridge;
+
     public PstnCallEngine(Context shellContext, EventCallback callback) {
         this.shellContext = shellContext;
         this.callback = callback;
         initServices();
+    }
+
+    private static boolean isSamsungKalamaDevice() {
+        if (!"samsung".equalsIgnoreCase(Build.MANUFACTURER)) {
+            return false;
+        }
+        if ("kalama".equalsIgnoreCase(Build.BOARD)) {
+            return true;
+        }
+        String boardPlatform = ShellAttributionContext.getSystemProperty("ro.board.platform");
+        return "kalama".equalsIgnoreCase(boardPlatform);
     }
 
     private void initServices() {
@@ -138,6 +169,49 @@ public final class PstnCallEngine {
         }
     }
 
+    /**
+     * Resolves default, system, and active `InCallService` UI dialer packages (`X0.Z0` parity).
+     */
+    private void resolveDialerPackages() {
+        if (shellContext == null) return;
+        LinkedHashSet<String> set = new LinkedHashSet<>();
+        try {
+            if (telecomManager != null) {
+                String defPkg = telecomManager.getDefaultDialerPackage();
+                if (defPkg != null && !defPkg.isEmpty()) {
+                    set.add(defPkg);
+                }
+                try {
+                    Object sysPkg = TelecomManager.class.getMethod("getSystemDialerPackage").invoke(telecomManager);
+                    if (sysPkg instanceof String && !((String) sysPkg).isEmpty()) {
+                        set.add((String) sysPkg);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            PackageManager pm = shellContext.getPackageManager();
+            if (pm != null) {
+                List<ResolveInfo> services = pm.queryIntentServices(
+                        new Intent("android.telecom.InCallService"), PackageManager.GET_META_DATA);
+                if (services != null) {
+                    for (ResolveInfo ri : services) {
+                        ServiceInfo si = ri != null ? ri.serviceInfo : null;
+                        Bundle meta = si != null ? si.metaData : null;
+                        if (si != null && meta != null && meta.getBoolean("android.telecom.IN_CALL_SERVICE_UI")) {
+                            set.add(si.packageName);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        synchronized (dialerPackages) {
+            dialerPackages.clear();
+            dialerPackages.addAll(set);
+            primaryDialerPackage = dialerPackages.isEmpty() ? "" : dialerPackages.get(0);
+        }
+    }
+
     public boolean isPstnCallAudioSupported() {
         if (audioUnsupportedOrDenied || audioManager == null || isInterceptableMethod == null) {
             return false;
@@ -164,13 +238,13 @@ public final class PstnCallEngine {
                 } catch (Throwable ignored) {
                 }
             }
+            resolveDialerPackages();
             try {
-                // Construct PhoneStateListener on callThread's Looper (100% public API in android-34/android.jar)
                 phoneStateListener = new PhoneStateListener() {
                     @Override
                     public void onCallStateChanged(int state, String phoneNumber) {
                         if (phoneNumber != null && !phoneNumber.isEmpty()) {
-                            currentNumber = phoneNumber;
+                            updateCallerNumberLocked(phoneNumber);
                         }
                         evaluatePreciseCallState(state);
                     }
@@ -192,7 +266,10 @@ public final class PstnCallEngine {
                         syncCallAudioBridge();
                         emitCallStateChanged();
                     };
-                    audioManager.addOnModeChangedListener(cmd -> callHandler.post(cmd), modeChangedListener);
+                    audioManager.addOnModeChangedListener(cmd -> {
+                        Handler h = callHandler;
+                        if (h != null) h.post(cmd);
+                    }, modeChangedListener);
                 } catch (Throwable ignored) {
                 }
             }
@@ -202,6 +279,7 @@ public final class PstnCallEngine {
     public void stop() {
         if (callHandler == null) return;
         callHandler.post(() -> {
+            callHandler.removeCallbacks(bridgeRetryRunnable);
             if (telephonyManager != null && phoneStateListener != null) {
                 try { telephonyManager.listen(phoneStateListener, PhoneStateListener.LISTEN_NONE); } catch (Throwable ignored) {}
                 phoneStateListener = null;
@@ -227,9 +305,120 @@ public final class PstnCallEngine {
         }
         callHandler.post(() -> {
             wantAudioOnHost = enabled;
+            transientBridgeRetries = 0;
+            callHandler.removeCallbacks(bridgeRetryRunnable);
             syncCallAudioBridge();
             emitCallStateChanged();
         });
+    }
+
+    public void recordOutboundDialNumber(final String number) {
+        if (number == null || number.isEmpty()) return;
+        if (callHandler != null) {
+            callHandler.post(() -> {
+                updateCallerNumberLocked(number);
+                if ("idle".equals(currentState) || "ended".equals(currentState)) {
+                    currentState = "dialing";
+                    emitCallStateChanged();
+                }
+            });
+        } else {
+            updateCallerNumberLocked(number);
+        }
+    }
+
+    public void enrichCallerIdentity(final String phoneNumber, final String contactName) {
+        boolean updated = false;
+        if (phoneNumber != null && !phoneNumber.isEmpty() && !phoneNumber.equals(currentNumber)) {
+            currentNumber = phoneNumber;
+            updated = true;
+        }
+        if (contactName != null && !contactName.isEmpty() && !contactName.equals(currentContactName)) {
+            currentContactName = contactName;
+            updated = true;
+        }
+        if (updated && !"idle".equals(currentState)) {
+            Handler h = callHandler;
+            if (h != null) {
+                h.post(this::emitCallStateChanged);
+            } else {
+                emitCallStateChanged();
+            }
+        }
+    }
+
+    public void openActiveDialerUi() {
+        try {
+            if (telecomManager != null) {
+                try {
+                    telecomManager.showInCallScreen(false);
+                    return;
+                } catch (Throwable ignored) {
+                }
+            }
+            String pkg = primaryDialerPackage;
+            if (pkg != null && !pkg.isEmpty()) {
+                WireProtocol.execShellCapture(
+                        "monkey --pct-syskeys 0 -p " + pkg + " -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || "
+                                + "am start -a android.intent.action.DIAL >/dev/null 2>&1 || true");
+            } else {
+                WireProtocol.execShellCapture("am start -a android.intent.action.DIAL >/dev/null 2>&1 || true");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void updateCallerNumberLocked(String number) {
+        if (number == null || number.isEmpty()) return;
+        if (!number.equals(currentNumber)) {
+            currentNumber = number;
+            String resolvedName = lookupContactNameInShell(number);
+            if (resolvedName != null && !resolvedName.isEmpty()) {
+                currentContactName = resolvedName;
+            }
+        } else if (currentContactName == null || currentContactName.isEmpty()) {
+            String resolvedName = lookupContactNameInShell(number);
+            if (resolvedName != null && !resolvedName.isEmpty()) {
+                currentContactName = resolvedName;
+            }
+        }
+    }
+
+    private String queryLatestCallLogNumberInShell() {
+        if (shellContext == null) return "";
+        try (Cursor c = shellContext.getContentResolver().query(
+                CallLog.Calls.CONTENT_URI,
+                new String[]{CallLog.Calls.NUMBER, CallLog.Calls.CACHED_NAME},
+                null,
+                null,
+                CallLog.Calls.DATE + " DESC")) {
+            if (c != null && c.moveToFirst()) {
+                String num = c.getString(0);
+                String cachedName = c.getString(1);
+                if (cachedName != null && !cachedName.isEmpty() && (currentContactName == null || currentContactName.isEmpty())) {
+                    currentContactName = cachedName;
+                }
+                return num != null ? num.trim() : "";
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
+    private String lookupContactNameInShell(String number) {
+        if (shellContext == null || number == null || number.isEmpty()) return null;
+        Uri uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(number));
+        try (Cursor c = shellContext.getContentResolver().query(
+                uri, new String[]{ContactsContract.PhoneLookup.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String name = c.getString(0);
+                if (name != null && !name.trim().isEmpty()) {
+                    return name.trim();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     public void enqueueUplinkPcm(byte[] payload, int offset, int length) {
@@ -292,7 +481,7 @@ public final class PstnCallEngine {
 
     /**
      * Mandatory OpenMeld Audio Safety Rule:
-     * If stream volume is ever inspected/adjusted during call routing, clamp strictly to <= 1/15 of max.
+     * Never set any Android stream volume above `1/15` of max; only ever clamp down if higher.
      */
     private void clampSafeVoiceVolume() {
         if (audioManager == null) return;
@@ -325,7 +514,7 @@ public final class PstnCallEngine {
             int ring = precise[0];
             int fg = precise[1];
             int bg = precise[2];
-            // PreciseCallState phase mapping:
+            // PreciseCallState phase mapping (`X0.C0110e1`):
             // INCOMING=5, WAITING=6, INCOMING_SETUP=9; DIALING=3, ALERTING=4; ACTIVE=1; HOLDING=2
             if (ring == 5 || ring == 6 || ring == 9) {
                 nextState = "ringing";
@@ -335,7 +524,6 @@ public final class PstnCallEngine {
                 nextState = "active";
                 nextHolding = (bg == 2);
             } else if (fg == 2 || bg == 2) {
-                // Keep CallState enum wire-compatible ("active") with holding=true!
                 nextState = "active";
                 nextHolding = true;
             } else {
@@ -353,7 +541,19 @@ public final class PstnCallEngine {
 
         if ("idle".equals(nextState) || "ended".equals(nextState)) {
             currentNumber = "";
+            currentContactName = null;
             wantAudioOnHost = false;
+            transientBridgeRetries = 0;
+            if (callHandler != null) {
+                callHandler.removeCallbacks(bridgeRetryRunnable);
+            }
+        } else if (currentNumber == null || currentNumber.isEmpty()) {
+            String latest = queryLatestCallLogNumberInShell();
+            if (!latest.isEmpty()) {
+                updateCallerNumberLocked(latest);
+            }
+        } else if (currentContactName == null || currentContactName.isEmpty()) {
+            currentContactName = lookupContactNameInShell(currentNumber);
         }
 
         boolean changed = !nextState.equals(currentState) || (nextHolding != currentHolding);
@@ -362,7 +562,6 @@ public final class PstnCallEngine {
         syncCallAudioBridge();
         if (changed) {
             emitCallStateChanged();
-            // After emitting "ended", settle back to "idle" cleanly
             if ("ended".equals(nextState) && callHandler != null) {
                 callHandler.postDelayed(() -> {
                     if ("ended".equals(currentState)) {
@@ -512,6 +711,7 @@ public final class PstnCallEngine {
             this.downlinkRecord = activeRec;
             this.uplinkTrack = activeTrk;
             this.uplinkQueue = queue;
+            this.transientBridgeRetries = 0;
 
             downlinkThread = new Thread(() -> {
                 byte[] buf = new byte[CALL_FRAME_BYTES];
@@ -563,6 +763,7 @@ public final class PstnCallEngine {
                 }
             }
             System.err.println("[OpenMeld] Two-way 16kHz PSTN call audio bridge started");
+            emitCallStateChanged();
         } catch (Throwable t) {
             if (dlRec != null) {
                 try { dlRec.stop(); } catch (Throwable ignored) {}
@@ -576,7 +777,16 @@ public final class PstnCallEngine {
             if (cause instanceof SecurityException || cause instanceof UnsupportedOperationException) {
                 audioUnsupportedOrDenied = true;
                 wantAudioOnHost = false;
-            } else if (!(cause instanceof IllegalStateException)) {
+            } else if (cause instanceof IllegalStateException) {
+                // Modem voice path may still be transitioning into MODE_IN_CALL (`X0.C0115f1` parity)
+                if (wantAudioOnHost && callHandler != null && transientBridgeRetries < MAX_BRIDGE_RETRIES) {
+                    transientBridgeRetries++;
+                    callHandler.removeCallbacks(bridgeRetryRunnable);
+                    callHandler.postDelayed(bridgeRetryRunnable, 350L);
+                } else {
+                    wantAudioOnHost = false;
+                }
+            } else {
                 wantAudioOnHost = false;
             }
             System.err.println("[OpenMeld] PSTN call audio bridge unavailable: " + cause);
@@ -639,12 +849,25 @@ public final class PstnCallEngine {
             ev.put("type", "call_state_changed");
             ev.put("state", currentState);
             ev.put("phone_number", currentNumber != null ? currentNumber : "");
+            if (currentContactName != null && !currentContactName.isEmpty()) {
+                ev.put("contact_name", currentContactName);
+            }
             ev.put("is_muted", muted);
             ev.put("is_speaker", speaker);
             ev.put("audio_route", route);
             ev.put("is_audio_on_host", onHost);
             ev.put("is_audio_supported", isPstnCallAudioSupported());
             ev.put("holding", currentHolding);
+            if (!primaryDialerPackage.isEmpty()) {
+                ev.put("dialer_package", primaryDialerPackage);
+            }
+            synchronized (dialerPackages) {
+                if (!dialerPackages.isEmpty()) {
+                    JSONArray dialersArr = new JSONArray();
+                    for (String p : dialerPackages) dialersArr.put(p);
+                    ev.put("dialer_packages", dialersArr);
+                }
+            }
             callback.onCallStateJson(ev);
         } catch (Throwable ignored) {
         }

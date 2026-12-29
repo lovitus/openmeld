@@ -23,6 +23,19 @@ public partial class App : Application
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        // Out-of-process Explorer Shell Extension preview metadata bridge:
+        // OpenMeld.exe --package-reader <inputPath> <resultPath> [locale] [originalFileName]
+        for (int i = 0; i < e.Args.Length; i++)
+        {
+            if (e.Args[i] == "--package-reader")
+            {
+                int exitCode = PackageReaderCli.Run(e.Args[(i + 1)..]);
+                Environment.Exit(exitCode);
+                return;
+            }
+        }
+
         FluentTheme.ApplyGlobalResources(Resources);
 
         var controller = MeldClientController.Instance;
@@ -57,16 +70,20 @@ public partial class App : Application
         {
             Dispatcher.BeginInvoke(() => _mainWindow.OpenAppInMeldWindowForDevice(serial, pkg, label, icon));
         };
+        controller.OpenFusionAppRequested += (serial, pkg, label, icon, besideWin) =>
+        {
+            Dispatcher.BeginInvoke(() => _mainWindow.OpenAppInMeldWindowForDevice(serial, pkg, label, icon, forceNewSlot: besideWin != null, placeBesideWindow: besideWin));
+        };
 
-        // Check CLI arguments for --inspect-apk <path>, bare .apk/.xapk file association, or --launch-meld <pkg>
-        string? inspectPkgPath = null;
+        // Check CLI arguments for --inspect-apk <path>, bare .apk/.xapk file association(s), or --launch-meld <pkg>
+        var inspectPkgPaths = new List<string>();
         string? launchMeldPkg = null;
         for (int i = 0; i < e.Args.Length; i++)
         {
             string arg = e.Args[i];
             if (arg == "--inspect-apk" && i + 1 < e.Args.Length)
             {
-                inspectPkgPath = e.Args[++i];
+                inspectPkgPaths.Add(e.Args[++i]);
             }
             else if (arg == "--launch-meld" && i + 1 < e.Args.Length)
             {
@@ -77,16 +94,20 @@ public partial class App : Application
                 string ext = Path.GetExtension(arg).ToLowerInvariant();
                 if (ext is ".apk" or ".apks" or ".apkm" or ".xapk")
                 {
-                    inspectPkgPath = arg;
+                    inspectPkgPaths.Add(arg);
                 }
             }
         }
 
         _mainWindow.Show();
 
-        if (!string.IsNullOrEmpty(inspectPkgPath) && File.Exists(inspectPkgPath))
+        if (inspectPkgPaths.Count > 1)
         {
-            PackageWindow.Open(inspectPkgPath, _mainWindow.SelectedSerial);
+            PackageBatchWindow.Open(inspectPkgPaths, _mainWindow.SelectedSerial);
+        }
+        else if (inspectPkgPaths.Count == 1 && File.Exists(inspectPkgPaths[0]))
+        {
+            PackageWindow.Open(inspectPkgPaths[0], _mainWindow.SelectedSerial);
         }
 
         if (!string.IsNullOrEmpty(launchMeldPkg))

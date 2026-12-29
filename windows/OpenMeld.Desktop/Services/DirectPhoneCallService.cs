@@ -9,7 +9,6 @@ using Windows.Storage;
 namespace OpenMeld.Desktop.Services;
 
 /// <summary>
-/// Verbatim port of AndroMeld.Core.Calls.CallRecordingMixer (AndroMeld 2.1.1-3).
 /// Mixes 16 kHz mono PCM16 downlink + uplink with 1-second skew tolerance and 56-bar amplitude envelope.
 /// </summary>
 public sealed class CallRecordingMixer
@@ -128,7 +127,6 @@ public sealed class CallRecordingMixer
 }
 
 /// <summary>
-/// Verbatim port of AndroMeld.Core.Calls.CallRecordingUpsampler (AndroMeld 2.1.1-3).
 /// 3x polyphase FIR upsampler (16,000 Hz -> 48,000 Hz) with 48-tap Blackman-windowed sinc filter.
 /// </summary>
 public sealed class CallRecordingUpsampler
@@ -218,6 +216,10 @@ public sealed class DirectPhoneCallService : IDisposable
     private uint _wavDataBytes;
     private string? _stagingWavPath;
     private string? _targetM4aPath;
+    private string _recordingCallerTitle = "";
+    private string _recordingDeviceArtist = "";
+    private byte[]? _recordingAvatarPng;
+    private DateTimeOffset _recordingStartedAt;
 
     public bool IsAudioOnHost => _isAudioOnHost;
     public bool IsMuted => _isMuted;
@@ -374,7 +376,12 @@ public sealed class DirectPhoneCallService : IDisposable
         }
     }
 
-    public void StartRecording(string? phoneNumber, string? customOutputDirectory = null)
+    public void StartRecording(
+        string? phoneNumber,
+        string? customOutputDirectory = null,
+        string? callerName = null,
+        string? deviceName = null,
+        byte[]? avatarPng = null)
     {
         lock (_gate)
         {
@@ -383,8 +390,15 @@ public sealed class DirectPhoneCallService : IDisposable
             Directory.CreateDirectory(dir);
             string safeNum = string.Concat((phoneNumber ?? "Call").Where(c => char.IsLetterOrDigit(c) || c == '+'));
             if (string.IsNullOrEmpty(safeNum)) safeNum = "Call";
-            string stamp = DateTime.Now.ToString("yyyy-MM-dd_HH.mm.ss");
+            _recordingStartedAt = DateTimeOffset.Now;
+            string stamp = _recordingStartedAt.ToString("yyyy-MM-dd_HH.mm.ss");
             string basePath = Path.Combine(dir, $"Call_{safeNum}_{stamp}");
+
+            _recordingCallerTitle = !string.IsNullOrWhiteSpace(callerName)
+                ? callerName!
+                : (!string.IsNullOrWhiteSpace(phoneNumber) ? phoneNumber! : "Phone Call");
+            _recordingDeviceArtist = !string.IsNullOrWhiteSpace(deviceName) ? deviceName! : "OpenMeld";
+            _recordingAvatarPng = avatarPng;
 
             _stagingWavPath = basePath + ".wav";
             _targetM4aPath = basePath + ".m4a";
@@ -433,6 +447,10 @@ public sealed class DirectPhoneCallService : IDisposable
         BinaryWriter? wavWriter;
         string? wavPath;
         string? m4aPath;
+        string callerTitle;
+        string deviceArtist;
+        byte[]? avatarPng;
+        DateTimeOffset startedAt;
         uint dataBytes;
 
         lock (_gate)
@@ -444,6 +462,10 @@ public sealed class DirectPhoneCallService : IDisposable
             wavWriter = _wavWriter;
             wavPath = _stagingWavPath;
             m4aPath = _targetM4aPath;
+            callerTitle = _recordingCallerTitle;
+            deviceArtist = _recordingDeviceArtist;
+            avatarPng = _recordingAvatarPng;
+            startedAt = _recordingStartedAt;
             _mixer = null;
             _upsampler = null;
             _wavStagingStream = null;
@@ -509,6 +531,22 @@ public sealed class DirectPhoneCallService : IDisposable
                     {
                         finalPath = m4aPath;
                         try { File.Delete(wavPath); } catch { }
+
+                        // Inject 1024x1024 waveform + caller avatar PNG cover & moov/udta/meta/ilst tags
+                        try
+                        {
+                            string subtitle = CallCoverArtRenderer.FormatTimestampSubtitle(startedAt);
+                            byte[]? coverPng = CallCoverArtRenderer.RenderPng("OpenMeld", callerTitle, subtitle, avatarPng, envelope);
+                            byte[] rawMp4 = await File.ReadAllBytesAsync(m4aPath);
+                            byte[] taggedMp4 = Mp4MetadataWriter.With(rawMp4, $"{callerTitle} ({startedAt:yyyy-MM-dd HH:mm})", deviceArtist, coverPng);
+                            string tmpTagged = m4aPath + ".meta.tmp";
+                            await File.WriteAllBytesAsync(tmpTagged, taggedMp4);
+                            File.Move(tmpTagged, m4aPath, overwrite: true);
+                        }
+                        catch
+                        {
+                            // Keep clean playable AAC .m4a if optional metadata rewrite is skipped
+                        }
                     }
                 }
                 else if (File.Exists(m4aPath))

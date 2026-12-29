@@ -45,6 +45,8 @@ OM_API int      om_surface_capture_bgra(void* handle, uint8_t* out_bgra, uint32_
 OM_API uint32_t om_surface_get_last_timing_us(void* handle);
 OM_API void     om_surface_set_right_click_mode(void* handle, int mode);
 OM_API void     om_surface_get_video_rect(void* handle, float* out_x, float* out_y, float* out_w, float* out_h);
+OM_API void     om_surface_hold_presentation(void* handle, int hold);
+OM_API void     om_surface_set_pc_keyboard_mode(void* handle, int pc_ime_enabled);
 OM_API void     om_surface_destroy(void* handle);
 
 // Legacy aliases kept for standalone camera preview surface
@@ -96,10 +98,12 @@ OM_API int   om_cf_create_placeholder(
     uint64_t file_size,
     int64_t modified_unix_ms);
 OM_API int   om_cf_enable_dir_population(const wchar_t* local_dir_path);
+OM_API int   om_cf_dehydrate_placeholder(const wchar_t* local_file_path);
 OM_API void  om_cf_unmount_device(void* mount_handle);
 
-// 4. Native Win32 IMM32 Cursor-Following IME, DWM Mica/Acrylic Chrome & Virtual Camera Probe
+// 4. Native Win32 IMM32 Cursor-Following IME, DWM Mica/Acrylic Chrome, Desktop DefView & Virtual Camera Probe
 OM_API void  om_ime_set_caret_pos(HWND hwnd, int caret_x, int caret_y, int caret_height);
 OM_API void  om_window_apply_fluent_chrome(HWND hwnd, int dark_mode);
+OM_API HWND  om_desktop_find_shelldll_defview(void);
 OM_API void* om_vcam_start(const wchar_t* friendly_name);
 OM_API void  om_vcam_stop(void* vcam_handle);

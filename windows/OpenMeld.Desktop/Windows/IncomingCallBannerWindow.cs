@@ -59,15 +59,15 @@ public sealed class IncomingCallBannerWindow : Window
         root.Children.Add(_callStateText);
 
         var btnRow1 = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
-        _answerBtn = MakeBtn("📞 接听", () => SendCallAction("answer", null));
+        _answerBtn = MakeBtn("接听", () => SendCallAction("answer", null));
         _answerBtn.Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(22, 163, 74));
-        _hangupBtn = MakeBtn("✖ 挂断", () => SendCallAction("hangup", null));
+        _hangupBtn = MakeBtn("挂断", () => SendCallAction("hangup", null));
         _hangupBtn.Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(220, 38, 38));
 
-        _muteBtn = MakeBtn("🎙 静音", () =>
+        _muteBtn = MakeBtn("静音", () =>
         {
             _isMuted = !_isMuted;
-            _muteBtn.Content = _isMuted ? "🔇 已静音" : "🎙 静音";
+            _muteBtn.Content = _isMuted ? "已静音" : "静音";
             SendCallAction("set_mute", _isMuted ? "true" : "false");
         });
 
@@ -77,34 +77,34 @@ public sealed class IncomingCallBannerWindow : Window
         root.Children.Add(btnRow1);
 
         var btnRow2 = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
-        _routeBtn = MakeBtn("🎧 切至电脑蓝牙", async () =>
+        _routeBtn = MakeBtn("切至电脑蓝牙", async () =>
         {
             _onBluetooth = !_onBluetooth;
             if (_onBluetooth)
             {
                 await MeldClientController.Instance.CallAudio.ConnectBluetoothHandsFreeAsync();
                 SendCallAction("route_to_bluetooth", null);
-                _routeBtn.Content = "📱 切回手机听筒";
+                _routeBtn.Content = "切回手机听筒";
             }
             else
             {
                 SendCallAction("route_to_phone", null);
-                _routeBtn.Content = "🎧 切至电脑蓝牙";
+                _routeBtn.Content = "切至电脑蓝牙";
             }
         });
 
-        _recordBtn = MakeBtn("⏺ 录音", () =>
+        _recordBtn = MakeBtn("录音", () =>
         {
             var svc = MeldClientController.Instance.CallAudio;
             if (!svc.IsRecordingCall)
             {
                 svc.StartCallRecording(_phoneNumber);
-                _recordBtn.Content = "⏹ 停止录音";
+                _recordBtn.Content = "停止录音";
             }
             else
             {
                 string? saved = svc.StopCallRecording();
-                _recordBtn.Content = "⏺ 录音";
+                _recordBtn.Content = "录音";
                 if (saved != null)
                 {
                     MeldClientController.Instance.Log($"通话录音已保存至: {saved}");
@@ -144,13 +144,13 @@ public sealed class IncomingCallBannerWindow : Window
         };
 
         _answerBtn.Visibility = state == "ringing" ? Visibility.Visible : Visibility.Collapsed;
-        _muteBtn.Content = _isMuted ? "🔇 已静音" : "🎙 静音";
-        _routeBtn.Content = _onBluetooth ? "📱 切回手机听筒" : "🎧 切至电脑蓝牙";
+        _muteBtn.Content = _isMuted ? "已静音" : "静音";
+        _routeBtn.Content = _onBluetooth ? "切回手机听筒" : "切至电脑蓝牙";
 
         if (state == "idle" || state == "ended")
         {
             MeldClientController.Instance.CallAudio.StopCallRecording();
-            _recordBtn.Content = "⏺ 录音";
+            _recordBtn.Content = "录音";
             Hide();
         }
         else

@@ -44,6 +44,29 @@ public sealed class ConnectedDeviceInfo
     public string TransportType { get; set; } = "usb";
 }
 
+public sealed class DeviceClipboardSnapshot
+{
+    public ClipboardContent Content { get; init; } = ClipboardContent.FromText("");
+    public BitmapSource? ImageBitmap { get; init; }
+    public string? TempPngPath { get; init; }
+    public DateTimeOffset ReceivedAt { get; init; } = DateTimeOffset.Now;
+}
+
+public sealed class McpStepRecord
+{
+    public string Id { get; init; } = Guid.NewGuid().ToString("N");
+    public string TaskName { get; init; } = "Android Use AI 任务";
+    public string Command { get; init; } = "observe";
+    public string State { get; set; } = "completed";
+    public string Summary { get; init; } = "";
+    public string PackageName { get; init; } = "";
+    public int? RefId { get; init; }
+    public Rect? ElementBoundsPx { get; init; }
+    public Point? TapPx { get; init; }
+    public Point? SwipeEndPx { get; init; }
+    public DateTimeOffset Timestamp { get; init; } = DateTimeOffset.Now;
+}
+
 public sealed class MeldClientController : IDisposable
 {
     public static MeldClientController Instance { get; } = new();
@@ -65,6 +88,12 @@ public sealed class MeldClientController : IDisposable
     private readonly ConcurrentDictionary<string, BitmapSource> _iconCache = new();
     private readonly ConcurrentDictionary<string, ConnectedDeviceInfo> _connectedDevices = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _pendingExplorerWrites = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DeviceClipboardSnapshot> _latestDeviceClipboards = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (string PackageName, string Label)> _latestForegroundApps = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, JsonArray> _cachedAppsByDevice = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, List<McpStepRecord>> _mcpStepsByDevice = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, bool> _mcpPausedByDevice = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<Window, string> _openMirrorWindows = new();
 
     private readonly ConcurrentDictionary<(string Serial, int DisplayId), Action<VideoPacket>> _videoSinks = new();
     private readonly ConcurrentDictionary<(string Serial, int DisplayId), VideoPacket> _cachedSpsPps = new();
@@ -81,6 +110,10 @@ public sealed class MeldClientController : IDisposable
     public event Action<string, int, int, int, byte[]>? UnboundWidgetFrameReceived;
     public event Action<string>? LogAppended;
     public event Action? ConnectedDevicesChanged;
+    public event Action<string>? DeviceClipboardChanged;
+    public event Action<string>? McpActivityChanged;
+    public event Action<string, string, long, long, bool>? FileTransferProgressChanged;
+    public event Action<string, string, string, ImageSource?, Window?>? OpenFusionAppRequested;
 
     public string PayloadDir => Path.Combine(AppContext.BaseDirectory, "Payload");
     public string DexPath => Path.Combine(PayloadDir, "openmeld-server.dex");
@@ -118,6 +151,130 @@ public sealed class MeldClientController : IDisposable
 
     public ConnectedDeviceInfo? GetDeviceInfo(string serial) =>
         !string.IsNullOrEmpty(serial) && _connectedDevices.TryGetValue(serial, out var info) ? info : null;
+
+    public DeviceClipboardSnapshot? GetLatestDeviceClipboard(string serial) =>
+        !string.IsNullOrEmpty(serial) && _latestDeviceClipboards.TryGetValue(serial, out var snap) ? snap : null;
+
+    public (string PackageName, string Label)? GetLatestForegroundApp(string serial) =>
+        !string.IsNullOrEmpty(serial) && _latestForegroundApps.TryGetValue(serial, out var fg) ? fg : null;
+
+    public JsonArray GetCachedApps(string serial) =>
+        !string.IsNullOrEmpty(serial) && _cachedAppsByDevice.TryGetValue(serial, out var arr) ? arr : new JsonArray();
+
+    public void RegisterOpenMirrorWindow(Window window, string serial)
+    {
+        if (!string.IsNullOrEmpty(serial)) _openMirrorWindows[window] = serial;
+    }
+
+    public void UnregisterOpenMirrorWindow(Window window) =>
+        _openMirrorWindows.TryRemove(window, out _);
+
+    public bool HasActiveOrVisibleMirrorWindow(string serial) =>
+        _openMirrorWindows.Any(kv => string.Equals(kv.Value, serial, StringComparison.Ordinal) && kv.Key.IsVisible);
+
+    public void RequestOpenFusionApp(string serial, string packageName, string label, ImageSource? icon = null, Window? besideWindow = null) =>
+        OpenFusionAppRequested?.Invoke(serial, packageName, label, icon, besideWindow);
+
+    public IReadOnlyList<McpStepRecord> GetMcpSteps(string serial)
+    {
+        if (string.IsNullOrEmpty(serial) || !_mcpStepsByDevice.TryGetValue(serial, out var list))
+        {
+            return Array.Empty<McpStepRecord>();
+        }
+        lock (list) return list.ToArray();
+    }
+
+    public bool IsMcpPaused(string serial) =>
+        !string.IsNullOrEmpty(serial) && _mcpPausedByDevice.TryGetValue(serial, out bool paused) && paused;
+
+    public void SetMcpPaused(string serial, bool paused, string? reason = null)
+    {
+        if (string.IsNullOrEmpty(serial)) return;
+        _mcpPausedByDevice[serial] = paused;
+        SendControl(serial, new { type = "mcp_set_paused", paused });
+        if (!string.IsNullOrEmpty(reason))
+        {
+            RecordMcpStep(serial, new McpStepRecord
+            {
+                Command = paused ? "pause" : "resume",
+                State = paused ? "waitingForUser" : "started",
+                Summary = reason
+            });
+        }
+        else
+        {
+            McpActivityChanged?.Invoke(serial);
+        }
+    }
+
+    public void ClearMcpSteps(string serial)
+    {
+        if (string.IsNullOrEmpty(serial)) return;
+        if (_mcpStepsByDevice.TryGetValue(serial, out var list))
+        {
+            lock (list) list.Clear();
+        }
+        McpActivityChanged?.Invoke(serial);
+    }
+
+    public void RecordMcpStep(string serial, McpStepRecord step)
+    {
+        if (string.IsNullOrEmpty(serial)) return;
+        var list = _mcpStepsByDevice.GetOrAdd(serial, _ => new List<McpStepRecord>());
+        lock (list)
+        {
+            int existingIdx = list.FindIndex(x => x.Id == step.Id);
+            if (existingIdx >= 0) list[existingIdx] = step;
+            else list.Add(step);
+            while (list.Count > 200) list.RemoveAt(0);
+        }
+        McpActivityChanged?.Invoke(serial);
+    }
+
+    public async Task<(int FileCount, long FreedBytes)> ReleaseLocalCloudCacheAsync(string serial)
+    {
+        string? mountRoot = GetMountedPath(serial);
+        if (string.IsNullOrEmpty(mountRoot) || !Directory.Exists(mountRoot))
+        {
+            return (0, 0L);
+        }
+
+        return await Task.Run(() =>
+        {
+            int dehydratedFiles = 0;
+            long freedBytes = 0;
+            const FileAttributes RecallOnDataAccess = (FileAttributes)0x00400000;
+            const FileAttributes Pinned = (FileAttributes)0x00080000;
+
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(mountRoot, "*", SearchOption.AllDirectories))
+                {
+                    try
+                    {
+                        var fi = new FileInfo(file);
+                        var attrs = fi.Attributes;
+                        bool isHydratedPlaceholder = (attrs & FileAttributes.ReparsePoint) != 0
+                            && (attrs & RecallOnDataAccess) == 0
+                            && (attrs & Pinned) == 0;
+                        if (!isHydratedPlaceholder) continue;
+
+                        long len = fi.Length;
+                        if (NativeMethods.DehydratePlaceholderSafe(file) == 0)
+                        {
+                            dehydratedFiles++;
+                            freedBytes += len;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+
+            Log($"已释放本地云同步缓存：{dehydratedFiles} 个文件 ({freedBytes / (1024.0 * 1024.0):F2} MB)");
+            return (dehydratedFiles, freedBytes);
+        });
+    }
 
     public int GetDevicePhoneDensityDpi(string serial)
     {
@@ -408,6 +565,7 @@ public sealed class MeldClientController : IDisposable
                             {
                                 Buffer.MemoryCopy((void*)rustBuf, (void*)outBuf, length, copyBytes);
                             }
+                            FileTransferProgressChanged?.Invoke(serial, Path.GetFileName(normalized), (long)(offset + copyBytes), (long)(offset + copyBytes), copyBytes < length);
                         }
                         outRead = copyBytes;
                         return 0;
@@ -555,8 +713,10 @@ public sealed class MeldClientController : IDisposable
         accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref basePtr);
         try
         {
+            FileTransferProgressChanged?.Invoke(serial, fileName, 0, length, false);
             byte* dataPtr = basePtr + accessor.PointerOffset;
             int rc = NativeMethods.meld_fs_write_file_ptr(_engine, serialUtf8, remoteUtf8, (IntPtr)dataPtr, (UIntPtr)(ulong)length);
+            FileTransferProgressChanged?.Invoke(serial, fileName, length, length, true);
             return rc == 0;
         }
         finally
@@ -730,6 +890,7 @@ public sealed class MeldClientController : IDisposable
     public void PushDesktopClipboardToDevice(string serial, bool pasteNow = false, int targetDisplayId = 0)
     {
         if (_engine == IntPtr.Zero || string.IsNullOrEmpty(serial)) return;
+        if (!pasteNow && !MeldPreferences.Instance.ClipboardAutoSync) return;
         try
         {
             uint seq = NativeMethods.GetClipboardSequenceNumber();
@@ -789,7 +950,7 @@ public sealed class MeldClientController : IDisposable
         Log($"已发送文本至手机剪贴板 ({text.Length} 字符)");
     }
 
-    private static ClipboardContent? ExtractDesktopClipboardContent()
+    public static ClipboardContent? ExtractDesktopClipboardContent()
     {
         if (Clipboard.ContainsImage())
         {
@@ -875,7 +1036,8 @@ public sealed class MeldClientController : IDisposable
         {
             string outDir = Path.Combine(Path.GetTempPath(), "OpenMeldDragOut");
             Directory.CreateDirectory(outDir);
-            string localFile = Path.Combine(outDir, Path.GetFileName(remotePath));
+            string safeFileName = DragOutFileNames.SanitizeSingle(Path.GetFileName(remotePath));
+            string localFile = Path.Combine(outDir, safeFileName);
 
             const uint chunkSize = 1024 * 1024; // 1 MiB streaming chunks (zero 32 MiB single buffer allocation)
             ulong offset = 0;
@@ -966,6 +1128,26 @@ public sealed class MeldClientController : IDisposable
                 ConnectedDevicesChanged?.Invoke();
                 SendControl(serial, new { type = "set_audio_headphone_exception", enabled = MeldPreferences.Instance.AudioHeadphoneYield });
             }
+            else if (type == "list_apps_response")
+            {
+                if (node["apps"] is JsonArray appsArr)
+                {
+                    _cachedAppsByDevice[serial] = JsonNode.Parse(appsArr.ToJsonString())!.AsArray();
+                }
+            }
+            else if (type == "foreground_app_changed")
+            {
+                string fgPkg = node["package_name"]?.GetValue<string>() ?? "";
+                string fgLbl = node["label"]?.GetValue<string>() ?? fgPkg;
+                if (!string.IsNullOrEmpty(fgPkg))
+                {
+                    _latestForegroundApps[serial] = (fgPkg, fgLbl);
+                }
+            }
+            else if (type == "mcp_activity_step")
+            {
+                HandleInboundMcpStep(serial, node);
+            }
             else if (type == "clipboard_update")
             {
                 HandleInboundAndroidClipboard(serial, node);
@@ -980,15 +1162,17 @@ public sealed class MeldClientController : IDisposable
                 bool paused = node["forwarding_paused"]?.GetValue<bool>() ?? false;
                 if (extHp && paused)
                 {
-                    Log("🎧 检测到手机已连接耳机，音频已自动礼让至手机端播放");
+                    Log("检测到手机已连接耳机，音频已自动礼让至手机端播放");
                 }
             }
             else if (type == "notification_posted")
             {
+                string pkg = node["package_name"]?.GetValue<string>() ?? "";
                 string app = node["app_name"]?.GetValue<string>() ?? "Android";
                 string title = node["title"]?.GetValue<string>() ?? "";
                 string body = node["body"]?.GetValue<string>() ?? "";
                 string category = node["category"]?.GetValue<string>() ?? "active";
+                bool isAppMuted = MeldPreferences.Instance.IsNotificationPackageMuted(pkg);
                 string? otp = node["otp_code"]?.GetValue<string>();
                 if (string.IsNullOrEmpty(otp))
                 {
@@ -998,7 +1182,7 @@ public sealed class MeldClientController : IDisposable
                         obj["otp_code"] = otp;
                     }
                 }
-                if (category != "media" && category != "silent")
+                if (category != "media" && category != "silent" && !isAppMuted)
                 {
                     string toastTitle = !string.IsNullOrEmpty(otp) ? $"[验证码 {otp}] {app} · {title}" : $"{app} · {title}";
                     DesktopToastRequested?.Invoke(toastTitle, body, otp ?? "");
@@ -1007,6 +1191,53 @@ public sealed class MeldClientController : IDisposable
             ControlMessageReceived?.Invoke(serial, node);
         }
         catch { }
+    }
+
+    private void HandleInboundMcpStep(string serial, JsonNode node)
+    {
+        string id = node["id"]?.GetValue<string>() ?? Guid.NewGuid().ToString("N");
+        string taskName = node["task_name"]?.GetValue<string>() ?? "Android Use AI 任务";
+        string cmd = node["command"]?.GetValue<string>() ?? "observe";
+        string state = node["state"]?.GetValue<string>() ?? "completed";
+        string summary = node["summary"]?.GetValue<string>() ?? cmd;
+        string pkg = node["package_name"]?.GetValue<string>() ?? "";
+        int? refId = node["ref"]?.GetValue<int>();
+
+        Rect? bounds = null;
+        if (node["bounds_left"] != null && node["bounds_top"] != null && node["bounds_right"] != null && node["bounds_bottom"] != null)
+        {
+            double l = node["bounds_left"]!.GetValue<double>();
+            double t = node["bounds_top"]!.GetValue<double>();
+            double r = node["bounds_right"]!.GetValue<double>();
+            double b = node["bounds_bottom"]!.GetValue<double>();
+            if (r > l && b > t) bounds = new Rect(l, t, r - l, b - t);
+        }
+
+        Point? tap = null;
+        if (node["x"] != null && node["y"] != null)
+        {
+            tap = new Point(node["x"]!.GetValue<double>(), node["y"]!.GetValue<double>());
+        }
+
+        Point? swipeEnd = null;
+        if (node["end_x"] != null && node["end_y"] != null)
+        {
+            swipeEnd = new Point(node["end_x"]!.GetValue<double>(), node["end_y"]!.GetValue<double>());
+        }
+
+        RecordMcpStep(serial, new McpStepRecord
+        {
+            Id = id,
+            TaskName = taskName,
+            Command = cmd,
+            State = state,
+            Summary = summary,
+            PackageName = pkg,
+            RefId = refId,
+            ElementBoundsPx = bounds,
+            TapPx = tap,
+            SwipeEndPx = swipeEnd
+        });
     }
 
     private void HandleInboundAndroidClipboard(string serial, JsonNode node)
@@ -1028,39 +1259,89 @@ public sealed class MeldClientController : IDisposable
             bmp.Freeze();
 
             string pixelSha = ClipboardContent.ComputePixelSha256(bmp);
-            if (!ClipboardLedger.AcceptDevice(serial, "image:" + pixelSha)) return;
-
             Directory.CreateDirectory(ClipboardTempDir);
             string pngPath = Path.Combine(ClipboardTempDir, $"Clip_{pixelSha[..16]}.png");
             File.WriteAllBytes(pngPath, pngBytes);
 
-            Application.Current?.Dispatcher.BeginInvoke(() =>
+            var contentObj = ClipboardContent.FromBitmap(bmp, pngBytes);
+            if (contentObj != null)
             {
-                try
+                _latestDeviceClipboards[serial] = new DeviceClipboardSnapshot
                 {
-                    var dataObj = new DataObject();
-                    dataObj.SetImage(bmp);
-                    var dropList = new StringCollection { pngPath };
-                    dataObj.SetFileDropList(dropList);
-                    Clipboard.SetDataObject(dataObj, true);
-                    ClipboardLedger.RecordWrite(NativeMethods.GetClipboardSequenceNumber());
-                }
-                catch { }
-            });
+                    Content = contentObj,
+                    ImageBitmap = bmp,
+                    TempPngPath = pngPath,
+                    ReceivedAt = DateTimeOffset.Now
+                };
+                DeviceClipboardChanged?.Invoke(serial);
+            }
+
+            if (!MeldPreferences.Instance.ClipboardAutoSync) return;
+            if (!ClipboardLedger.AcceptDevice(serial, "image:" + pixelSha)) return;
+
+            WriteSnapshotToWindowsClipboard(bmp, pngPath, null);
         }
         else if (!string.IsNullOrEmpty(txt))
         {
-            if (!ClipboardLedger.AcceptDevice(serial, "text:" + txt)) return;
-            Application.Current?.Dispatcher.BeginInvoke(() =>
+            var contentObj = ClipboardContent.FromText(txt);
+            _latestDeviceClipboards[serial] = new DeviceClipboardSnapshot
             {
-                try
+                Content = contentObj,
+                ReceivedAt = DateTimeOffset.Now
+            };
+            DeviceClipboardChanged?.Invoke(serial);
+
+            if (!MeldPreferences.Instance.ClipboardAutoSync) return;
+            if (!ClipboardLedger.AcceptDevice(serial, "text:" + txt)) return;
+            WriteSnapshotToWindowsClipboard(null, null, txt);
+        }
+    }
+
+    public void CopyDeviceSnapshotToWindowsClipboard(DeviceClipboardSnapshot snapshot)
+    {
+        if (snapshot.ImageBitmap != null)
+        {
+            string? pngPath = snapshot.TempPngPath;
+            if (string.IsNullOrEmpty(pngPath) && snapshot.Content.PngBytes is { Length: > 0 })
+            {
+                Directory.CreateDirectory(ClipboardTempDir);
+                pngPath = Path.Combine(ClipboardTempDir, $"Clip_{snapshot.Content.Sha256Hex[..Math.Min(16, snapshot.Content.Sha256Hex.Length)]}.png");
+                File.WriteAllBytes(pngPath, snapshot.Content.PngBytes);
+            }
+            WriteSnapshotToWindowsClipboard(snapshot.ImageBitmap, pngPath, null);
+        }
+        else if (!string.IsNullOrEmpty(snapshot.Content.Text))
+        {
+            WriteSnapshotToWindowsClipboard(null, null, snapshot.Content.Text);
+        }
+    }
+
+    private void WriteSnapshotToWindowsClipboard(BitmapSource? bmp, string? pngPath, string? text)
+    {
+        Application.Current?.Dispatcher.BeginInvoke(() =>
+        {
+            try
+            {
+                if (bmp != null)
                 {
-                    Clipboard.SetText(txt);
+                    var dataObj = new DataObject();
+                    dataObj.SetImage(bmp);
+                    if (!string.IsNullOrEmpty(pngPath) && File.Exists(pngPath))
+                    {
+                        var dropList = new StringCollection { pngPath };
+                        dataObj.SetFileDropList(dropList);
+                    }
+                    Clipboard.SetDataObject(dataObj, true);
                     ClipboardLedger.RecordWrite(NativeMethods.GetClipboardSequenceNumber());
                 }
-                catch { }
-            });
-        }
+                else if (!string.IsNullOrEmpty(text))
+                {
+                    Clipboard.SetText(text);
+                    ClipboardLedger.RecordWrite(NativeMethods.GetClipboardSequenceNumber());
+                }
+            }
+            catch { }
+        });
     }
 
     private void HandleOpenUrlOnHost(string serial, JsonNode node)
@@ -1077,7 +1358,7 @@ public sealed class MeldClientController : IDisposable
             {
                 Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
                 opened = true;
-                Log($"🌐 已在电脑默认浏览器打开手机链接: {uri.AbsoluteUri}");
+                Log($"已在电脑默认浏览器打开手机链接: {uri.AbsoluteUri}");
             }
             catch { }
         }
@@ -1182,7 +1463,7 @@ public sealed class MeldClientController : IDisposable
     /// </summary>
     public async Task<int> RunAutomatedDeviceVerificationAsync(string serial)
     {
-        Console.WriteLine($"[VERIFY-V3] Starting comprehensive AndroMeld-parity E2E verification on {serial}...");
+        Console.WriteLine($"[VERIFY-V3] Starting comprehensive OpenMeld E2E verification on {serial}...");
         var tcsHello = new TaskCompletionSource<JsonNode>();
         var tcsOpened = new TaskCompletionSource<int>();
         var tcsResizedForWindow = new TaskCompletionSource<(int W, int H)>();

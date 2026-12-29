@@ -14,8 +14,8 @@ namespace OpenMeld.Desktop.Windows;
 
 /// <summary>
 /// Borderless desktop-pinned Android Widget window parented to Progman/WorkerW -> SHELLDLL_DefView
-/// (1:1 AndroMeld DesktopWidgetPanel parity: immune to Win+D "Show Desktop", survives Explorer TaskbarCreated restarts,
-/// snaps to a 92x92 DIP desktop grid with layout.json persistence, and forwards taps & wheel scrolls).
+/// (immune to Win+D "Show Desktop", survives Explorer TaskbarCreated restarts,
+/// snaps to a 92x92 DIP desktop grid with layout persistence, and forwards taps &amp; wheel scrolls).
 /// </summary>
 public sealed class DesktopWidgetWindow : Window
 {
@@ -77,7 +77,7 @@ public sealed class DesktopWidgetWindow : Window
         };
 
         var ctxMenu = new ContextMenu();
-        var moveItem = new MenuItem { Header = "✥ 拖动调整位置 (或按住 Alt 拖动)", IsCheckable = true };
+        var moveItem = new MenuItem { Header = "拖动调整位置 (或按住 Alt 拖动)", IsCheckable = true };
         moveItem.Click += (_, _) =>
         {
             _moveMode = moveItem.IsChecked;
@@ -85,15 +85,15 @@ public sealed class DesktopWidgetWindow : Window
                 ? new SolidColorBrush(Color.FromRgb(59, 130, 246))
                 : new SolidColorBrush(Color.FromArgb(45, 255, 255, 255));
         };
-        var desktopPinItem = new MenuItem { Header = "🖥 钉在桌面壁纸层 (免疫 Win+D 显示桌面)", IsCheckable = true, IsChecked = true };
+        var desktopPinItem = new MenuItem { Header = "钉在桌面壁纸层 (免疫 Win+D 显示桌面)", IsCheckable = true, IsChecked = true };
         desktopPinItem.Click += (_, _) =>
         {
             _pinToDesktopLayer = desktopPinItem.IsChecked;
             BindToDesktopShellLayer();
         };
-        var snapItem = new MenuItem { Header = "📏 对齐 92px 桌面网格" };
+        var snapItem = new MenuItem { Header = "对齐 92×92 桌面网格" };
         snapItem.Click += (_, _) => SnapToDesktopGridAndPersist();
-        var closeItem = new MenuItem { Header = "🗑 移除此桌面小组件" };
+        var closeItem = new MenuItem { Header = "移除此桌面小组件" };
         closeItem.Click += (_, _) => Close();
 
         ctxMenu.Items.Add(moveItem);
@@ -126,6 +126,23 @@ public sealed class DesktopWidgetWindow : Window
                 widget_id = _widgetId,
                 x = ax,
                 y = ay
+            });
+        };
+
+        _card.MouseWheel += (_, e) =>
+        {
+            var pt = e.GetPosition(_image);
+            float ax = (float)(pt.X / Math.Max(1.0, _image.ActualWidth) * _remoteW);
+            float ay = (float)(pt.Y / Math.Max(1.0, _image.ActualHeight) * _remoteH);
+            float dy = e.Delta / 120.0f;
+            MeldClientController.Instance.SendControl(_serial, new
+            {
+                type = "widget_scroll",
+                widget_id = _widgetId,
+                x = ax,
+                y = ay,
+                dx = 0.0f,
+                dy
             });
         };
 
@@ -170,7 +187,7 @@ public sealed class DesktopWidgetWindow : Window
 
         if (_pinToDesktopLayer)
         {
-            IntPtr desktopShell = NativeMethods.FindDesktopShellView();
+            IntPtr desktopShell = NativeMethods.FindDesktopShellViewSafe();
             if (desktopShell != IntPtr.Zero)
             {
                 Topmost = false;

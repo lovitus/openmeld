@@ -1,4 +1,5 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -74,6 +75,13 @@ impl WireFrame {
             frame_type: FrameType::ControlJson,
             payload: Bytes::from(json),
         })
+    }
+
+    pub fn raw_control_json(raw_json: impl Into<Bytes>) -> Self {
+        Self {
+            frame_type: FrameType::ControlJson,
+            payload: raw_json.into(),
+        }
     }
 
     pub fn encode(&self) -> Bytes {
@@ -252,6 +260,13 @@ impl FastInputEvent {
     pub const LEGACY_PAYLOAD_LEN: usize = 39;
     pub const PAYLOAD_LEN: usize = 43;
 
+    /// Returns true if this fast-input packet is a Move (`action == 2`) or Hover (`kind == 5`)
+    /// eligible for in-place coordinate coalescing when queued behind another un-flushed packet
+    /// with the same `(kind, display_id, pointer_count)`.
+    pub fn is_coalesceable_move_or_hover(&self) -> bool {
+        self.action == 2 || self.kind == 5
+    }
+
     pub fn to_wire_frame(&self) -> WireFrame {
         let mut buf = BytesMut::with_capacity(Self::PAYLOAD_LEN);
         buf.put_u8(self.kind);
@@ -332,6 +347,7 @@ pub enum CallAction {
     Decline,
     Hangup,
     Dial,
+    OpenDialer,
     SendDtmf,
     SetMute,
     SetSpeaker,
@@ -351,6 +367,8 @@ pub struct AppEntry {
     pub version_name: String,
     #[serde(default)]
     pub is_system: bool,
+    #[serde(default)]
+    pub is_game: bool,
     #[serde(default)]
     pub icon_png_b64: Option<String>,
 }
@@ -385,6 +403,20 @@ pub struct LargeFileItem {
     pub bytes: u64,
     #[serde(default)]
     pub modified_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageAppStat {
+    #[serde(default)]
+    pub package_name: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub app_bytes: u64,
+    #[serde(default)]
+    pub data_bytes: u64,
+    #[serde(default)]
+    pub cache_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -599,6 +631,12 @@ pub enum ControlMessage {
         #[serde(default)]
         top_px: i32,
     },
+    SetDisplayNightMode {
+        #[serde(default)]
+        display_id: i32,
+        #[serde(default, alias = "enabled")]
+        dark_mode: bool,
+    },
     SecureWindowChanged {
         #[serde(default)]
         display_id: i32,
@@ -750,6 +788,16 @@ pub enum ControlMessage {
     NotificationRemoved {
         #[serde(default)]
         key: String,
+    },
+    NotificationDismiss {
+        #[serde(default)]
+        key: String,
+    },
+    NotificationSnooze {
+        #[serde(default)]
+        key: String,
+        #[serde(default, alias = "snooze_ms")]
+        duration_ms: u64,
     },
     NotificationReply {
         #[serde(default)]
@@ -912,6 +960,8 @@ pub enum ControlMessage {
         categories: Vec<StorageCategory>,
         #[serde(default)]
         largest_files: Vec<LargeFileItem>,
+        #[serde(default)]
+        app_stats: Vec<StorageAppStat>,
     },
     // Drag & Drop Bridge
     DragDropReceivedOnAndroid {
@@ -979,10 +1029,14 @@ pub enum ControlMessage {
         req_id: u64,
         #[serde(default)]
         include_screenshot: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_id: Option<i32>,
     },
     McpObserveResponse {
         #[serde(default)]
         req_id: u64,
+        #[serde(default)]
+        display_id: i32,
         #[serde(default)]
         display_width: i32,
         #[serde(default)]
@@ -998,6 +1052,236 @@ pub enum ControlMessage {
         #[serde(default)]
         screenshot_png_b64: Option<String>,
     },
+    McpActivityStep {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        step_id: u64,
+        #[serde(default)]
+        task_id: String,
+        #[serde(default)]
+        task_name: String,
+        #[serde(default)]
+        command: String,
+        #[serde(default)]
+        tool: String,
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        state: String,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        package_name: String,
+        #[serde(default)]
+        display_id: i32,
+        #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+        element_ref: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bounds: Option<[i32; 4]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bounds_left: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bounds_top: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bounds_right: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bounds_bottom: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_x: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_y: Option<f32>,
+        #[serde(default)]
+        timestamp_ms: i64,
+        #[serde(default)]
+        paused: bool,
+    },
+    #[serde(alias = "mcp_set_paused")]
+    SetMcpPaused {
+        #[serde(default)]
+        paused: bool,
+    },
+}
+
+impl ControlMessage {
+    /// Returns true for real-time interactive, flow-control, IME, audio, and display control messages
+    /// that must always drain ahead of bulk `FileChunk` transfers.
+    pub fn is_realtime_priority(&self) -> bool {
+        matches!(
+            self,
+            ControlMessage::DesktopHello { .. }
+                | ControlMessage::FrameAck { .. }
+                | ControlMessage::RequestSyncFrame { .. }
+                | ControlMessage::ImeCommitText { .. }
+                | ControlMessage::ImeSetComposing { .. }
+                | ControlMessage::ImeKeyAction { .. }
+                | ControlMessage::ImeEditorCommand { .. }
+                | ControlMessage::SetImeBridgeEnabled { .. }
+                | ControlMessage::CallCommand { .. }
+                | ControlMessage::SetCallAudioOnHost { .. }
+                | ControlMessage::SetAudioEnabled { .. }
+                | ControlMessage::SetAudioHeadphoneException { .. }
+                | ControlMessage::SetDisplayPower { .. }
+                | ControlMessage::SetDisplayNightMode { .. }
+                | ControlMessage::SetForwardedInsets { .. }
+                | ControlMessage::ResizeVirtualDisplay { .. }
+                | ControlMessage::OpenMainDisplay { .. }
+                | ControlMessage::OpenMeldAppDisplay { .. }
+                | ControlMessage::CloseDisplay { .. }
+                | ControlMessage::RotateMainDisplay
+        )
+    }
+}
+
+/// 12-Character Base32 + Luhn-mod-32 single-use ConnectCode (`ConnectCode.cs` 1:1 parity):
+/// - Alphabet: `"123456789ABCDEFGHJKMNPQRSTUVWXYZ"` (32 symbols; normalizes `i/I/l/L` -> `'1'`, strips spaces/tabs/hyphens)
+/// - Symbols `0..10` = 55-bit big-endian value: `(version_code_14b << 41) | (ticket_40b << 1) | 0` (bit 0 must be even `0`)
+/// - Symbol `11` = Luhn-mod-32 check symbol over the 11 5-bit indices (alternating weights `2, 1` right-to-left).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecodedConnectCode {
+    pub code: String,
+    pub normalized: String,
+    pub grouped: String,
+    pub encoded_ticket: String,
+    pub ticket: u64,
+    pub version_code: u16,
+}
+
+pub struct ConnectCode;
+
+impl ConnectCode {
+    pub const ALPHABET: &'static [u8; 32] = b"123456789ABCDEFGHJKMNPQRSTUVWXYZ";
+    pub const LENGTH: usize = 12;
+    pub const GROUP_SIZE: usize = 4;
+    pub const TICKET_MASK: u64 = 0xFF_FFFF_FFFF; // 40 bits
+    pub const VERSION_MASK: u16 = 0x3FFF; // 14 bits
+
+    pub fn normalize(code: &str) -> String {
+        let mut out = String::with_capacity(code.len());
+        for ch in code.chars() {
+            let upper = ch.to_ascii_uppercase();
+            match upper {
+                'I' | 'L' => out.push('1'),
+                ' ' | '\t' | '-' => {}
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
+    pub fn grouped(normalized: &str) -> String {
+        let chars: Vec<char> = normalized.chars().collect();
+        chars
+            .chunks(Self::GROUP_SIZE)
+            .map(|c| c.iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join("-")
+    }
+
+    pub fn encode_ticket(ticket: u64) -> String {
+        let masked = ticket & Self::TICKET_MASK;
+        let mut out = String::with_capacity(8);
+        for i in 0..8 {
+            let shift = 40 - 5 * (i + 1);
+            let idx = ((masked >> shift) & 0x1F) as usize;
+            out.push(Self::ALPHABET[idx] as char);
+        }
+        out
+    }
+
+    fn check_symbol(values: &[usize; 11]) -> char {
+        let base = Self::ALPHABET.len(); // 32
+        let mut factor = 2usize;
+        let mut sum = 0usize;
+        for &val in values.iter().rev() {
+            let addend = factor * val;
+            factor = if factor == 2 { 1 } else { 2 };
+            sum += (addend / base) + (addend % base);
+        }
+        let check_idx = (base - (sum % base)) % base;
+        Self::ALPHABET[check_idx] as char
+    }
+
+    pub fn encode(ticket: u64, version_code: u16) -> DecodedConnectCode {
+        let clean_ticket = ticket & Self::TICKET_MASK;
+        let clean_ver = version_code & Self::VERSION_MASK;
+        let packed_55: u64 = ((clean_ver as u64) << 41) | (clean_ticket << 1);
+
+        let mut values = [0usize; 11];
+        let mut normalized = String::with_capacity(Self::LENGTH);
+        for (i, slot) in values.iter_mut().enumerate() {
+            let shift = 55 - 5 * (i + 1);
+            let idx = ((packed_55 >> shift) & 0x1F) as usize;
+            *slot = idx;
+            normalized.push(Self::ALPHABET[idx] as char);
+        }
+        normalized.push(Self::check_symbol(&values));
+        let grouped = Self::grouped(&normalized);
+
+        DecodedConnectCode {
+            code: normalized.clone(),
+            normalized,
+            grouped,
+            encoded_ticket: Self::encode_ticket(clean_ticket),
+            ticket: clean_ticket,
+            version_code: clean_ver,
+        }
+    }
+
+    pub fn generate(version_code: u16) -> DecodedConnectCode {
+        let mut rng = rand::thread_rng();
+        let mut ticket: u64 = rng.gen::<u64>() & Self::TICKET_MASK;
+        if ticket == 0 {
+            ticket = 1;
+        }
+        Self::encode(ticket, version_code)
+    }
+
+    pub fn decode(code: &str) -> Option<DecodedConnectCode> {
+        let normalized = Self::normalize(code);
+        if normalized.len() != Self::LENGTH || !normalized.is_ascii() {
+            return None;
+        }
+        let norm_bytes = normalized.as_bytes();
+        let mut values = [0usize; 11];
+        for i in 0..11 {
+            let sym = norm_bytes[i];
+            let idx = Self::ALPHABET.iter().position(|&b| b == sym)?;
+            values[i] = idx;
+        }
+        let expected_check = Self::check_symbol(&values) as u8;
+        if norm_bytes[11] != expected_check {
+            return None;
+        }
+
+        let mut packed_55: u128 = 0;
+        for &val in &values {
+            packed_55 = (packed_55 << 5) | (val as u128);
+        }
+        if (packed_55 & 1) != 0 {
+            return None;
+        }
+
+        let ticket = ((packed_55 >> 1) as u64) & Self::TICKET_MASK;
+        let version_code = ((packed_55 >> 41) as u16) & Self::VERSION_MASK;
+        let grouped = Self::grouped(&normalized);
+        Some(DecodedConnectCode {
+            code: normalized.clone(),
+            normalized,
+            grouped,
+            encoded_ticket: Self::encode_ticket(ticket),
+            ticket,
+            version_code,
+        })
+    }
+
+    pub fn is_valid(code: &str) -> bool {
+        Self::decode(code).is_some()
+    }
 }
 
 #[cfg(test)]
@@ -1153,6 +1437,56 @@ mod tests {
             ControlMessage::InputTestEcho {
                 text: "ok".into(),
             },
+            ControlMessage::SetDisplayNightMode {
+                display_id: 3,
+                dark_mode: true,
+            },
+            ControlMessage::NotificationDismiss {
+                key: "0|com.example|1".into(),
+            },
+            ControlMessage::NotificationSnooze {
+                key: "0|com.example|1".into(),
+                duration_ms: 900_000,
+            },
+            ControlMessage::StorageAnalyzeResponse {
+                req_id: 99,
+                total_bytes: 128_000_000_000,
+                free_bytes: 64_000_000_000,
+                categories: vec![],
+                largest_files: vec![],
+                app_stats: vec![StorageAppStat {
+                    package_name: "org.openmeld.helper".into(),
+                    label: "OpenMeld Helper".into(),
+                    app_bytes: 12_000_000,
+                    data_bytes: 4_000_000,
+                    cache_bytes: 512_000,
+                }],
+            },
+            ControlMessage::McpActivityStep {
+                id: "mcp-step-1".into(),
+                step_id: 1,
+                task_id: "task-1".into(),
+                task_name: "Search notes".into(),
+                command: "phone_click".into(),
+                tool: "phone_click".into(),
+                kind: "Click".into(),
+                state: "completed".into(),
+                summary: "Click [2] button \"Search\" @540,182".into(),
+                package_name: "com.android.settings".into(),
+                display_id: 0,
+                element_ref: Some(2),
+                bounds: Some([400, 100, 680, 264]),
+                bounds_left: Some(400),
+                bounds_top: Some(100),
+                bounds_right: Some(680),
+                bounds_bottom: Some(264),
+                x: Some(540.0),
+                y: Some(182.0),
+                end_x: None,
+                end_y: None,
+                timestamp_ms: 1_735_000_000_000,
+                paused: false,
+            },
         ];
 
         for msg in samples {
@@ -1161,5 +1495,91 @@ mod tests {
             let txt2 = serde_json::to_string(&roundtrip).unwrap();
             assert_eq!(txt, txt2);
         }
+
+        // Legacy AppEntry without is_game and StorageAnalyzeResponse without app_stats must deserialize cleanly
+        let legacy_app: AppEntry =
+            serde_json::from_str(r#"{"package_name":"com.game.test","label":"Test"}"#).unwrap();
+        assert!(!legacy_app.is_game);
+        let game_app: AppEntry =
+            serde_json::from_str(r#"{"package_name":"com.game.test","label":"Test","is_game":true}"#)
+                .unwrap();
+        assert!(game_app.is_game);
+
+        let legacy_storage: ControlMessage = serde_json::from_str(
+            r#"{"type":"storage_analyze_response","req_id":5,"total_bytes":1000,"free_bytes":500}"#,
+        )
+        .unwrap();
+        match legacy_storage {
+            ControlMessage::StorageAnalyzeResponse { app_stats, .. } => {
+                assert!(app_stats.is_empty());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn connect_code_1_to_1_decompiled_parity_boundaries_even_bit0_and_luhn_mod_32() {
+        // Zero and max 40-bit ticket + 14-bit versionCode boundaries
+        for &(ticket, ver) in &[
+            (0u64, 0u16),
+            (1u64, 1u16),
+            (0x9A_BCDE_F012, 132),
+            (ConnectCode::TICKET_MASK, ConnectCode::VERSION_MASK),
+        ] {
+            let enc = ConnectCode::encode(ticket, ver);
+            assert_eq!(enc.normalized.len(), 12);
+            assert_eq!(enc.grouped.len(), 14);
+            assert_eq!(enc.encoded_ticket.len(), 8);
+
+            // Normalize lowercase, spaces, tabs, hyphens, and i/I/l/L -> '1'
+            let noisy = format!(
+                " \t {} \t ",
+                enc.grouped
+                    .to_ascii_lowercase()
+                    .replacen('1', "i", 1)
+                    .replacen('1', "L", 1)
+            );
+            let dec = ConnectCode::decode(&noisy).expect("must decode valid connect code");
+            assert_eq!(dec.ticket, ticket);
+            assert_eq!(dec.version_code, ver);
+            assert_eq!(dec.normalized, enc.normalized);
+            assert_eq!(dec.encoded_ticket, enc.encoded_ticket);
+
+            // Every single-symbol substitution across all 12 positions must be rejected by Luhn-mod-32
+            let bytes = enc.normalized.as_bytes();
+            for pos in 0..12 {
+                let mut mutated = bytes.to_vec();
+                let cur_idx = ConnectCode::ALPHABET
+                    .iter()
+                    .position(|&b| b == mutated[pos])
+                    .unwrap();
+                mutated[pos] = ConnectCode::ALPHABET[(cur_idx + 1) % 32];
+                let bad_str = String::from_utf8(mutated).unwrap();
+                assert!(
+                    ConnectCode::decode(&bad_str).is_none(),
+                    "single-symbol tamper at pos {pos} must fail Luhn-mod-32"
+                );
+            }
+        }
+
+        // Odd bit 0 (even if Luhn-mod-32 check symbol is recomputed for odd 55-bit payload!) MUST be rejected
+        let odd_55: u64 = (132u64 << 41) | (0x12345u64 << 1) | 1;
+        let mut odd_vals = [0usize; 11];
+        let mut odd_code = String::with_capacity(12);
+        for (i, slot) in odd_vals.iter_mut().enumerate() {
+            let shift = 55 - 5 * (i + 1);
+            let idx = ((odd_55 >> shift) & 0x1F) as usize;
+            *slot = idx;
+            odd_code.push(ConnectCode::ALPHABET[idx] as char);
+        }
+        odd_code.push(ConnectCode::check_symbol(&odd_vals));
+        assert!(
+            ConnectCode::decode(&odd_code).is_none(),
+            "odd bit0 payload must be rejected even with matching check symbol"
+        );
+
+        // Excluded symbols '0' and 'O' must be rejected
+        assert!(ConnectCode::decode("0000-0000-0000").is_none());
+        assert!(ConnectCode::decode("OOOO-OOOO-OOOO").is_none());
     }
 }

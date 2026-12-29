@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use meld_apk::inspect_package_file;
 use meld_protocol::{ControlMessage, FastInputEvent};
 use meld_storage::ConnectCode;
@@ -79,7 +80,8 @@ impl MeldEngine {
 
 fn alloc_c_string(s: String) -> *mut c_char {
     let clean = s.replace('\0', " ");
-    let cs = CString::new(clean).unwrap_or_else(|_| CString::new("{}").unwrap());
+    let cs = CString::new(clean)
+        .unwrap_or_else(|_| unsafe { CString::from_vec_unchecked(b"{}".to_vec()) });
     LIVE_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
     cs.into_raw()
 }
@@ -251,6 +253,24 @@ pub extern "C" fn meld_pair_wireless_adb(
 }
 
 #[no_mangle]
+pub extern "C" fn meld_connect_wireless_adb(
+    handle: *mut MeldEngine,
+    host_port: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() {
+        return json_err("null engine handle");
+    }
+    let Some(hp) = cstr_to_str(host_port) else {
+        return json_err("invalid host_port");
+    };
+    let engine = unsafe { &*handle };
+    match engine.run_blocking(engine.adb.connect_wireless(hp)) {
+        Ok(out) => json_ok(out),
+        Err(e) => json_err(e),
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn meld_generate_wireless_adb_qr_json(handle: *mut MeldEngine) -> *mut c_char {
     let payload = WirelessAdbQrPayload::generate();
     if !handle.is_null() {
@@ -342,6 +362,14 @@ fn attach_session_pump(engine: &MeldEngine, sess: Arc<MeldSession>) {
                         hello_delivered = true;
                     }
                     emit_control_to_callback(&callbacks, &serial_c, &msg);
+                }
+                SessionEvent::RawControlJson(raw_json) => {
+                    if let Ok(c_json) = CString::new(raw_json.replace('\0', " ")) {
+                        let cb = callbacks.read();
+                        if let Some(f) = cb.on_control {
+                            f(cb.user_data as *mut c_void, serial_c.as_ptr(), c_json.as_ptr());
+                        }
+                    }
                 }
                 SessionEvent::VideoFrame(b) => dispatch_bin(&callbacks, &serial_c, 0x02, &b),
                 SessionEvent::AudioFrame(b) => dispatch_bin(&callbacks, &serial_c, 0x03, &b),
@@ -483,10 +511,6 @@ pub extern "C" fn meld_send_control_json(
     let (Some(ser), Some(js)) = (cstr_to_str(serial), cstr_to_str(control_json)) else {
         return json_err("invalid arguments");
     };
-    let msg: ControlMessage = match serde_json::from_str(js) {
-        Ok(m) => m,
-        Err(e) => return json_err(format!("invalid ControlMessage JSON: {e}")),
-    };
     let engine = unsafe { &*handle };
     if engine.shutting_down.load(Ordering::SeqCst) {
         return json_err("engine is shutting down");
@@ -494,10 +518,51 @@ pub extern "C" fn meld_send_control_json(
     let Some(sess) = engine.sessions.read().get(ser).cloned() else {
         return json_err("session not found");
     };
-    match sess.send_control_nonblocking(&msg) {
-        Ok(()) => json_ok(true),
-        Err(e) => json_err(e),
+
+    match serde_json::from_str::<ControlMessage>(js) {
+        Ok(msg) => match sess.send_control_nonblocking(&msg) {
+            Ok(()) => json_ok(true),
+            Err(e) => json_err(e),
+        },
+        Err(e) => {
+            // Forward valid future JSON objects carrying a `"type"` tag verbatim without breaking compatibility
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(js) {
+                if val.is_object() && val.get("type").and_then(|v| v.as_str()).is_some() {
+                    return match sess
+                        .send_raw_control_json_nonblocking(Bytes::copy_from_slice(js.as_bytes()))
+                    {
+                        Ok(()) => json_ok(true),
+                        Err(err) => json_err(err),
+                    };
+                }
+            }
+            json_err(format!("invalid ControlMessage JSON: {e}"))
+        }
     }
+}
+
+#[no_mangle]
+pub extern "C" fn meld_set_mcp_paused(
+    handle: *mut MeldEngine,
+    serial: *const c_char,
+    paused: c_int,
+) -> c_int {
+    if handle.is_null() {
+        return -1;
+    }
+    let engine = unsafe { &*handle };
+    let is_paused = paused != 0;
+    if let Some(ser) = cstr_to_str(serial).filter(|s| !s.is_empty()) {
+        if let Some(sess) = engine.sessions.read().get(ser) {
+            sess.set_mcp_paused(is_paused);
+            return 0;
+        }
+        return -1;
+    }
+    for sess in engine.sessions.read().values() {
+        sess.set_mcp_paused(is_paused);
+    }
+    0
 }
 
 #[no_mangle]
@@ -797,13 +862,38 @@ pub extern "C" fn meld_start_web_host(
         Ok(host) => {
             let addr = host.listen_addr.to_string();
             let code = host.pairing_code.read().clone();
+            let ttl = host.ttl_remaining_secs();
             if let Some(mut old) = engine.web_host.lock().replace(host) {
                 old.stop();
             }
-            json_ok(serde_json::json!({"listen": addr, "pairing_code": code}))
+            json_ok(serde_json::json!({
+                "listen": addr,
+                "pairing_code": code,
+                "ttl_seconds": ttl
+            }))
         }
         Err(e) => json_err(e),
     }
+}
+
+#[no_mangle]
+pub extern "C" fn meld_rotate_web_host_code_json(handle: *mut MeldEngine) -> *mut c_char {
+    if handle.is_null() {
+        return json_err("null engine handle");
+    }
+    let engine = unsafe { &*handle };
+    let guard = engine.web_host.lock();
+    let Some(ref host) = *guard else {
+        return json_err("web host is not running");
+    };
+    let code = host.rotate_code();
+    let addr = host.listen_addr.to_string();
+    let ttl = host.ttl_remaining_secs();
+    json_ok(serde_json::json!({
+        "listen": addr,
+        "pairing_code": code,
+        "ttl_seconds": ttl
+    }))
 }
 
 #[no_mangle]

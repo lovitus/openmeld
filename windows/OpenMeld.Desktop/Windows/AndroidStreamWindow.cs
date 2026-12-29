@@ -18,32 +18,40 @@ using OpenMeld.Desktop.Services;
 namespace OpenMeld.Desktop.Windows;
 
 /// <summary>
-/// 1:1 AndroMeld 2.1.1-3 parity Fluent Android window supporting BOTH:
+/// Fluent Android window supporting BOTH:
 /// - FusionWindow mode (_isMeldVirtualApp):
-///   Unified 36px custom WindowChrome header (`[← 返回]` capsule + `[App Icon + App Title]` + `[⋯]` flyout menu + `[— □ ✕]`),
-///   100% edge-to-edge crisp Android app canvas below the header (zero cluttered multi-row toolbar, zero bottom bar),
-///   1.5x dp-invariant HiDPI supersampling on 1080p/96-DPI desktop monitors, 12 Mbps low-latency H.264,
-///   post-layout stream launch, 140ms live-resize throttle, 50%..150% Zoom, 3-scope Compatibility Resolution, and F11 Fullscreen.
+///   Unified 36px custom WindowChrome header ([← 返回] capsule + [App Icon + App Title] + [Resolution pill]
+///   + [PC Keyboard toggle] + [⋯ More] + [— □ ✕]), 100% edge-to-edge crisp app canvas below,
+///   adaptive top-bar Luma tint (0.45 / 0.55 hysteresis), dark-mode sync (set_display_night_mode),
+///   interactive Zoom Stepper (50%..150%), 3-scope Compatibility Resolution, In-Window App Switcher (AppListWindow),
+///   Customizable NavigationShortcutsWindow, Game Controls Keymapper Overlay (WASD D-pad + custom tap markers),
+///   ClipboardPopoverWindow, Relaunch Veil on VirtualDisplay app exit, 1.5x dp-invariant HiDPI supersampling,
+///   and 12 Mbps low-latency H.264.
 /// - PhoneScreenWindow mode (!_isMeldVirtualApp):
-///   Unified 34px minimal custom WindowChrome header + sleek 44px vertical vector-icon side rail (`Pin, Screen Off, Rotate, Screenshot, Audio, More` + `Recents, Home, Back`),
-///   exact PhoneScreenSizing.Constrain WM_SIZING aspect lock, 520ms RotationFrost, and physical OLED Screen-Off with auto-restore.
-/// - Zero-latency local floating glass ImeCompositionOverlay, cursor-anchored IMM32/TSF IME, 4px click micro-jitter deadzone,
-///   per-display Android PowerManager WakeLock + wake-on-input, and zero-OOM streaming drag-and-drop.
+///   Adaptive Portrait (right 52px vertical vector rail) vs Landscape (bottom 48px horizontal vector rail:
+///   Back, Home, Recents + tools) automatic rail morph on rotation, calling om_surface_hold_presentation
+///   during the 520ms RotationFrost + smooth center-preserving window resize, physical phone rounded-corner
+///   stage mask (corner_radius_px from DeviceHello), toggleable 310 DIP left McpConsolePanel ("Android Use"),
+///   two-column ClipboardPopoverWindow, Multi-Window Peel button, and OLED physical Screen-Off.
 /// </summary>
 public sealed class AndroidStreamWindow : Window
 {
     private const double FusionHeaderHeightDip = 36.0;
     private const double PhoneHeaderHeightDip = 34.0;
-    private const double PhoneRailTotalWidthDip = 52.0;
+    private const double PhonePortraitRailWidthDip = 52.0;
+    private const double PhoneLandscapeRailHeightDip = 48.0;
 
     private static int _fusionSlotCounter;
 
     private readonly string _serial;
     private int _displayId;
     private readonly bool _isMeldVirtualApp;
-    private readonly string? _packageName;
+    private string? _packageName;
+    private string _friendlyAppLabel;
+    private ImageSource? _appIcon;
     private readonly int _fusionSlot;
     private readonly bool _autoRequestOpenOnLoaded;
+    private readonly Window? _placeBesideWindow;
     private bool _streamOpenSent;
 
     private int _remoteWidth = 960;
@@ -56,6 +64,8 @@ public sealed class AndroidStreamWindow : Window
 
     // FusionWindow state
     private double _zoom = 1.0;
+    private bool _darkModeSyncEnabled = true;
+    private bool _appConfirmedOnVirtualDisplay;
     private readonly FusionLaunchRecovery _launchRecovery = new();
     private MirrorViewport? _pendingResizeTarget;
     private DateTimeOffset _lastLiveResizeSentAt = DateTimeOffset.MinValue;
@@ -63,10 +73,25 @@ public sealed class AndroidStreamWindow : Window
     private readonly DispatcherTimer _zoomCommitTimer;
     private readonly DispatcherTimer _resizeBadgeSettleTimer;
 
-    // PhoneScreenWindow physical OLED power state & audio state
+    // PhoneScreenWindow rotation hold, animation & MCP drawer state
+    private readonly DispatcherTimer _presentationHoldReleaseTimer;
+    private readonly DispatcherTimer _smoothResizeAnimTimer;
+    private Rect _animStartBounds;
+    private Rect _animTargetBounds;
+    private DateTimeOffset _animStartedAt;
+    private bool _mcpDrawerOpen;
+    private McpConsolePanel? _mcpConsolePanel;
+
+    // PhoneScreenWindow physical OLED power state & audio state (Mandatory 2% initial safe volume)
     private bool _phoneDisplayPowerOff;
     private bool _audioForwardingActive;
-    private float _audioVolume = 0.02f; // Mandatory 2% initial safe volume clamp
+    private float _audioVolume = 0.02f;
+
+    // Game Controls Keymapper state
+    private GameControlsProfile _gameProfile = new();
+    private readonly HashSet<Key> _heldWasdKeys = new();
+    private bool _wasdTouchDown;
+    private readonly Dictionary<Key, byte> _activeTapKeySlots = new();
 
     // IME caret & bridge state
     private float _caretX;
@@ -90,13 +115,16 @@ public sealed class AndroidStreamWindow : Window
 
     private readonly Border _outerChromeBorder;
     private readonly Border _headerBar;
+    private readonly Border _headerIconHost;
     private readonly TextBlock _titleTextBlock;
     private readonly Border _compatIssueBanner;
     private readonly TextBlock _compatIssueText;
     private readonly Border _dragOutBanner;
     private readonly TextBlock _dragOutText;
     private readonly TextBlock _resBadgeText;
-    private readonly Border? _phoneRailHost;
+    private readonly Grid? _phoneWorkspaceGrid;
+    private readonly Border? _phoneBezelFrame;
+    private Border? _phoneRailHost;
     private readonly StreamHostControl _streamHost;
     private StreamStageOverlayWindow? _stageOverlay;
     private List<string> _stagedDragOutLocalFiles = new();
@@ -110,6 +138,9 @@ public sealed class AndroidStreamWindow : Window
     private Button? _moreMenuBtn;
     private Button? _railPinBtn;
     private Button? _railPowerBtn;
+    private Button? _railPeelBtn;
+    private Button? _railClipboardBtn;
+    private Button? _railMcpBtn;
     private Button? _railAudioBtn;
     private Button? _railMoreBtn;
 
@@ -123,13 +154,17 @@ public sealed class AndroidStreamWindow : Window
         string? packageName = null,
         ImageSource? appIcon = null,
         int? explicitSlot = null,
-        bool autoRequestOpenOnLoaded = false)
+        bool autoRequestOpenOnLoaded = false,
+        Window? placeBesideWindow = null)
     {
         _serial = serial;
         _displayId = initialDisplayId;
         _isMeldVirtualApp = isMeldVirtualApp;
         _packageName = packageName;
+        _friendlyAppLabel = ExtractFriendlyAppTitle(title, packageName);
+        _appIcon = appIcon;
         _autoRequestOpenOnLoaded = autoRequestOpenOnLoaded;
+        _placeBesideWindow = placeBesideWindow;
 
         int nextSlot = isMeldVirtualApp
             ? (explicitSlot ?? (((Interlocked.Increment(ref _fusionSlotCounter) - 1) % 8) + 1))
@@ -139,7 +174,6 @@ public sealed class AndroidStreamWindow : Window
         Title = title;
         if (appIcon != null) Icon = appIcon;
 
-        // Custom borderless Fluent WindowChrome (eliminates redundant OS titlebar on both Win10 & Win11)
         WindowStyle = WindowStyle.SingleBorderWindow;
         ResizeMode = ResizeMode.CanResize;
         WindowChrome.SetWindowChrome(this, new WindowChrome
@@ -154,6 +188,7 @@ public sealed class AndroidStreamWindow : Window
         if (_isMeldVirtualApp)
         {
             _zoom = MeldPreferences.Instance.GetFusionZoom(AppKey);
+            _gameProfile = MeldPreferences.Instance.GetGameControlsProfile(AppKey);
             var savedSize = MeldPreferences.Instance.GetFusionSize(AppKey) ?? (360.0, 740.0);
             double minDip = 288.0 * _zoom;
             Width = Math.Round(Math.Max(savedSize.Width, minDip) + 2.0);
@@ -174,11 +209,12 @@ public sealed class AndroidStreamWindow : Window
             }
             double initVideoH = MeldPreferences.Instance.GetPhoneVideoHeight(_serial, _landscape)
                 ?? PhoneScreenSizing.DefaultVideoHeight(_landscape);
-            var (initW, initH) = PhoneScreenSizing.ContentSize(initVideoH, _aspect, 62.0, PhoneHeaderHeightDip + 10.0);
+            var (cw, ch) = GetDefaultPhoneChromeDip(_landscape, mcpOpen: false);
+            var (initW, initH) = PhoneScreenSizing.ContentSize(initVideoH, _aspect, cw, ch);
             Width = Math.Round(initW);
             Height = Math.Round(initH);
             MinWidth = 280;
-            MinHeight = 340;
+            MinHeight = 320;
             WindowStartupLocation = WindowStartupLocation.Manual;
         }
 
@@ -187,10 +223,10 @@ public sealed class AndroidStreamWindow : Window
         Foreground = FluentTheme.TextPrimaryBrush;
 
         var rootGrid = new Grid();
-        rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 0: Sleek Unified 34/36px Header
+        rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 0: Unified 34/36px Header
         rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 1: Compatibility issue banner
         rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 2: Drag-out banner
-        rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 3: Edge-to-edge Stage (+ Side Rail on PhoneScreen)
+        rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 3: Stage (+ Rail / MCP Drawer)
 
         // ==================== Row 0: Unified Fluent Titlebar ====================
         _headerBar = new Border
@@ -202,9 +238,9 @@ public sealed class AndroidStreamWindow : Window
         };
 
         var headerGrid = new Grid();
-        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // 0: Back capsule (Fusion) + Icon
-        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) }); // 1: Title
-        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // 2: Capsules + Caption buttons
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var leftHeaderStack = new StackPanel
         {
@@ -219,7 +255,7 @@ public sealed class AndroidStreamWindow : Window
             {
                 Style = FluentTheme.TryGetStyle("FluentCapsuleButton"),
                 Content = FluentTheme.IconLabel(FluentIconKind.Back, "返回", 11.5, FluentTheme.TextPrimaryBrush, 3.5, 11.5),
-                ToolTip = "返回上一级 (快捷键: Esc，右键打开导航菜单)",
+                ToolTip = $"返回上一级 (快捷键: {NavigationShortcuts.Get(NavigationAction.Back).Label}，右键打开导航与快捷键菜单)",
                 Focusable = false,
                 Margin = new Thickness(0, 0, 8, 0)
             };
@@ -233,28 +269,18 @@ public sealed class AndroidStreamWindow : Window
             leftHeaderStack.Children.Add(backCapsule);
         }
 
-        if (appIcon != null)
+        _headerIconHost = new Border
         {
-            leftHeaderStack.Children.Add(new Border
-            {
-                Width = 18,
-                Height = 18,
-                CornerRadius = new CornerRadius(4.5),
-                ClipToBounds = true,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 7, 0),
-                Child = new Image { Source = appIcon, Width = 18, Height = 18, Stretch = Stretch.UniformToFill }
-            });
-        }
-        else
-        {
-            var fallbackGlyph = FluentTheme.Icon(
-                _isMeldVirtualApp ? FluentIconKind.WindowFusion : FluentIconKind.Phone,
-                14.0,
-                FluentTheme.AccentBrush);
-            fallbackGlyph.Margin = new Thickness(2, 0, 7, 0);
-            leftHeaderStack.Children.Add(fallbackGlyph);
-        }
+            Width = 18,
+            Height = 18,
+            CornerRadius = new CornerRadius(4.5),
+            ClipToBounds = true,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 7, 0)
+        };
+        RefreshHeaderIconVisual();
+        leftHeaderStack.Children.Add(_headerIconHost);
+
         Grid.SetColumn(leftHeaderStack, 0);
         headerGrid.Children.Add(leftHeaderStack);
 
@@ -329,7 +355,7 @@ public sealed class AndroidStreamWindow : Window
                 Width = 32,
                 Padding = new Thickness(0),
                 Content = FluentTheme.Icon(FluentIconKind.MoreHorizontal, 14.5, FluentTheme.TextPrimaryBrush),
-                ToolTip = "更多窗口控制（缩放、兼容分辨率、旋转、截图、录屏、音频、置顶、全屏）",
+                ToolTip = "更多窗口控制（缩放、兼容分辨率、切换应用、导航快捷键、游戏键位映射、剪贴板、截图、录屏、音频、置顶、全屏）",
                 Focusable = false,
                 Margin = new Thickness(0, 0, 6, 0)
             };
@@ -338,7 +364,7 @@ public sealed class AndroidStreamWindow : Window
             rightHeaderStack.Children.Add(_moreMenuBtn);
         }
 
-        // Native Fluent Caption Buttons (Minimize / Maximize-Restore / Close)
+        // Native Fluent Caption Buttons
         var minBtn = new Button
         {
             Style = FluentTheme.TryGetStyle("FluentCaptionButton"),
@@ -442,10 +468,19 @@ public sealed class AndroidStreamWindow : Window
         Grid.SetRow(_dragOutBanner, 2);
         rootGrid.Children.Add(_dragOutBanner);
 
-        // ==================== Row 3: Direct Win32 + D3D11VA Surface (& Side Rail on PhoneScreen) ====================
+        // ==================== Row 3: Direct Win32 + D3D11VA Surface (& Adaptive Rail / MCP Drawer) ====================
         _streamHost = new StreamHostControl();
         _streamHost.FastInputGenerated += (kind, action, pointers, x1, y1, x2, y2, sx, sy, kc, meta, timingUs) =>
         {
+            if (!_isMeldVirtualApp && kind == 0 && action == 0)
+            {
+                // Supervised user takeover: clicking PhoneScreen while AI MCP is actively running pauses MCP
+                var steps = MeldClientController.Instance.GetMcpSteps(_serial);
+                if (steps.Count > 0 && steps[^1].State is "started" or "queued" && !MeldClientController.Instance.IsMcpPaused(_serial))
+                {
+                    MeldClientController.Instance.SetMcpPaused(_serial, true, "检测到用户点击画面，已自动暂停 AI 控机");
+                }
+            }
             if (_displayId >= 0)
             {
                 MeldClientController.Instance.SendFastInputTimed(_serial, kind, _displayId, action, pointers, x1, y1, x2, y2, sx, sy, kc, meta, timingUs);
@@ -457,10 +492,11 @@ public sealed class AndroidStreamWindow : Window
             {
                 if (_stageOverlay != null)
                 {
-                    _stageOverlay.SyncBoundsToHost(this, _streamHost);
+                    var vr = _streamHost.GetVideoRectDip();
+                    _stageOverlay.SyncBoundsToHost(this, _streamHost, vr);
                     _stageOverlay.UpdateImeComposition(
                         comp,
-                        _streamHost.GetVideoRectDip(),
+                        vr,
                         _caretX,
                         _caretY,
                         _caretHeight,
@@ -506,34 +542,32 @@ public sealed class AndroidStreamWindow : Window
 
         if (_isMeldVirtualApp)
         {
-            // 100% Edge-to-Edge app canvas (1:1 AndroMeld FusionWindow)
             Grid.SetRow(_streamHost, 3);
             rootGrid.Children.Add(_streamHost);
         }
         else
         {
-            // PhoneScreenWindow: Sleek Bezel + 44px Vertical Vector Side Rail
-            var phoneBodyGrid = new Grid();
-            phoneBodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            phoneBodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(PhoneRailTotalWidthDip) });
-
-            var bezelFrame = new Border
+            _phoneWorkspaceGrid = new Grid();
+            _phoneBezelFrame = new Border
             {
-                Margin = new Thickness(6, 4, 2, 6),
                 Background = Brushes.Black,
-                BorderBrush = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(44, 255, 255, 255)),
                 BorderThickness = new Thickness(1),
+                ClipToBounds = true,
                 Child = _streamHost
             };
-            Grid.SetColumn(bezelFrame, 0);
-            phoneBodyGrid.Children.Add(bezelFrame);
+            _mcpConsolePanel = new McpConsolePanel(_serial);
+            _mcpConsolePanel.StepReplaySelected += step =>
+            {
+                EnsureStageOverlay();
+                var vr = _streamHost.GetVideoRectDip();
+                _stageOverlay?.SyncBoundsToHost(this, _streamHost, vr);
+                _stageOverlay?.ShowMcpStepHighlight(vr, _remoteWidth, _remoteHeight, step);
+            };
+            RebuildPhoneScreenLayout();
 
-            _phoneRailHost = BuildPhoneScreenSideRail();
-            Grid.SetColumn(_phoneRailHost, 1);
-            phoneBodyGrid.Children.Add(_phoneRailHost);
-
-            Grid.SetRow(phoneBodyGrid, 3);
-            rootGrid.Children.Add(phoneBodyGrid);
+            Grid.SetRow(_phoneWorkspaceGrid, 3);
+            rootGrid.Children.Add(_phoneWorkspaceGrid);
         }
 
         _outerChromeBorder = new Border
@@ -545,7 +579,7 @@ public sealed class AndroidStreamWindow : Window
         };
         Content = _outerChromeBorder;
 
-        // 140 ms live-resize throttle timer for FusionWindow
+        // Timers
         _resizeThrottleTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(140) };
         _resizeThrottleTimer.Tick += (_, _) =>
         {
@@ -553,7 +587,6 @@ public sealed class AndroidStreamWindow : Window
             RequestMeldDisplayResizeToMatchSurface();
         };
 
-        // 300 ms zoom commit debounce
         _zoomCommitTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
         _zoomCommitTimer.Tick += (_, _) =>
         {
@@ -561,7 +594,6 @@ public sealed class AndroidStreamWindow : Window
             RequestMeldDisplayResizeToMatchSurface(force: true);
         };
 
-        // Resize badge settle fallback timer
         _resizeBadgeSettleTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
         _resizeBadgeSettleTimer.Tick += (_, _) =>
         {
@@ -570,13 +602,23 @@ public sealed class AndroidStreamWindow : Window
             _stageOverlay?.HideResizeBadge();
         };
 
-        // Coalesced frame_ack flow-control timer (45ms interval)
+        _presentationHoldReleaseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(520) };
+        _presentationHoldReleaseTimer.Tick += (_, _) =>
+        {
+            _presentationHoldReleaseTimer.Stop();
+            _streamHost.HoldPresentation(false);
+        };
+
+        _smoothResizeAnimTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(15) };
+        _smoothResizeAnimTimer.Tick += OnSmoothResizeAnimTick;
+
         _frameAckTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
         _frameAckTimer.Tick += (_, _) => FlushCoalescedFrameAck();
         _frameAckTimer.Start();
 
         SizeChanged += (_, _) =>
         {
+            UpdatePhoneRoundedStageMask();
             SyncOverlayPosition();
             if (_programmaticSizing || !IsLoaded) return;
             if (_isMeldVirtualApp && _displayId > 0)
@@ -588,15 +630,19 @@ public sealed class AndroidStreamWindow : Window
         StateChanged += (_, _) =>
         {
             UpdateMaximizedChromePadding();
+            UpdatePhoneRoundedStageMask();
             SyncOverlayPosition();
         };
 
         Loaded += (_, _) =>
         {
+            MeldClientController.Instance.RegisterOpenMirrorWindow(this, _serial);
             PlaceWindowInitially();
             UpdateLayout();
+            UpdatePhoneRoundedStageMask();
             EnsureStageOverlay();
             SyncOverlayPosition();
+            ApplyGameControlsLiveMode();
             SendInitialOpenRequestIfNeeded();
             Dispatcher.BeginInvoke(DispatcherPriority.Input, () => _streamHost.FocusNativeSurface());
         };
@@ -605,8 +651,11 @@ public sealed class AndroidStreamWindow : Window
             SyncOverlayPosition();
             Dispatcher.BeginInvoke(DispatcherPriority.Input, () => _streamHost.FocusNativeSurface());
         };
+        Deactivated += (_, _) => ReleaseAllHeldGameInputs();
         PreviewTextInput += OnWindowFallbackTextInput;
         PreviewKeyDown += OnWindowPreviewKeyDown;
+        PreviewKeyUp += OnWindowPreviewKeyUp;
+        PreviewMouseDown += OnWindowPreviewMouseDown;
         Drop += OnFileDroppedIntoWindow;
 
         SourceInitialized += (_, _) =>
@@ -624,57 +673,188 @@ public sealed class AndroidStreamWindow : Window
         }
     }
 
-    private Border BuildPhoneScreenSideRail()
+    private static string ExtractFriendlyAppTitle(string windowTitle, string? pkg)
     {
-        var railDock = new Grid { Margin = new Thickness(4, 4, 6, 6) };
-        railDock.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        railDock.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        railDock.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        if (!string.IsNullOrWhiteSpace(windowTitle))
+        {
+            int dash = windowTitle.IndexOf(" — ", StringComparison.Ordinal);
+            if (dash > 0) return windowTitle[..dash].Trim();
+            return windowTitle.Trim();
+        }
+        return pkg ?? "应用";
+    }
 
-        // Top Tool Capsule Group
-        var topStack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
+    private void RefreshHeaderIconVisual()
+    {
+        if (_appIcon != null)
+        {
+            _headerIconHost.Child = new Image
+            {
+                Source = _appIcon,
+                Width = 18,
+                Height = 18,
+                Stretch = Stretch.UniformToFill
+            };
+        }
+        else
+        {
+            _headerIconHost.Child = FluentTheme.Icon(
+                _isMeldVirtualApp ? FluentIconKind.WindowFusion : FluentIconKind.Phone,
+                14.0,
+                FluentTheme.AccentBrush);
+        }
+    }
+
+    // ==================== Adaptive Portrait (Right Vertical) vs Landscape (Bottom Horizontal) Rail ====================
+    private static (double ChromeW, double ChromeH) GetDefaultPhoneChromeDip(bool landscape, bool mcpOpen)
+    {
+        double mcpW = mcpOpen ? McpConsolePanel.DrawerWidthDip : 0.0;
+        if (!landscape)
+        {
+            return (mcpW + PhonePortraitRailWidthDip + 12.0, PhoneHeaderHeightDip + 14.0);
+        }
+        return (mcpW + 16.0, PhoneHeaderHeightDip + PhoneLandscapeRailHeightDip + 14.0);
+    }
+
+    private void RebuildPhoneScreenLayout()
+    {
+        if (_phoneWorkspaceGrid == null || _phoneBezelFrame == null || _mcpConsolePanel == null) return;
+
+        _phoneWorkspaceGrid.Children.Clear();
+        _phoneWorkspaceGrid.RowDefinitions.Clear();
+        _phoneWorkspaceGrid.ColumnDefinitions.Clear();
+
+        double mcpW = (!_isFullScreen && _mcpDrawerOpen) ? McpConsolePanel.DrawerWidthDip : 0.0;
+        _phoneWorkspaceGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(mcpW) });
+        _phoneWorkspaceGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        if (_mcpDrawerOpen && !_isFullScreen)
+        {
+            Grid.SetColumn(_mcpConsolePanel, 0);
+            Grid.SetRow(_mcpConsolePanel, 0);
+            Grid.SetRowSpan(_mcpConsolePanel, 2);
+            _phoneWorkspaceGrid.Children.Add(_mcpConsolePanel);
+        }
+
+        _phoneRailHost = BuildPhoneScreenRail(!_landscape);
+        _phoneRailHost.Visibility = _isFullScreen ? Visibility.Collapsed : Visibility.Visible;
+
+        if (!_landscape)
+        {
+            // Portrait: Right 52px Vertical Vector Rail
+            _phoneWorkspaceGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(PhonePortraitRailWidthDip) });
+            _phoneBezelFrame.Margin = new Thickness(6, 4, 2, 6);
+            Grid.SetColumn(_phoneBezelFrame, 1);
+            Grid.SetRow(_phoneBezelFrame, 0);
+            _phoneWorkspaceGrid.Children.Add(_phoneBezelFrame);
+
+            Grid.SetColumn(_phoneRailHost, 2);
+            Grid.SetRow(_phoneRailHost, 0);
+            _phoneWorkspaceGrid.Children.Add(_phoneRailHost);
+        }
+        else
+        {
+            // Landscape: Bottom 48px Horizontal Vector Rail (Back, Home, Recents left-to-right + tools)
+            _phoneWorkspaceGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            _phoneWorkspaceGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(PhoneLandscapeRailHeightDip) });
+
+            _phoneBezelFrame.Margin = new Thickness(6, 4, 6, 2);
+            Grid.SetColumn(_phoneBezelFrame, 1);
+            Grid.SetRow(_phoneBezelFrame, 0);
+            _phoneWorkspaceGrid.Children.Add(_phoneBezelFrame);
+
+            Grid.SetColumn(_phoneRailHost, 1);
+            Grid.SetRow(_phoneRailHost, 1);
+            _phoneWorkspaceGrid.Children.Add(_phoneRailHost);
+        }
+
+        RefreshRailActiveStates();
+    }
+
+    private Border BuildPhoneScreenRail(bool vertical)
+    {
         _railPinBtn = CreateRailIconBtn(FluentIconKind.Pin, "窗口置顶", () =>
         {
             Topmost = !Topmost;
             RefreshRailActiveStates();
         });
-        topStack.Children.Add(_railPinBtn);
-
         _railPowerBtn = CreateRailIconBtn(FluentIconKind.Moon, "镜像时关闭手机物理 OLED 屏幕省电防窥（关窗自动亮屏）", TogglePhonePhysicalDisplayPower);
-        topStack.Children.Add(_railPowerBtn);
-
-        topStack.Children.Add(CreateRailIconBtn(FluentIconKind.Rotate, "一键横竖屏旋转", ToggleOrientation));
-        topStack.Children.Add(CreateRailIconBtn(FluentIconKind.Screenshot, "无损截图复制到剪贴板并保存", TakeScreenshot));
-
+        _railPeelBtn = CreateRailIconBtn(FluentIconKind.PeelWindow, "将当前手机前台应用剥离为独立融合窗口 (Multi-Window Peel)", PeelForegroundAppToFusionWindow);
+        _railClipboardBtn = CreateRailIconBtn(FluentIconKind.Clipboard, "打开双端剪贴板面板（图文预览、一键互传、拖出图片）", () =>
+        {
+            if (_railClipboardBtn != null)
+            {
+                ClipboardPopoverWindow.ShowNear(this, _railClipboardBtn, _serial, _displayId, ShowSurfaceHud);
+            }
+        });
+        _railMcpBtn = CreateRailIconBtn(FluentIconKind.BotMcp, "打开 / 收起 Android Use AI 监督控制台", ToggleMcpSupervisedDrawer);
+        var rotateBtn = CreateRailIconBtn(FluentIconKind.Rotate, "一键横竖屏旋转", ToggleOrientation);
+        var shotBtn = CreateRailIconBtn(FluentIconKind.Screenshot, "无损截图复制到剪贴板并保存", TakeScreenshot);
         _railAudioBtn = CreateRailIconBtn(FluentIconKind.VolumeOff, "电脑音频转发（默认 2% 最低安全音量）", () =>
         {
             SetWindowAudioForwarding(!_audioForwardingActive, _audioVolume);
         });
-        topStack.Children.Add(_railAudioBtn);
-
-        _railMoreBtn = CreateRailIconBtn(FluentIconKind.MoreHorizontal, "更多选项（录屏、电脑输入法、音量调节、全屏 F11）", () =>
+        _railMoreBtn = CreateRailIconBtn(FluentIconKind.MoreHorizontal, "更多选项（录屏、导航快捷键、输入法、全屏 F11）", () =>
         {
             if (_railMoreBtn != null) OpenMoreOptionsFlyout(_railMoreBtn);
         });
-        topStack.Children.Add(_railMoreBtn);
 
-        var topPill = new Border
+        var toolsPanel = new StackPanel
+        {
+            Orientation = vertical ? Orientation.Vertical : Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        foreach (var b in new[] { _railPinBtn, _railPowerBtn, _railPeelBtn, _railClipboardBtn, _railMcpBtn, rotateBtn, shotBtn, _railAudioBtn, _railMoreBtn })
+        {
+            toolsPanel.Children.Add(b);
+        }
+
+        var toolsPill = new Border
         {
             CornerRadius = new CornerRadius(12),
             Background = FluentTheme.SurfaceBrush,
             BorderBrush = FluentTheme.BorderBrushSubtle,
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(3, 4, 3, 4),
-            Child = topStack
+            Padding = vertical ? new Thickness(3, 4, 3, 4) : new Thickness(5, 2, 5, 2),
+            Child = toolsPanel
         };
-        Grid.SetRow(topPill, 0);
-        railDock.Children.Add(topPill);
 
-        // Bottom Android Navigation Capsule Group (Recents / Home / Back, 1:1 PhoneScreenWindow)
-        var navStack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
-        navStack.Children.Add(CreateRailIconBtn(FluentIconKind.Recents, "多任务视图 (Ctrl+Shift+R)", () => SendAndroidKey(187)));
-        navStack.Children.Add(CreateRailIconBtn(FluentIconKind.Home, "返回手机主桌面 (Ctrl+Shift+H)", () => SendAndroidKey(3)));
-        navStack.Children.Add(CreateRailIconBtn(FluentIconKind.Back, "返回上一级 (Esc)", () => SendAndroidKey(4)));
+        var navPanel = new StackPanel
+        {
+            Orientation = vertical ? Orientation.Vertical : Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
+        Button MakeNavBtn(FluentIconKind icon, NavigationAction action)
+        {
+            var btn = CreateRailIconBtn(
+                icon,
+                $"{NavigationShortcuts.ActionDisplayName(action)} ({NavigationShortcuts.Get(action).Label}，右键自定义快捷键)",
+                () => SendAndroidKey(NavigationShortcuts.KeyCode(action)));
+            btn.MouseRightButtonUp += (_, e) =>
+            {
+                OpenNavigationShortcutsDialog();
+                e.Handled = true;
+            };
+            return btn;
+        }
+
+        if (vertical)
+        {
+            // Portrait vertical order: Recents, Home, Back (top-to-bottom)
+            navPanel.Children.Add(MakeNavBtn(FluentIconKind.Recents, NavigationAction.Recents));
+            navPanel.Children.Add(MakeNavBtn(FluentIconKind.Home, NavigationAction.Home));
+            navPanel.Children.Add(MakeNavBtn(FluentIconKind.Back, NavigationAction.Back));
+        }
+        else
+        {
+            // Landscape horizontal order: Back, Home, Recents (left-to-right)
+            navPanel.Children.Add(MakeNavBtn(FluentIconKind.Back, NavigationAction.Back));
+            navPanel.Children.Add(MakeNavBtn(FluentIconKind.Home, NavigationAction.Home));
+            navPanel.Children.Add(MakeNavBtn(FluentIconKind.Recents, NavigationAction.Recents));
+        }
 
         var navPill = new Border
         {
@@ -682,14 +862,38 @@ public sealed class AndroidStreamWindow : Window
             Background = FluentTheme.SurfaceBrush,
             BorderBrush = FluentTheme.BorderBrushSubtle,
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(3, 4, 3, 4),
-            VerticalAlignment = VerticalAlignment.Bottom,
-            Child = navStack
+            Padding = vertical ? new Thickness(3, 4, 3, 4) : new Thickness(5, 2, 5, 2),
+            Child = navPanel
         };
-        Grid.SetRow(navPill, 2);
-        railDock.Children.Add(navPill);
 
-        return new Border { Child = railDock };
+        var railContainer = new Grid
+        {
+            Margin = vertical ? new Thickness(4, 4, 6, 6) : new Thickness(6, 3, 6, 5)
+        };
+
+        if (vertical)
+        {
+            railContainer.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            railContainer.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            railContainer.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            Grid.SetRow(toolsPill, 0);
+            navPill.VerticalAlignment = VerticalAlignment.Bottom;
+            Grid.SetRow(navPill, 2);
+            railContainer.Children.Add(toolsPill);
+            railContainer.Children.Add(navPill);
+        }
+        else
+        {
+            railContainer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            railContainer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            railContainer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            Grid.SetColumn(navPill, 0);
+            Grid.SetColumn(toolsPill, 2);
+            railContainer.Children.Add(navPill);
+            railContainer.Children.Add(toolsPill);
+        }
+
+        return new Border { Child = railContainer };
     }
 
     private Button CreateRailIconBtn(FluentIconKind icon, string tooltip, Action onClick)
@@ -697,10 +901,12 @@ public sealed class AndroidStreamWindow : Window
         var btn = new Button
         {
             Style = FluentTheme.TryGetStyle("FluentRailButton"),
-            Content = FluentTheme.Icon(icon, 14.5, FluentTheme.TextPrimaryBrush),
+            Width = 34,
+            Height = 32,
+            Content = FluentTheme.Icon(icon, 14.0, FluentTheme.TextPrimaryBrush),
             ToolTip = tooltip,
             Focusable = false,
-            Margin = new Thickness(0, 1, 0, 1)
+            Margin = new Thickness(1)
         };
         btn.Click += (_, _) =>
         {
@@ -715,22 +921,28 @@ public sealed class AndroidStreamWindow : Window
         if (_railPinBtn != null)
         {
             _railPinBtn.Content = FluentTheme.Icon(
-                FluentIconKind.Pin, 14.5, Topmost ? FluentTheme.AccentBrush : FluentTheme.TextPrimaryBrush);
+                FluentIconKind.Pin, 14.0, Topmost ? FluentTheme.AccentBrush : FluentTheme.TextPrimaryBrush);
             _railPinBtn.Background = Topmost ? FluentTheme.AccentSoftBrush : Brushes.Transparent;
         }
         if (_railPowerBtn != null)
         {
             _railPowerBtn.Content = FluentTheme.Icon(
                 _phoneDisplayPowerOff ? FluentIconKind.Sun : FluentIconKind.Moon,
-                14.5,
+                14.0,
                 _phoneDisplayPowerOff ? FluentTheme.AccentBrush : FluentTheme.TextPrimaryBrush);
             _railPowerBtn.Background = _phoneDisplayPowerOff ? FluentTheme.AccentSoftBrush : Brushes.Transparent;
+        }
+        if (_railMcpBtn != null)
+        {
+            _railMcpBtn.Content = FluentTheme.Icon(
+                FluentIconKind.BotMcp, 14.0, _mcpDrawerOpen ? FluentTheme.AccentBrush : FluentTheme.TextPrimaryBrush);
+            _railMcpBtn.Background = _mcpDrawerOpen ? FluentTheme.AccentSoftBrush : Brushes.Transparent;
         }
         if (_railAudioBtn != null)
         {
             _railAudioBtn.Content = FluentTheme.Icon(
                 _audioForwardingActive ? FluentIconKind.Volume : FluentIconKind.VolumeOff,
-                14.5,
+                14.0,
                 _audioForwardingActive ? FluentTheme.SuccessBrush : FluentTheme.TextPrimaryBrush);
             _railAudioBtn.Background = _audioForwardingActive
                 ? new SolidColorBrush(Color.FromArgb(46, 34, 197, 94))
@@ -741,19 +953,183 @@ public sealed class AndroidStreamWindow : Window
         }
     }
 
+    private void UpdatePhoneRoundedStageMask()
+    {
+        if (_isMeldVirtualApp || _phoneBezelFrame == null) return;
+        if (_isFullScreen || WindowState == WindowState.Maximized)
+        {
+            _phoneBezelFrame.CornerRadius = new CornerRadius(0);
+            _streamHost.ApplyRoundedCornerRegion(0);
+            return;
+        }
+
+        int cornerPx = MeldClientController.Instance.GetDeviceInfo(_serial)?.CornerRadiusPx ?? 0;
+        if (cornerPx <= 0)
+        {
+            _phoneBezelFrame.CornerRadius = new CornerRadius(8);
+            _streamHost.ApplyRoundedCornerRegion(0);
+            return;
+        }
+
+        double stageW = _streamHost.ActualWidth > 40 ? _streamHost.ActualWidth : 300;
+        double stageH = _streamHost.ActualHeight > 40 ? _streamHost.ActualHeight : 600;
+        double scaledDip = cornerPx * (stageW / Math.Max(1.0, _remoteWidth));
+        double clampedDip = Math.Clamp(scaledDip, 6.0, Math.Min(stageW, stageH) * 0.12);
+
+        _phoneBezelFrame.CornerRadius = new CornerRadius(clampedDip + 1.0);
+        _streamHost.ApplyRoundedCornerRegion(clampedDip);
+    }
+
+    private void ToggleMcpSupervisedDrawer()
+    {
+        if (_isMeldVirtualApp) return;
+        double preservedVideoH = _streamHost.ActualHeight > 180
+            ? _streamHost.ActualHeight
+            : (MeldPreferences.Instance.GetPhoneVideoHeight(_serial, _landscape) ?? PhoneScreenSizing.DefaultVideoHeight(_landscape));
+
+        _mcpDrawerOpen = !_mcpDrawerOpen;
+        RebuildPhoneScreenLayout();
+
+        var (cw, ch) = GetDefaultPhoneChromeDip(_landscape, _mcpDrawerOpen);
+        var (newW, newH) = PhoneScreenSizing.ContentSize(preservedVideoH, _aspect, cw, ch);
+
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        var workPx = NativeMethods.GetMonitorWorkAreaForWindow(hwnd);
+        var dpi = VisualTreeHelper.GetDpi(this);
+        double scale = dpi.DpiScaleX > 0.1 ? dpi.DpiScaleX : 1.0;
+        Rect workDip = new(workPx.Left / scale, workPx.Top / scale, workPx.Width / scale, workPx.Height / scale);
+
+        _programmaticSizing = true;
+        try
+        {
+            double rightEdge = Left + ActualWidth;
+            Width = Math.Round(newW);
+            Height = Math.Round(newH);
+            Left = Math.Clamp(Math.Round(rightEdge - Width), workDip.Left + 4, Math.Max(workDip.Left + 4, workDip.Right - Width - 4));
+        }
+        finally
+        {
+            _programmaticSizing = false;
+        }
+        SyncOverlayPosition();
+    }
+
+    private void PeelForegroundAppToFusionWindow()
+    {
+        var fg = MeldClientController.Instance.GetLatestForegroundApp(_serial);
+        if (fg.HasValue
+            && !string.IsNullOrWhiteSpace(fg.Value.PackageName)
+            && !fg.Value.PackageName.Contains("launcher", StringComparison.OrdinalIgnoreCase)
+            && !fg.Value.PackageName.Contains("systemui", StringComparison.OrdinalIgnoreCase)
+            && !fg.Value.PackageName.Contains("openmeld.helper", StringComparison.OrdinalIgnoreCase))
+        {
+            MeldClientController.Instance.RequestOpenFusionApp(
+                _serial,
+                fg.Value.PackageName,
+                fg.Value.Label,
+                icon: null,
+                besideWindow: this);
+            ShowSurfaceHud($"已剥离「{fg.Value.Label}」至独立融合窗口");
+            return;
+        }
+
+        OpenInWindowAppSwitcher(defaultOpenNewWindow: true);
+    }
+
+    private void OpenInWindowAppSwitcher(bool defaultOpenNewWindow)
+    {
+        var dlg = new AppListWindow(_serial, defaultOpenNewWindow, (pkg, label, icon, openNew) =>
+        {
+            if (openNew || !_isMeldVirtualApp)
+            {
+                MeldClientController.Instance.RequestOpenFusionApp(_serial, pkg, label, icon, besideWindow: this);
+            }
+            else
+            {
+                SwitchCurrentFusionApp(pkg, label, icon);
+            }
+        })
+        {
+            Owner = this
+        };
+        dlg.ShowDialog();
+        _streamHost.FocusNativeSurface();
+    }
+
+    private void SwitchCurrentFusionApp(string newPkg, string newLabel, ImageSource? newIcon)
+    {
+        _packageName = newPkg;
+        _friendlyAppLabel = newLabel;
+        _appIcon = newIcon;
+        if (newIcon != null) Icon = newIcon;
+        RefreshHeaderIconVisual();
+
+        string devName = MeldPreferences.Instance.GetDeviceDisplayName(_serial, _serial);
+        Title = $"{newLabel} — {devName}";
+        _titleTextBlock.Text = Title;
+
+        _zoom = MeldPreferences.Instance.GetFusionZoom(AppKey);
+        _gameProfile = MeldPreferences.Instance.GetGameControlsProfile(AppKey);
+        ApplyGameControlsLiveMode();
+        _stageOverlay?.HideRelaunchVeil();
+
+        var vp = ComputeCurrentFusionViewport(out bool pinsDensity);
+        if (_displayId > 0)
+        {
+            _launchRecovery.BeginLaunch(_displayId, newPkg);
+            MeldClientController.Instance.SendControl(_serial, new
+            {
+                type = "launch_app",
+                package_name = newPkg,
+                in_meld_window = true,
+                display_id = _displayId,
+                width = vp.Width,
+                height = vp.Height,
+                dpi = vp.DensityDpi
+            });
+        }
+        else
+        {
+            MeldClientController.Instance.SendControl(_serial, new
+            {
+                type = "open_meld_app_display",
+                package_name = newPkg,
+                width = vp.Width,
+                height = vp.Height,
+                dpi = vp.DensityDpi,
+                bitrate_bps = 12_000_000,
+                pins_density = pinsDensity
+            });
+        }
+    }
+
+    private void OpenNavigationShortcutsDialog()
+    {
+        var dlg = new NavigationShortcutsWindow { Owner = this };
+        dlg.ShowDialog();
+        if (!_isMeldVirtualApp) RebuildPhoneScreenLayout();
+        _streamHost.FocusNativeSurface();
+    }
+
     private void OpenQuickNavContextMenu(FrameworkElement anchor)
     {
         var menu = new ContextMenu();
-        var mBack = new MenuItem { Header = "返回上一级", InputGestureText = "Esc" };
+        var mBack = new MenuItem { Header = "返回上一级", InputGestureText = NavigationShortcuts.Get(NavigationAction.Back).Label };
         mBack.Click += (_, _) => SendAndroidKey(4);
-        var mHome = new MenuItem { Header = "回到桌面主页", InputGestureText = "Ctrl+Shift+H" };
+        var mHome = new MenuItem { Header = "回到桌面主页", InputGestureText = NavigationShortcuts.Get(NavigationAction.Home).Label };
         mHome.Click += (_, _) => SendAndroidKey(3);
-        var mRecents = new MenuItem { Header = "多任务切换", InputGestureText = "Ctrl+Shift+R" };
+        var mRecents = new MenuItem { Header = "多任务切换", InputGestureText = NavigationShortcuts.Get(NavigationAction.Recents).Label };
         mRecents.Click += (_, _) => SendAndroidKey(187);
 
         menu.Items.Add(mBack);
         menu.Items.Add(mHome);
         menu.Items.Add(mRecents);
+        menu.Items.Add(new Separator());
+
+        var mCustom = new MenuItem { Header = "自定义导航快捷键..." };
+        mCustom.Click += (_, _) => OpenNavigationShortcutsDialog();
+        menu.Items.Add(mCustom);
+
         menu.Closed += (_, _) => _streamHost.FocusNativeSurface();
         menu.PlacementTarget = anchor;
         menu.Placement = PlacementMode.Bottom;
@@ -766,29 +1142,73 @@ public sealed class AndroidStreamWindow : Window
 
         if (_isMeldVirtualApp)
         {
-            int zoomPct = (int)Math.Round(_zoom * 100);
-            var zoomHeader = new MenuItem
+            // Interactive inline Zoom Stepper (50% .. 150%)
+            var zoomLabel = new TextBlock
             {
-                Header = $"界面缩放比例：{zoomPct}%",
-                IsEnabled = false
+                Text = $"{(int)Math.Round(_zoom * 100)}%",
+                FontSize = 12,
+                FontWeight = FontWeights.Bold,
+                Foreground = FluentTheme.TextPrimaryBrush,
+                Width = 46,
+                TextAlignment = TextAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
             };
-            menu.Items.Add(zoomHeader);
+            var btnMinus = new Button
+            {
+                Style = FluentTheme.TryGetStyle("FluentCapsuleButton"),
+                Width = 26,
+                Height = 22,
+                Padding = new Thickness(0),
+                Content = FluentTheme.Icon(FluentIconKind.Minus, 10.5, FluentTheme.TextPrimaryBrush),
+                ToolTip = "缩小 10%"
+            };
+            var btnPlus = new Button
+            {
+                Style = FluentTheme.TryGetStyle("FluentCapsuleButton"),
+                Width = 26,
+                Height = 22,
+                Padding = new Thickness(0),
+                Content = FluentTheme.Icon(FluentIconKind.Plus, 10.5, FluentTheme.TextPrimaryBrush),
+                ToolTip = "放大 10%"
+            };
+            var btnReset = new Button
+            {
+                Style = FluentTheme.TryGetStyle("FluentCapsuleButton"),
+                Height = 22,
+                Padding = new Thickness(7, 1, 7, 1),
+                Margin = new Thickness(6, 0, 0, 0),
+                Content = "重置",
+                FontSize = 10.5
+            };
+            void SyncStepperUi()
+            {
+                zoomLabel.Text = $"{(int)Math.Round(_zoom * 100)}%";
+                btnMinus.IsEnabled = _zoom > MirrorViewport.MinimumZoom + 0.01;
+                btnPlus.IsEnabled = _zoom < MirrorViewport.MaximumZoom - 0.01;
+            }
+            btnMinus.Click += (_, e) => { SetFusionZoom(_zoom - MirrorViewport.ZoomStep); SyncStepperUi(); e.Handled = true; };
+            btnPlus.Click += (_, e) => { SetFusionZoom(_zoom + MirrorViewport.ZoomStep); SyncStepperUi(); e.Handled = true; };
+            btnReset.Click += (_, e) => { SetFusionZoom(1.0); SyncStepperUi(); e.Handled = true; };
+            SyncStepperUi();
 
-            var mZoomOut = new MenuItem { Header = "缩小界面 (-10%)", IsEnabled = _zoom > MirrorViewport.MinimumZoom + 0.01 };
-            mZoomOut.Click += (_, _) => SetFusionZoom(_zoom - MirrorViewport.ZoomStep);
-            menu.Items.Add(mZoomOut);
+            var stepperDock = new DockPanel();
+            var stepperBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            stepperBtns.Children.Add(btnMinus);
+            stepperBtns.Children.Add(zoomLabel);
+            stepperBtns.Children.Add(btnPlus);
+            stepperBtns.Children.Add(btnReset);
+            DockPanel.SetDock(stepperBtns, Dock.Right);
+            stepperDock.Children.Add(stepperBtns);
+            stepperDock.Children.Add(new TextBlock
+            {
+                Text = "界面缩放",
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 12, 0)
+            });
+            menu.Items.Add(new MenuItem { Header = stepperDock, StaysOpenOnClick = true });
 
-            var mZoomReset = new MenuItem { Header = "重置默认缩放 (100%)", IsChecked = Math.Abs(_zoom - 1.0) < 0.01 };
-            mZoomReset.Click += (_, _) => SetFusionZoom(1.0);
-            menu.Items.Add(mZoomReset);
-
-            var mZoomIn = new MenuItem { Header = "放大界面 (+10%)", IsEnabled = _zoom < MirrorViewport.MaximumZoom - 0.01 };
-            mZoomIn.Click += (_, _) => SetFusionZoom(_zoom + MirrorViewport.ZoomStep);
-            menu.Items.Add(mZoomIn);
-
-            menu.Items.Add(new Separator());
-
-            // 3-Scope Compatibility Resolution Submenu (1:1 FusionWindow MoreMenu)
+            // 3-Scope Compatibility Resolution Submenu
             var compatSub = new MenuItem { Header = "兼容分辨率 (固定手机 392dp)" };
             var curScope = MeldPreferences.Instance.GetAppCompatibilityChoice(AppKey);
             void AddCompatChoice(string label, CompatibilityScope scope)
@@ -806,10 +1226,63 @@ public sealed class AndroidStreamWindow : Window
             AddCompatChoice("仅当前应用锁定手机原生 DPI", CompatibilityScope.CurrentApp);
             AddCompatChoice("全部应用默认启用兼容分辨率", CompatibilityScope.AllApps);
             menu.Items.Add(compatSub);
+
+            var mDarkSync = new MenuItem
+            {
+                Header = "同步深色外观 (Night Mode)",
+                IsCheckable = true,
+                IsChecked = _darkModeSyncEnabled
+            };
+            mDarkSync.Click += (_, _) =>
+            {
+                _darkModeSyncEnabled = !_darkModeSyncEnabled;
+                if (_displayId > 0)
+                {
+                    MeldClientController.Instance.SendControl(_serial, new
+                    {
+                        type = "set_display_night_mode",
+                        display_id = _displayId,
+                        dark_mode = _darkModeSyncEnabled
+                    });
+                }
+            };
+            menu.Items.Add(mDarkSync);
+
+            var mAppSwitcher = new MenuItem { Header = "切换或新开应用 (App Switcher)..." };
+            mAppSwitcher.Click += (_, _) => OpenInWindowAppSwitcher(defaultOpenNewWindow: false);
+            menu.Items.Add(mAppSwitcher);
+
+            // Game Controls Keymapper Submenu
+            var gameSub = new MenuItem
+            {
+                Header = _gameProfile.Enabled ? "游戏键位映射 (已开启 WASD / 触控)" : "游戏键位映射 (WASD / 触控)"
+            };
+            var mGameToggle = new MenuItem
+            {
+                Header = "启用游戏键盘触控映射",
+                IsCheckable = true,
+                IsChecked = _gameProfile.Enabled
+            };
+            mGameToggle.Click += (_, _) =>
+            {
+                _gameProfile.Enabled = !_gameProfile.Enabled;
+                MeldPreferences.Instance.SetGameControlsProfile(AppKey, _gameProfile);
+                ApplyGameControlsLiveMode();
+            };
+            gameSub.Items.Add(mGameToggle);
+
+            var mGameEdit = new MenuItem { Header = "编辑 WASD 摇杆与点击键位..." };
+            mGameEdit.Click += (_, _) => EnterGameControlsEditMode();
+            gameSub.Items.Add(mGameEdit);
+            menu.Items.Add(gameSub);
+
             menu.Items.Add(new Separator());
         }
 
-        // PC Keyboard / IME Bridge Toggle
+        var mClip = new MenuItem { Header = "双端剪贴板面板（图文预览与互传）..." };
+        mClip.Click += (_, _) => ClipboardPopoverWindow.ShowNear(this, anchor, _serial, _displayId, ShowSurfaceHud);
+        menu.Items.Add(mClip);
+
         var mIme = new MenuItem
         {
             Header = "使用电脑键盘与中文输入法直通",
@@ -819,7 +1292,7 @@ public sealed class AndroidStreamWindow : Window
         mIme.Click += (_, _) => ToggleImeBridge();
         menu.Items.Add(mIme);
 
-        // Audio Forwarding & Safe Volume Submenu
+        // Audio Forwarding & Safe 2% Default Volume Submenu
         var audioSub = new MenuItem
         {
             Header = _audioForwardingActive
@@ -852,7 +1325,6 @@ public sealed class AndroidStreamWindow : Window
 
         menu.Items.Add(new Separator());
 
-        // Rotate, Screenshot, Record
         var mRotate = new MenuItem { Header = "旋转横竖屏方向" };
         mRotate.Click += (_, _) => ToggleOrientation();
         menu.Items.Add(mRotate);
@@ -873,20 +1345,21 @@ public sealed class AndroidStreamWindow : Window
 
         menu.Items.Add(new Separator());
 
-        if (_isMeldVirtualApp)
-        {
-            var navSub = new MenuItem { Header = "Android 系统导航键" };
-            var nBack = new MenuItem { Header = "返回", InputGestureText = "Esc" };
-            nBack.Click += (_, _) => SendAndroidKey(4);
-            var nHome = new MenuItem { Header = "主页", InputGestureText = "Ctrl+Shift+H" };
-            nHome.Click += (_, _) => SendAndroidKey(3);
-            var nRec = new MenuItem { Header = "多任务", InputGestureText = "Ctrl+Shift+R" };
-            nRec.Click += (_, _) => SendAndroidKey(187);
-            navSub.Items.Add(nBack);
-            navSub.Items.Add(nHome);
-            navSub.Items.Add(nRec);
-            menu.Items.Add(navSub);
-        }
+        var navSub = new MenuItem { Header = "系统导航与快捷键设置" };
+        var nBack = new MenuItem { Header = "返回", InputGestureText = NavigationShortcuts.Get(NavigationAction.Back).Label };
+        nBack.Click += (_, _) => SendAndroidKey(4);
+        var nHome = new MenuItem { Header = "主页", InputGestureText = NavigationShortcuts.Get(NavigationAction.Home).Label };
+        nHome.Click += (_, _) => SendAndroidKey(3);
+        var nRec = new MenuItem { Header = "多任务", InputGestureText = NavigationShortcuts.Get(NavigationAction.Recents).Label };
+        nRec.Click += (_, _) => SendAndroidKey(187);
+        var nCustom = new MenuItem { Header = "自定义键盘 / 鼠标导航快捷键..." };
+        nCustom.Click += (_, _) => OpenNavigationShortcutsDialog();
+        navSub.Items.Add(nBack);
+        navSub.Items.Add(nHome);
+        navSub.Items.Add(nRec);
+        navSub.Items.Add(new Separator());
+        navSub.Items.Add(nCustom);
+        menu.Items.Add(navSub);
 
         var mPin = new MenuItem
         {
@@ -916,6 +1389,142 @@ public sealed class AndroidStreamWindow : Window
         menu.IsOpen = true;
     }
 
+    // ==================== Game Controls Live Execution & Editor ====================
+    private void ApplyGameControlsLiveMode()
+    {
+        if (!_isMeldVirtualApp) return;
+        ReleaseAllHeldGameInputs();
+        bool active = _gameProfile.Enabled;
+        _streamHost.SetPcKeyboardMode(!active && _imeBridgeEnabled);
+        MeldClientController.Instance.SendControl(_serial, new
+        {
+            type = "set_ime_bridge_enabled",
+            enabled = !active && _imeBridgeEnabled
+        });
+        EnsureStageOverlay();
+        var vr = _streamHost.GetVideoRectDip();
+        _stageOverlay?.SyncBoundsToHost(this, _streamHost, vr);
+        _stageOverlay?.SetGameControlsState(active ? _gameProfile : null, editMode: false, vr);
+    }
+
+    private void EnterGameControlsEditMode()
+    {
+        if (!_isMeldVirtualApp) return;
+        ReleaseAllHeldGameInputs();
+        EnsureStageOverlay();
+        var vr = _streamHost.GetVideoRectDip();
+        _stageOverlay?.SyncBoundsToHost(this, _streamHost, vr);
+        _stageOverlay?.SetGameControlsState(_gameProfile, editMode: true, vr, savedProfile =>
+        {
+            _gameProfile = savedProfile;
+            MeldPreferences.Instance.SetGameControlsProfile(AppKey, _gameProfile);
+            ApplyGameControlsLiveMode();
+            ShowSurfaceHud("已保存并启用游戏键位映射");
+            _streamHost.FocusNativeSurface();
+        });
+    }
+
+    private bool TryHandleGameControlsKey(Key key, bool isDown)
+    {
+        if (!_isMeldVirtualApp || !_gameProfile.Enabled || _displayId < 0) return false;
+
+        // 1. WASD Virtual Joystick (Touch Slot pointer_count = 3 -> Android slot 2)
+        if (_gameProfile.WasdStickEnabled && key is Key.W or Key.A or Key.S or Key.D)
+        {
+            bool changed = isDown ? _heldWasdKeys.Add(key) : _heldWasdKeys.Remove(key);
+            if (!changed) return true;
+            UpdateWasdVirtualStickTouch();
+            return true;
+        }
+
+        // 2. Custom Tap-Key Markers (Touch Slots pointer_count = 4..10 -> Android slots 3..9)
+        var tap = _gameProfile.TapKeys.FirstOrDefault(t => t.Key == key);
+        if (tap == null) return false;
+
+        float tx = (float)Math.Clamp(tap.NormX * _remoteWidth, 1, Math.Max(1, _remoteWidth - 2));
+        float ty = (float)Math.Clamp(tap.NormY * _remoteHeight, 1, Math.Max(1, _remoteHeight - 2));
+
+        if (isDown)
+        {
+            if (_activeTapKeySlots.ContainsKey(key)) return true;
+            byte slot = AllocateGameTouchSlot();
+            _activeTapKeySlots[key] = slot;
+            MeldClientController.Instance.SendFastInputTimed(_serial, 0, _displayId, 0, slot, tx, ty, 0, 0, 0, 0, 0, 0, 0u);
+        }
+        else if (_activeTapKeySlots.TryGetValue(key, out byte slot))
+        {
+            _activeTapKeySlots.Remove(key);
+            MeldClientController.Instance.SendFastInputTimed(_serial, 0, _displayId, 1, slot, tx, ty, 0, 0, 0, 0, 0, 0, 35_000u);
+        }
+        return true;
+    }
+
+    private byte AllocateGameTouchSlot()
+    {
+        for (byte s = 4; s <= 10; s++)
+        {
+            if (!_activeTapKeySlots.Values.Contains(s)) return s;
+        }
+        return 4;
+    }
+
+    private void UpdateWasdVirtualStickTouch()
+    {
+        const byte stickSlot = 3;
+        float cx = (float)(_gameProfile.StickCenterX * _remoteWidth);
+        float cy = (float)(_gameProfile.StickCenterY * _remoteHeight);
+        float radiusPx = (float)(_gameProfile.StickRadiusNorm * Math.Min(_remoteWidth, _remoteHeight));
+
+        int dx = (_heldWasdKeys.Contains(Key.D) ? 1 : 0) - (_heldWasdKeys.Contains(Key.A) ? 1 : 0);
+        int dy = (_heldWasdKeys.Contains(Key.S) ? 1 : 0) - (_heldWasdKeys.Contains(Key.W) ? 1 : 0);
+
+        if (dx == 0 && dy == 0)
+        {
+            if (_wasdTouchDown)
+            {
+                _wasdTouchDown = false;
+                MeldClientController.Instance.SendFastInputTimed(_serial, 0, _displayId, 1, stickSlot, cx, cy, 0, 0, 0, 0, 0, 0, 40_000u);
+            }
+            return;
+        }
+
+        float len = MathF.Sqrt(dx * dx + dy * dy);
+        float px = Math.Clamp(cx + (dx / len) * radiusPx, 2f, Math.Max(2f, _remoteWidth - 3f));
+        float py = Math.Clamp(cy + (dy / len) * radiusPx, 2f, Math.Max(2f, _remoteHeight - 3f));
+
+        if (!_wasdTouchDown)
+        {
+            _wasdTouchDown = true;
+            MeldClientController.Instance.SendFastInputTimed(_serial, 0, _displayId, 0, stickSlot, cx, cy, 0, 0, 0, 0, 0, 0, 0u);
+        }
+        MeldClientController.Instance.SendFastInputTimed(_serial, 0, _displayId, 2, stickSlot, px, py, 0, 0, 0, 0, 0, 0, 16_000u);
+    }
+
+    private void ReleaseAllHeldGameInputs()
+    {
+        if (_wasdTouchDown && _displayId >= 0)
+        {
+            float cx = (float)(_gameProfile.StickCenterX * _remoteWidth);
+            float cy = (float)(_gameProfile.StickCenterY * _remoteHeight);
+            MeldClientController.Instance.SendFastInputTimed(_serial, 0, _displayId, 1, 3, cx, cy, 0, 0, 0, 0, 0, 0, 20_000u);
+        }
+        _wasdTouchDown = false;
+        _heldWasdKeys.Clear();
+
+        foreach (var (key, slot) in _activeTapKeySlots.ToArray())
+        {
+            var tap = _gameProfile.TapKeys.FirstOrDefault(t => t.Key == key);
+            float tx = (float)((tap?.NormX ?? 0.5) * _remoteWidth);
+            float ty = (float)((tap?.NormY ?? 0.5) * _remoteHeight);
+            if (_displayId >= 0)
+            {
+                MeldClientController.Instance.SendFastInputTimed(_serial, 0, _displayId, 1, slot, tx, ty, 0, 0, 0, 0, 0, 0, 20_000u);
+            }
+        }
+        _activeTapKeySlots.Clear();
+    }
+
+    // ==================== Audio, Sizing, Viewport & Stream Lifecycle ====================
     private void SetWindowAudioForwarding(bool enabled, float volume)
     {
         _audioForwardingActive = enabled;
@@ -977,9 +1586,7 @@ public sealed class AndroidStreamWindow : Window
 
     /// <summary>
     /// Computes exact Fusion VirtualDisplay dimensions &amp; densityDpi.
-    /// On 100%/125% desktop monitors (scaleX &lt; 1.5), applies dp-invariant 1.5x HiDPI supersampling
-    /// (scaling both physical pixels and rasterizationScale equally so Android dp layout geometry is 100% invariant
-    /// while vector text/icons render at crisp 192+ dpi HD resolution and downsample cleanly via GPU VideoProcessorBlt).
+    /// Applies dp-invariant 1.5x HiDPI supersampling when scaleX &lt; 1.5.
     /// </summary>
     public MirrorViewport ComputeCurrentFusionViewport(out bool pinsDensity)
     {
@@ -1040,11 +1647,28 @@ public sealed class AndroidStreamWindow : Window
                 double totalW = Math.Min(clientW + chromeW, Math.Max(300.0, workDip.Width - 64.0));
                 double totalH = Math.Min(clientH + chromeH, Math.Max(360.0, workDip.Height - 64.0));
 
-                double cascade = (_fusionSlot - 1) * 28.0;
                 Width = Math.Round(totalW);
                 Height = Math.Round(totalH);
-                Left = Math.Clamp(workDip.Left + (workDip.Width - Width) / 2.0 + cascade, workDip.Left + 8, Math.Max(workDip.Left + 8, workDip.Right - Width - 8));
-                Top = Math.Clamp(workDip.Top + (workDip.Height - Height) / 2.0 + cascade, workDip.Top + 8, Math.Max(workDip.Top + 8, workDip.Bottom - Height - 8));
+
+                if (_placeBesideWindow != null && _placeBesideWindow.IsVisible)
+                {
+                    const double gapDip = 14.0;
+                    double rightCandidate = _placeBesideWindow.Left + _placeBesideWindow.ActualWidth + gapDip;
+                    double leftCandidate = _placeBesideWindow.Left - Width - gapDip;
+                    double chosenLeft = (rightCandidate + Width <= workDip.Right - 8)
+                        ? rightCandidate
+                        : (leftCandidate >= workDip.Left + 8 ? leftCandidate : rightCandidate);
+                    double chosenTop = _placeBesideWindow.Top + (_placeBesideWindow.ActualHeight - Height) / 2.0;
+
+                    Left = Math.Clamp(Math.Round(chosenLeft), workDip.Left + 8, Math.Max(workDip.Left + 8, workDip.Right - Width - 8));
+                    Top = Math.Clamp(Math.Round(chosenTop), workDip.Top + 8, Math.Max(workDip.Top + 8, workDip.Bottom - Height - 8));
+                }
+                else
+                {
+                    double cascade = (_fusionSlot - 1) * 28.0;
+                    Left = Math.Clamp(workDip.Left + (workDip.Width - Width) / 2.0 + cascade, workDip.Left + 8, Math.Max(workDip.Left + 8, workDip.Right - Width - 8));
+                    Top = Math.Clamp(workDip.Top + (workDip.Height - Height) / 2.0 + cascade, workDip.Top + 8, Math.Max(workDip.Top + 8, workDip.Bottom - Height - 8));
+                }
             }
             else
             {
@@ -1080,15 +1704,15 @@ public sealed class AndroidStreamWindow : Window
         }
         else
         {
-            double fallbackW = PhoneRailTotalWidthDip + 12.0; // 64.0 DIP
-            double fallbackH = PhoneHeaderHeightDip + 14.0;   // 48.0 DIP
-            double cw = ActualWidth > _streamHost.ActualWidth && _streamHost.ActualWidth > 48
-                ? Math.Clamp(ActualWidth - _streamHost.ActualWidth, 44.0, 120.0)
-                : fallbackW;
-            double ch = ActualHeight > _streamHost.ActualHeight && _streamHost.ActualHeight > 48
-                ? Math.Clamp(ActualHeight - _streamHost.ActualHeight, PhoneHeaderHeightDip, 120.0)
-                : fallbackH;
-            return (cw, ch);
+            var (defW, defH) = GetDefaultPhoneChromeDip(_landscape, _mcpDrawerOpen);
+            if (ActualWidth > _streamHost.ActualWidth && _streamHost.ActualWidth > 48
+                && ActualHeight > _streamHost.ActualHeight && _streamHost.ActualHeight > 48)
+            {
+                double measuredW = Math.Clamp(ActualWidth - _streamHost.ActualWidth, 12.0, 480.0);
+                double measuredH = Math.Clamp(ActualHeight - _streamHost.ActualHeight, PhoneHeaderHeightDip, 160.0);
+                return (measuredW, measuredH);
+            }
+            return (defW, defH);
         }
     }
 
@@ -1100,7 +1724,15 @@ public sealed class AndroidStreamWindow : Window
 
     private void SyncOverlayPosition()
     {
-        _stageOverlay?.SyncBoundsToHost(this, _streamHost);
+        if (_stageOverlay == null) return;
+        _stageOverlay.SyncBoundsToHost(this, _streamHost, _streamHost.GetVideoRectDip());
+    }
+
+    private void ShowSurfaceHud(string message)
+    {
+        EnsureStageOverlay();
+        SyncOverlayPosition();
+        _stageOverlay?.ShowHudFeedback(message);
     }
 
     public void BindDisplayId(int displayId)
@@ -1177,14 +1809,21 @@ public sealed class AndroidStreamWindow : Window
         {
             if (orientationFlipped)
             {
+                // Hold D3D11 presentation for 520ms during RotationFrost + rail morph + center-preserving window resize
+                _streamHost.HoldPresentation(true);
+                _presentationHoldReleaseTimer.Stop();
+                _presentationHoldReleaseTimer.Start();
+
                 EnsureStageOverlay();
                 _stageOverlay?.TriggerRotationFrost520Ms();
+                RebuildPhoneScreenLayout();
             }
-            ResizePhoneScreenForVideo(keepCenter: true);
+            ResizePhoneScreenForVideo(keepCenter: true, animate: orientationFlipped);
+            UpdatePhoneRoundedStageMask();
         }
     }
 
-    private void ResizePhoneScreenForVideo(bool keepCenter)
+    private void ResizePhoneScreenForVideo(bool keepCenter, bool animate)
     {
         IntPtr hwnd = new WindowInteropHelper(this).Handle;
         var workPx = NativeMethods.GetMonitorWorkAreaForWindow(hwnd);
@@ -1192,30 +1831,73 @@ public sealed class AndroidStreamWindow : Window
         double scale = dpi.DpiScaleX > 0.1 ? dpi.DpiScaleX : 1.0;
         Rect workDip = new(workPx.Left / scale, workPx.Top / scale, workPx.Width / scale, workPx.Height / scale);
 
-        var (chromeW, chromeH) = GetChromeDip();
+        var (chromeW, chromeH) = GetDefaultPhoneChromeDip(_landscape, _mcpDrawerOpen);
         double? savedVideoH = MeldPreferences.Instance.GetPhoneVideoHeight(_serial, _landscape);
         double targetVideoH = PhoneScreenSizing.PreferredVideoHeight(savedVideoH, _landscape, _aspect, chromeW, chromeH, scale, workPx);
         var (newW, newH) = PhoneScreenSizing.ContentSize(targetVideoH, _aspect, chromeW, chromeH);
 
+        double roundedW = Math.Round(newW);
+        double roundedH = Math.Round(newH);
         double centerX = Left + ActualWidth / 2.0;
         double centerY = Top + ActualHeight / 2.0;
+        double targetLeft = keepCenter
+            ? Math.Clamp(Math.Round(centerX - roundedW / 2.0), workDip.Left, Math.Max(workDip.Left, workDip.Right - roundedW))
+            : Left;
+        double targetTop = keepCenter
+            ? Math.Clamp(Math.Round(centerY - roundedH / 2.0), workDip.Top, Math.Max(workDip.Top, workDip.Bottom - roundedH))
+            : Top;
 
+        if (animate && ActualWidth > 80 && ActualHeight > 80)
+        {
+            _animStartBounds = new Rect(Left, Top, ActualWidth, ActualHeight);
+            _animTargetBounds = new Rect(targetLeft, targetTop, roundedW, roundedH);
+            _animStartedAt = DateTimeOffset.UtcNow;
+            _smoothResizeAnimTimer.Start();
+            return;
+        }
+
+        _smoothResizeAnimTimer.Stop();
         _programmaticSizing = true;
         try
         {
-            Width = Math.Round(newW);
-            Height = Math.Round(newH);
-            if (keepCenter)
-            {
-                Left = Math.Clamp(Math.Round(centerX - Width / 2.0), workDip.Left, Math.Max(workDip.Left, workDip.Right - Width));
-                Top = Math.Clamp(Math.Round(centerY - Height / 2.0), workDip.Top, Math.Max(workDip.Top, workDip.Bottom - Height));
-            }
+            Width = roundedW;
+            Height = roundedH;
+            Left = targetLeft;
+            Top = targetTop;
         }
         finally
         {
             _programmaticSizing = false;
         }
         SyncOverlayPosition();
+    }
+
+    private void OnSmoothResizeAnimTick(object? sender, EventArgs e)
+    {
+        const double durationMs = 260.0;
+        double t = Math.Clamp((DateTimeOffset.UtcNow - _animStartedAt).TotalMilliseconds / durationMs, 0.0, 1.0);
+        // Cubic EaseInOut
+        double eased = t < 0.5 ? 4.0 * t * t * t : 1.0 - Math.Pow(-2.0 * t + 2.0, 3.0) / 2.0;
+
+        _programmaticSizing = true;
+        try
+        {
+            Left = Math.Round(_animStartBounds.Left + (_animTargetBounds.Left - _animStartBounds.Left) * eased);
+            Top = Math.Round(_animStartBounds.Top + (_animTargetBounds.Top - _animStartBounds.Top) * eased);
+            Width = Math.Round(_animStartBounds.Width + (_animTargetBounds.Width - _animStartBounds.Width) * eased);
+            Height = Math.Round(_animStartBounds.Height + (_animTargetBounds.Height - _animStartBounds.Height) * eased);
+        }
+        finally
+        {
+            _programmaticSizing = false;
+        }
+        SyncOverlayPosition();
+
+        if (t >= 1.0)
+        {
+            _smoothResizeAnimTimer.Stop();
+            UpdatePhoneRoundedStageMask();
+        }
     }
 
     private void ScheduleThrottledFusionResize()
@@ -1271,6 +1953,7 @@ public sealed class AndroidStreamWindow : Window
     {
         if (msg == NativeMethods.WM_ENTERSIZEMOVE)
         {
+            _smoothResizeAnimTimer.Stop();
             _userInteractiveResizing = true;
         }
         else if (msg == NativeMethods.WM_EXITSIZEMOVE)
@@ -1313,7 +1996,7 @@ public sealed class AndroidStreamWindow : Window
                 var (minW, minH) = PhoneScreenSizing.ContentSize(minVideoH, _aspect, chromeW, chromeH);
                 var workPx = NativeMethods.GetMonitorWorkAreaForWindow(hwnd);
                 mmi.ptMinTrackSize.X = Math.Min((int)Math.Ceiling(minW * scale), Math.Max(260, workPx.Width - 64));
-                mmi.ptMinTrackSize.Y = Math.Min((int)Math.Ceiling(minH * scale), Math.Max(320, workPx.Height - 64));
+                mmi.ptMinTrackSize.Y = Math.Min((int)Math.Ceiling(minH * scale), Math.Max(300, workPx.Height - 64));
             }
             Marshal.StructureToPtr(mmi, lParam, false);
             handled = true;
@@ -1357,8 +2040,7 @@ public sealed class AndroidStreamWindow : Window
             power_on = !_phoneDisplayPowerOff
         });
         RefreshRailActiveStates();
-        EnsureStageOverlay();
-        _stageOverlay?.ShowHudFeedback(_phoneDisplayPowerOff
+        ShowSurfaceHud(_phoneDisplayPowerOff
             ? "已关闭手机物理 OLED 屏幕（镜像与触控继续工作）"
             : "已点亮手机物理屏幕");
     }
@@ -1390,10 +2072,12 @@ public sealed class AndroidStreamWindow : Window
     private void ToggleImeBridge()
     {
         _imeBridgeEnabled = !_imeBridgeEnabled;
+        bool usePcIme = _imeBridgeEnabled && !_gameProfile.Enabled;
+        _streamHost.SetPcKeyboardMode(usePcIme);
         MeldClientController.Instance.SendControl(_serial, new
         {
             type = "set_ime_bridge_enabled",
-            enabled = _imeBridgeEnabled
+            enabled = usePcIme
         });
         if (_imeCapsuleBtn != null)
         {
@@ -1405,13 +2089,13 @@ public sealed class AndroidStreamWindow : Window
                 ? "电脑输入法直通已开启（点击切换为手机软键盘）"
                 : "当前使用手机屏幕软键盘（点击恢复电脑输入法直通）";
         }
-        EnsureStageOverlay();
-        _stageOverlay?.ShowHudFeedback(_imeBridgeEnabled ? "已启用电脑输入法光标跟随输入" : "已切换为手机屏幕软键盘");
+        ShowSurfaceHud(_imeBridgeEnabled ? "已启用电脑输入法光标跟随输入" : "已切换为手机屏幕软键盘");
         _streamHost.FocusNativeSurface();
     }
 
     public void ToggleFullScreen()
     {
+        _smoothResizeAnimTimer.Stop();
         _programmaticSizing = true;
         try
         {
@@ -1422,7 +2106,7 @@ public sealed class AndroidStreamWindow : Window
 
                 _isFullScreen = true;
                 _headerBar.Visibility = Visibility.Collapsed;
-                if (_phoneRailHost != null) _phoneRailHost.Visibility = Visibility.Collapsed;
+                if (!_isMeldVirtualApp) RebuildPhoneScreenLayout();
                 WindowChrome.SetWindowChrome(this, null);
                 WindowStyle = WindowStyle.None;
                 ResizeMode = ResizeMode.NoResize;
@@ -1446,7 +2130,7 @@ public sealed class AndroidStreamWindow : Window
                     UseAeroCaptionButtons = false
                 });
                 _headerBar.Visibility = Visibility.Visible;
-                if (_phoneRailHost != null) _phoneRailHost.Visibility = Visibility.Visible;
+                if (!_isMeldVirtualApp) RebuildPhoneScreenLayout();
                 Left = _preFullScreenBounds.Left;
                 Top = _preFullScreenBounds.Top;
                 Width = _preFullScreenBounds.Width;
@@ -1464,22 +2148,25 @@ public sealed class AndroidStreamWindow : Window
         {
             ScheduleThrottledFusionResize();
         }
+        UpdatePhoneRoundedStageMask();
         SyncOverlayPosition();
         _streamHost.FocusNativeSurface();
     }
 
     private void ApplyAdaptiveLumaTint(float luma)
     {
-        // Smooth hysteresis matching FusionChrome.ResolveInk (> 0.55 vs < 0.45)
+        // Hysteresis 0.45 / 0.55 matching FusionChrome.ResolveInk
         if (!_lightAppHeaderDetected && luma > 0.55f)
         {
             _lightAppHeaderDetected = true;
-            _headerBar.Background = new SolidColorBrush(Color.FromRgb(22, 30, 46));
+            _headerBar.Background = new SolidColorBrush(Color.FromRgb(24, 33, 50));
+            _titleTextBlock.Foreground = Brushes.White;
         }
         else if (_lightAppHeaderDetected && luma < 0.45f)
         {
             _lightAppHeaderDetected = false;
             _headerBar.Background = FluentTheme.HeaderBrush;
+            _titleTextBlock.Foreground = FluentTheme.TextPrimaryBrush;
         }
     }
 
@@ -1503,6 +2190,7 @@ public sealed class AndroidStreamWindow : Window
 
     private void OnWindowFallbackTextInput(object sender, TextCompositionEventArgs e)
     {
+        if (_gameProfile.Enabled) return;
         if (_streamHost.IsNativeSurfaceFocused) return;
         if (_displayId >= 0 && !string.IsNullOrEmpty(e.Text))
         {
@@ -1514,31 +2202,47 @@ public sealed class AndroidStreamWindow : Window
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.F11 && Keyboard.Modifiers == ModifierKeys.None)
+        Key key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (key == Key.F11 && Keyboard.Modifiers == ModifierKeys.None)
         {
             ToggleFullScreen();
             e.Handled = true;
             return;
         }
 
+        if (_displayId >= 0)
+        {
+            // Custom NavigationShortcuts matched first
+            var navMatch = NavigationShortcuts.Match(key, Keyboard.Modifiers);
+            if (navMatch.HasValue)
+            {
+                SendAndroidKey(NavigationShortcuts.KeyCode(navMatch.Value));
+                e.Handled = true;
+                return;
+            }
+
+            // Game Controls Keymapper
+            if (TryHandleGameControlsKey(key, isDown: true))
+            {
+                e.Handled = true;
+                return;
+            }
+        }
+
         if (_streamHost.IsNativeSurfaceFocused || _displayId < 0) return;
-        if ((Keyboard.Modifiers & ModifierKeys.Control) != 0 && e.Key == Key.V)
+        if ((Keyboard.Modifiers & ModifierKeys.Control) != 0 && key == Key.V)
         {
             MeldClientController.Instance.PushDesktopClipboardToDevice(_serial, pasteNow: true, targetDisplayId: _displayId);
             e.Handled = true;
             return;
         }
-        if ((Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Shift)) == (ModifierKeys.Control | ModifierKeys.Shift))
-        {
-            if (e.Key == Key.H) { SendAndroidKey(3); e.Handled = true; return; }
-            if (e.Key == Key.R) { SendAndroidKey(187); e.Handled = true; return; }
-        }
-        int ak = e.Key switch
+
+        int ak = key switch
         {
             Key.Back => 67,
             Key.Delete => 112,
             Key.Return => 66,
-            Key.Escape => 4,
+            Key.Escape => 111,
             Key.Tab => 61,
             Key.Up => 19,
             Key.Down => 20,
@@ -1554,6 +2258,36 @@ public sealed class AndroidStreamWindow : Window
         else
         {
             _streamHost.FocusNativeSurface();
+        }
+    }
+
+    private void OnWindowPreviewKeyUp(object sender, KeyEventArgs e)
+    {
+        Key key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (TryHandleGameControlsKey(key, isDown: false))
+        {
+            e.Handled = true;
+        }
+    }
+
+    private void OnWindowPreviewMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_displayId < 0) return;
+        ShortcutMouseButton? mb = e.ChangedButton switch
+        {
+            MouseButton.Right => ShortcutMouseButton.Right,
+            MouseButton.Middle => ShortcutMouseButton.Middle,
+            MouseButton.XButton1 => ShortcutMouseButton.X1,
+            MouseButton.XButton2 => ShortcutMouseButton.X2,
+            _ => null
+        };
+        if (!mb.HasValue) return;
+
+        var matched = NavigationShortcuts.Match(mb.Value, Keyboard.Modifiers);
+        if (matched.HasValue)
+        {
+            SendAndroidKey(NavigationShortcuts.KeyCode(matched.Value));
+            e.Handled = true;
         }
     }
 
@@ -1573,8 +2307,7 @@ public sealed class AndroidStreamWindow : Window
             var enc = new PngBitmapEncoder();
             enc.Frames.Add(BitmapFrame.Create(bmp));
             enc.Save(fs);
-            EnsureStageOverlay();
-            _stageOverlay?.ShowHudFeedback("无损截图已复制到剪贴板并保存");
+            ShowSurfaceHud("无损截图已复制到剪贴板并保存");
             MeldClientController.Instance.Log($"已保存无损截图并复制到剪贴板: {file}");
         }
         catch { }
@@ -1595,8 +2328,7 @@ public sealed class AndroidStreamWindow : Window
                 {
                     _recordingStream.Write(_cachedSpsPps, 0, _cachedSpsPps.Length);
                 }
-                EnsureStageOverlay();
-                _stageOverlay?.ShowHudFeedback("已开始硬件 H.264 视频流录制");
+                ShowSurfaceHud("已开始硬件 H.264 视频流录制");
                 MeldClientController.Instance.Log($"已开始零损耗硬件流录屏: {path}");
             }
             else
@@ -1605,11 +2337,45 @@ public sealed class AndroidStreamWindow : Window
                 _recordingStream.Flush();
                 _recordingStream.Dispose();
                 _recordingStream = null;
-                EnsureStageOverlay();
-                _stageOverlay?.ShowHudFeedback("录屏已保存至系统视频目录");
+                ShowSurfaceHud("录屏已保存至系统视频目录");
                 MeldClientController.Instance.Log($"录屏已保存: {saved}");
             }
         }
+    }
+
+    private void RelaunchCurrentFusionApp()
+    {
+        if (!_isMeldVirtualApp || string.IsNullOrEmpty(_packageName)) return;
+        _stageOverlay?.HideRelaunchVeil();
+        var vp = ComputeCurrentFusionViewport(out bool pinsDensity);
+        if (_displayId > 0)
+        {
+            _launchRecovery.BeginLaunch(_displayId, _packageName);
+            MeldClientController.Instance.SendControl(_serial, new
+            {
+                type = "launch_app",
+                package_name = _packageName,
+                in_meld_window = true,
+                display_id = _displayId,
+                width = vp.Width,
+                height = vp.Height,
+                dpi = vp.DensityDpi
+            });
+        }
+        else
+        {
+            MeldClientController.Instance.SendControl(_serial, new
+            {
+                type = "open_meld_app_display",
+                package_name = _packageName,
+                width = vp.Width,
+                height = vp.Height,
+                dpi = vp.DensityDpi,
+                bitrate_bps = 12_000_000,
+                pins_density = pinsDensity
+            });
+        }
+        _streamHost.FocusNativeSurface();
     }
 
     private void OnControlEvent(string serial, JsonNode node)
@@ -1633,8 +2399,10 @@ public sealed class AndroidStreamWindow : Window
                 }
                 Dispatcher.BeginInvoke(() =>
                 {
+                    _stageOverlay?.HideRelaunchVeil();
                     if (w > 0 && h > 0) OnDecodedResolutionUpdated(w, h);
                     MeldClientController.Instance.SendControl(_serial, new { type = "set_forwarded_insets", display_id = id, top_px = 0 });
+                    MeldClientController.Instance.SendControl(_serial, new { type = "set_display_night_mode", display_id = id, dark_mode = _darkModeSyncEnabled });
                     RequestMeldDisplayResizeToMatchSurface();
                     _streamHost.FocusNativeSurface();
                 });
@@ -1647,10 +2415,19 @@ public sealed class AndroidStreamWindow : Window
         else if (type == "display_task_changed" && _isMeldVirtualApp && !string.IsNullOrEmpty(_packageName))
         {
             int id = node["display_id"]?.GetValue<int>() ?? -1;
+            if (id != _displayId) return;
+
             string rawState = node["state"]?.GetValue<string>() ?? "";
             string? taskPkg = node["package_name"]?.GetValue<string>();
-            var ev = _launchRecovery.OnDisplayTaskState(id, FusionLaunchRecovery.ParseTaskState(rawState), taskPkg, DateTimeOffset.UtcNow);
-            if (ev == FusionLaunchEvent.AutoRelaunch)
+            var parsedState = FusionLaunchRecovery.ParseTaskState(rawState);
+            var ev = _launchRecovery.OnDisplayTaskState(id, parsedState, taskPkg, DateTimeOffset.UtcNow);
+
+            if (ev == FusionLaunchEvent.Confirmed || parsedState == MirrorDisplayTask.App)
+            {
+                _appConfirmedOnVirtualDisplay = true;
+                Dispatcher.BeginInvoke(() => _stageOverlay?.HideRelaunchVeil());
+            }
+            else if (ev == FusionLaunchEvent.AutoRelaunch)
             {
                 Dispatcher.BeginInvoke(() =>
                 {
@@ -1661,12 +2438,27 @@ public sealed class AndroidStreamWindow : Window
                         type = "launch_app",
                         package_name = _packageName,
                         in_meld_window = true,
+                        display_id = _displayId,
                         width = vp.Width,
                         height = vp.Height,
                         dpi = vp.DensityDpi
                     });
                 });
             }
+            else if (parsedState is MirrorDisplayTask.Home or MirrorDisplayTask.Empty
+                     && (_appConfirmedOnVirtualDisplay || !_launchRecovery.IsLaunchInFlight))
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    EnsureStageOverlay();
+                    SyncOverlayPosition();
+                    _stageOverlay?.ShowRelaunchVeil(_friendlyAppLabel, _appIcon, RelaunchCurrentFusionApp);
+                });
+            }
+        }
+        else if (type == "device_hello" && !_isMeldVirtualApp)
+        {
+            Dispatcher.BeginInvoke(UpdatePhoneRoundedStageMask);
         }
         else if (type == "display_power_changed" && !_isMeldVirtualApp)
         {
@@ -1775,7 +2567,12 @@ public sealed class AndroidStreamWindow : Window
         if (e.Data.GetData(DataFormats.FileDrop) is not string[] files || files.Length == 0) return;
 
         var pkgFiles = files.Where(f => Path.GetExtension(f).ToLowerInvariant() is ".apk" or ".apks" or ".apkm" or ".xapk").ToArray();
-        if (pkgFiles.Length > 0)
+        if (pkgFiles.Length > 1)
+        {
+            PackageBatchWindow.Open(pkgFiles, _serial);
+            return;
+        }
+        if (pkgFiles.Length == 1)
         {
             PackageWindow.Open(pkgFiles[0], _serial);
             return;
@@ -1783,22 +2580,19 @@ public sealed class AndroidStreamWindow : Window
 
         if (files.Any(Directory.Exists))
         {
-            EnsureStageOverlay();
-            _stageOverlay?.ShowHudFeedback("文件夹请直接拖入资源管理器 OpenMeld 挂载盘");
+            ShowSurfaceHud("文件夹请直接拖入资源管理器 OpenMeld 挂载盘");
             return;
         }
 
         if (files.Length > 10)
         {
-            EnsureStageOverlay();
-            _stageOverlay?.ShowHudFeedback("单次最多拖入 10 个文件，批量传输请使用资源管理器挂载盘");
+            ShowSurfaceHud("单次最多拖入 10 个文件，批量传输请使用资源管理器挂载盘");
             return;
         }
 
         var pt = e.GetPosition(_streamHost);
         int targetDisp = Math.Max(0, _displayId);
-        EnsureStageOverlay();
-        _stageOverlay?.ShowHudFeedback($"正在发送 {files.Length} 个文件至手机 Download/OpenMeld...");
+        ShowSurfaceHud($"正在发送 {files.Length} 个文件至手机 Download/OpenMeld...");
 
         _ = Task.Run(() =>
         {
@@ -1812,7 +2606,7 @@ public sealed class AndroidStreamWindow : Window
             }
             if (okCount > 0)
             {
-                Dispatcher.BeginInvoke(() => _stageOverlay?.ShowHudFeedback($"已保存 {okCount} 个文件至手机 Download/OpenMeld"));
+                Dispatcher.BeginInvoke(() => ShowSurfaceHud($"已保存 {okCount} 个文件至手机 Download/OpenMeld"));
             }
         });
     }
@@ -1830,11 +2624,15 @@ public sealed class AndroidStreamWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        ReleaseAllHeldGameInputs();
         _resizeThrottleTimer.Stop();
         _zoomCommitTimer.Stop();
         _resizeBadgeSettleTimer.Stop();
+        _presentationHoldReleaseTimer.Stop();
+        _smoothResizeAnimTimer.Stop();
         _frameAckTimer.Stop();
 
+        MeldClientController.Instance.UnregisterOpenMirrorWindow(this);
         MeldPreferences.Instance.CompatibilityChanged -= OnGlobalCompatibilityPreferenceChanged;
         MeldClientController.Instance.ControlMessageReceived -= OnControlEvent;
 

@@ -267,6 +267,12 @@ public static class NativeMethods
     public static extern void om_surface_get_video_rect(IntPtr handle, out float outX, out float outY, out float outW, out float outH);
 
     [DllImport(ShellDll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void om_surface_hold_presentation(IntPtr handle, int hold);
+
+    [DllImport(ShellDll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void om_surface_set_pc_keyboard_mode(IntPtr handle, int pcImeEnabled);
+
+    [DllImport(ShellDll, CallingConvention = CallingConvention.Cdecl)]
     public static extern void om_surface_destroy(IntPtr handle);
 
     [DllImport(ShellDll, CallingConvention = CallingConvention.Cdecl)]
@@ -316,8 +322,14 @@ public static class NativeMethods
     [DllImport(ShellDll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
     public static extern int om_cf_enable_dir_population(string localDirPath);
 
+    [DllImport(ShellDll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
+    public static extern int om_cf_dehydrate_placeholder(string localFilePath);
+
     [DllImport(ShellDll, CallingConvention = CallingConvention.Cdecl)]
     public static extern void om_cf_unmount_device(IntPtr mountHandle);
+
+    [DllImport(ShellDll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr om_desktop_find_shelldll_defview();
 
     [DllImport(ShellDll, CallingConvention = CallingConvention.Cdecl)]
     public static extern void om_window_apply_fluent_chrome(IntPtr hwnd, int darkMode);
@@ -449,6 +461,140 @@ public static class NativeMethods
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern uint RegisterWindowMessageW(string lpString);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr SendMessageTimeoutW(
+        IntPtr hWnd,
+        uint msg,
+        IntPtr wParam,
+        IntPtr lParam,
+        uint fuFlags,
+        uint uTimeout,
+        out IntPtr lpdwResult);
+
+    [DllImport("gdi32.dll", SetLastError = true)]
+    public static extern IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int cx, int cy);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
+
+    [DllImport("gdi32.dll", SetLastError = true)]
+    public static extern bool DeleteObject(IntPtr hObject);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("cldapi.dll", ExactSpelling = true)]
+    private static extern int CfDehydratePlaceholder(
+        IntPtr fileHandle,
+        long startingOffset,
+        long length,
+        int dehydrateFlags,
+        IntPtr overlapped);
+
+    public static void SurfaceHoldPresentationSafe(IntPtr surfaceHandle, bool hold)
+    {
+        if (surfaceHandle == IntPtr.Zero) return;
+        try
+        {
+            om_surface_hold_presentation(surfaceHandle, hold ? 1 : 0);
+        }
+        catch (EntryPointNotFoundException) { }
+        catch (DllNotFoundException) { }
+    }
+
+    public static void SurfaceSetPcKeyboardModeSafe(IntPtr surfaceHandle, bool pcImeEnabled)
+    {
+        if (surfaceHandle == IntPtr.Zero) return;
+        try
+        {
+            om_surface_set_pc_keyboard_mode(surfaceHandle, pcImeEnabled ? 1 : 0);
+        }
+        catch (EntryPointNotFoundException) { }
+        catch (DllNotFoundException) { }
+    }
+
+    public static int DehydratePlaceholderSafe(string localFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(localFilePath)) return -1;
+        try
+        {
+            return om_cf_dehydrate_placeholder(localFilePath);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return ManagedFallbackDehydratePlaceholder(localFilePath);
+        }
+        catch (DllNotFoundException)
+        {
+            return ManagedFallbackDehydratePlaceholder(localFilePath);
+        }
+    }
+
+    private static int ManagedFallbackDehydratePlaceholder(string localFilePath)
+    {
+        const uint FILE_READ_ATTRIBUTES = 0x0080;
+        const uint FILE_WRITE_ATTRIBUTES = 0x0100;
+        const uint SYNCHRONIZE = 0x00100000;
+        const uint FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004;
+        const uint OPEN_EXISTING = 3;
+        const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+
+        try
+        {
+            var attrs = System.IO.File.GetAttributes(localFilePath);
+            // Skip FILE_ATTRIBUTE_PINNED (0x00080000)
+            if (((int)attrs & 0x00080000) != 0) return 1;
+
+            string extended = localFilePath.StartsWith(@"\\?\", StringComparison.Ordinal)
+                ? localFilePath
+                : @"\\?\" + localFilePath;
+            IntPtr hFile = CreateFileW(
+                extended,
+                FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+                FILE_SHARE_ALL,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                IntPtr.Zero);
+            if (hFile == IntPtr.Zero || hFile == new IntPtr(-1)) return -1;
+            try
+            {
+                int hr = CfDehydratePlaceholder(hFile, 0, -1, 0, IntPtr.Zero);
+                return hr >= 0 ? 0 : hr;
+            }
+            finally
+            {
+                CloseHandle(hFile);
+            }
+        }
+        catch
+        {
+            return -1;
+        }
+    }
+
+    public static IntPtr FindDesktopShellViewSafe()
+    {
+        try
+        {
+            IntPtr nativeDefView = om_desktop_find_shelldll_defview();
+            if (nativeDefView != IntPtr.Zero) return nativeDefView;
+        }
+        catch (EntryPointNotFoundException) { }
+        catch (DllNotFoundException) { }
+        return FindDesktopShellView();
+    }
+
     public static Win32Rect GetMonitorWorkAreaForWindow(IntPtr hwnd)
     {
         IntPtr hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -480,6 +626,7 @@ public static class NativeMethods
         IntPtr progman = FindWindowW("Progman", null);
         if (progman != IntPtr.Zero)
         {
+            SendMessageTimeoutW(progman, 0x052Cu, new IntPtr(0xD), new IntPtr(1), 0u, 250u, out _);
             IntPtr defView = FindWindowExW(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
             if (defView != IntPtr.Zero) return defView;
         }

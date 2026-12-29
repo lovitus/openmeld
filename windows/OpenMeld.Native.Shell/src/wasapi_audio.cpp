@@ -22,17 +22,93 @@ namespace {
 // Mandatory OpenMeld safety rule: initial WASAPI render volume MUST be clamped to <= 2% (0.02f).
 static constexpr float kMandatoryInitialSafeVolumeCap = 0.02f;
 
+// COM IMMNotificationClient for live default audio endpoint hot-swap (1:1 AudioPlayer.OnDefaultDeviceChanged)
+class EndpointChangeNotificationClient final : public IMMNotificationClient {
+public:
+    EndpointChangeNotificationClient(std::atomic<bool>* changedFlag, HANDLE wakeEvent, bool watchCommunicationsCapture)
+        : changedFlag_(changedFlag),
+          wakeEvent_(wakeEvent),
+          watchCommCapture_(watchCommunicationsCapture) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+        if (!ppvObject) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMMNotificationClient)) {
+            *ppvObject = static_cast<IMMNotificationClient*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvObject = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return ++refCount_;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG next = --refCount_;
+        if (next == 0u) {
+            delete this;
+        }
+        return next;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR /*pwstrDeviceId*/, DWORD /*dwNewState*/) override {
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR /*pwstrDeviceId*/) override {
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR /*pwstrDeviceId*/) override {
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR /*pwstrDefaultDeviceId*/) override {
+        bool relevant = false;
+        if (!watchCommCapture_) {
+            relevant = (flow == eRender) && (role == eConsole || role == eMultimedia);
+        } else {
+            relevant = (flow == eRender || flow == eCapture) && (role == eCommunications || role == eConsole);
+        }
+        if (relevant) {
+            if (changedFlag_) {
+                changedFlag_->store(true);
+            }
+            if (wakeEvent_) {
+                SetEvent(wakeEvent_);
+            }
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR /*pwstrDeviceId*/, const PROPERTYKEY /*key*/) override {
+        return S_OK;
+    }
+
+private:
+    ~EndpointChangeNotificationClient() = default;
+
+    std::atomic<ULONG> refCount_{ 1u };
+    std::atomic<bool>* changedFlag_ = nullptr;
+    HANDLE wakeEvent_ = nullptr;
+    bool watchCommCapture_ = false;
+};
+
 // ============================================================================
-// 1. System Audio Player (Pro-Audio thread + 2-second idle WASAPI auto-release)
+// 1. System Audio Player (Pro-Audio thread + 120ms prime + 2s idle auto-release + endpoint hot-swap)
 // ============================================================================
 struct WasapiAudioPlayer {
     uint32_t sampleRate = 48000;
     uint16_t channels = 2;
     uint16_t bytesPerFrame = 4;
-    uint32_t maxQueuedBytes = 48000 * 4 / 2; // ~500 ms cap
+    uint32_t primeBytes = (48000 * 120 / 1000) * 4; // 120 ms prime depth (1:1 AudioPlayer.StartBuffer)
+    uint32_t maxQueuedBytes = 48000 * 4 * 4 / 10;    // ~400 ms bounded cap
 
     std::atomic<float> targetVolume{ kMandatoryInitialSafeVolumeCap };
     std::atomic<bool> volumeDirty{ false };
+    std::atomic<bool> endpointChanged{ false };
 
     std::mutex queueMtx;
     struct PcmChunk {
@@ -41,6 +117,8 @@ struct WasapiAudioPlayer {
     };
     std::deque<PcmChunk> queue;
     size_t queuedBytes = 0;
+    bool buffering = true;
+    ULONGLONG firstBufferedTickMs = 0;
 
     HANDLE stopEvent = nullptr;
     HANDLE wakeEvent = nullptr;
@@ -51,15 +129,20 @@ struct WasapiAudioPlayer {
         sampleRate = (rate > 0u) ? rate : 48000u;
         channels = (ch > 0u) ? ch : 2u;
         bytesPerFrame = static_cast<uint16_t>(channels * 2u); // PCM16LE
+        // Exact 120 ms prime depth (1:1 AudioPlayer.StartBuffer = 120ms)
+        uint32_t primeFrames = (std::max)(
+            1u,
+            static_cast<uint32_t>((static_cast<uint64_t>(sampleRate) * 120ULL) / 1000ULL));
+        primeBytes = primeFrames * bytesPerFrame;
         // ~400 ms max buffered backlog (1:1 bounded low-latency queue)
         maxQueuedBytes = (std::max)(
-            static_cast<uint32_t>(bytesPerFrame * 1024u),
+            primeBytes * 3u,
             static_cast<uint32_t>((static_cast<uint64_t>(sampleRate) * bytesPerFrame * 4ULL) / 10ULL));
 
-        float safeInit = (initialSafeVolume < 0.0f)
+        float safeInit = (std::isnan(initialSafeVolume) || initialSafeVolume < 0.0f)
             ? kMandatoryInitialSafeVolumeCap
-            : (std::min)(initialSafeVolume, kMandatoryInitialSafeVolumeCap);
-        targetVolume.store(std::clamp(safeInit, 0.0f, kMandatoryInitialSafeVolumeCap));
+            : std::clamp(initialSafeVolume, 0.0f, kMandatoryInitialSafeVolumeCap);
+        targetVolume.store(safeInit);
 
         stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -74,6 +157,7 @@ struct WasapiAudioPlayer {
     }
 
     int SetVolume(float vol) {
+        if (std::isnan(vol)) return -1;
         float clamped = std::clamp(vol, 0.0f, 1.0f);
         targetVolume.store(clamped);
         volumeDirty.store(true);
@@ -88,6 +172,7 @@ struct WasapiAudioPlayer {
 
         {
             std::lock_guard<std::mutex> lk(queueMtx);
+            bool wasEmpty = (queuedBytes == 0u);
             while (!queue.empty() && (queuedBytes + alignedBytes > maxQueuedBytes)) {
                 size_t frontRem = queue.front().bytes.size() - queue.front().readOffset;
                 queuedBytes = (queuedBytes >= frontRem) ? (queuedBytes - frontRem) : 0u;
@@ -98,6 +183,9 @@ struct WasapiAudioPlayer {
             chunk.readOffset = 0;
             queuedBytes += alignedBytes;
             queue.push_back(std::move(chunk));
+            if (wasEmpty || firstBufferedTickMs == 0ULL) {
+                firstBufferedTickMs = GetTickCount64();
+            }
         }
         if (wakeEvent) SetEvent(wakeEvent);
         return static_cast<int>(alignedBytes / bytesPerFrame);
@@ -108,16 +196,40 @@ struct WasapiAudioPlayer {
         return queuedBytes >= bytesPerFrame;
     }
 
+    bool IsPrimedToOpen() {
+        std::lock_guard<std::mutex> lk(queueMtx);
+        if (queuedBytes >= primeBytes) {
+            return true;
+        }
+        if (queuedBytes >= bytesPerFrame && firstBufferedTickMs != 0ULL
+            && (GetTickCount64() - firstBufferedTickMs >= 140ULL)) {
+            return true;
+        }
+        return false;
+    }
+
     void ClearQueue() {
         std::lock_guard<std::mutex> lk(queueMtx);
         queue.clear();
         queuedBytes = 0;
+        buffering = true;
+        firstBufferedTickMs = 0;
     }
 
     uint32_t DequeueBytes(uint8_t* dst, uint32_t maxBytes) {
         uint32_t written = 0;
         {
             std::lock_guard<std::mutex> lk(queueMtx);
+            if (buffering) {
+                bool ready = (queuedBytes >= primeBytes)
+                    || (queuedBytes >= bytesPerFrame && firstBufferedTickMs != 0ULL
+                        && (GetTickCount64() - firstBufferedTickMs >= 140ULL));
+                if (!ready) {
+                    std::memset(dst, 0, maxBytes);
+                    return 0u;
+                }
+                buffering = false;
+            }
             while (written < maxBytes && !queue.empty()) {
                 auto& front = queue.front();
                 size_t avail = front.bytes.size() - front.readOffset;
@@ -129,6 +241,11 @@ struct WasapiAudioPlayer {
                 if (front.readOffset >= front.bytes.size()) {
                     queue.pop_front();
                 }
+            }
+            if (written < maxBytes) {
+                // Re-arm 120ms prime cushion on underrun (1:1 AudioPlayer.Dequeue)
+                buffering = true;
+                firstBufferedTickMs = (queuedBytes > 0u) ? GetTickCount64() : 0ULL;
             }
         }
         if (written < maxBytes) {
@@ -264,6 +381,18 @@ struct WasapiAudioPlayer {
         DWORD mmcssTaskIndex = 0;
         HANDLE mmcssHandle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mmcssTaskIndex);
 
+        ComPtr<IMMDeviceEnumerator> notifyEnumerator;
+        EndpointChangeNotificationClient* notifyClient = nullptr;
+        bool notifyRegistered = false;
+        if (SUCCEEDED(CoCreateInstance(
+                __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&notifyEnumerator)))
+            && notifyEnumerator) {
+            notifyClient = new EndpointChangeNotificationClient(&endpointChanged, wakeEvent, /*watchCommunicationsCapture=*/false);
+            if (SUCCEEDED(notifyEnumerator->RegisterEndpointNotificationCallback(notifyClient))) {
+                notifyRegistered = true;
+            }
+        }
+
         OpenRenderSession sess{};
         bool streamActive = false;
         uint64_t silentFrames = 0;
@@ -271,10 +400,12 @@ struct WasapiAudioPlayer {
         while (true) {
             if (!streamActive) {
                 HANDLE idleHandles[2] = { stopEvent, wakeEvent };
-                DWORD waitRc = WaitForMultipleObjects(2, idleHandles, FALSE, INFINITE);
+                DWORD idleTimeoutMs = HasQueuedPcm() ? 35u : INFINITE;
+                DWORD waitRc = WaitForMultipleObjects(2, idleHandles, FALSE, idleTimeoutMs);
                 if (waitRc == WAIT_OBJECT_0) break;
 
-                if (!HasQueuedPcm()) {
+                endpointChanged.store(false);
+                if (!IsPrimedToOpen()) {
                     continue;
                 }
 
@@ -297,6 +428,24 @@ struct WasapiAudioPlayer {
                 DWORD waitRc = WaitForMultipleObjects(3, activeHandles, FALSE, timeoutMs);
                 if (waitRc == WAIT_OBJECT_0) break;
 
+                if (endpointChanged.exchange(false)) {
+                    // Default render endpoint changed (e.g. headphones plugged/unplugged) -> hot-swap seamlessly
+                    // while preserving user-set targetVolume!
+                    sess.Close();
+                    streamActive = false;
+                    silentFrames = 0;
+                    if (OpenWasapiStream(sess)) {
+                        int fillRc = FillRenderBuffer(sess, silentFrames);
+                        if (fillRc >= 0 && SUCCEEDED(sess.client->Start())) {
+                            streamActive = true;
+                            continue;
+                        }
+                        sess.Close();
+                    }
+                    if (HasQueuedPcm()) SetEvent(wakeEvent);
+                    continue;
+                }
+
                 int fillRc = FillRenderBuffer(sess, silentFrames);
                 if (fillRc == 1) {
                     // 2 seconds of continuous silence -> release WASAPI stream cleanly!
@@ -304,7 +453,7 @@ struct WasapiAudioPlayer {
                     streamActive = false;
                     silentFrames = 0;
                 } else if (fillRc < 0) {
-                    // Stream invalidated (e.g. default audio output changed) -> close & hot-reopen
+                    // Stream invalidated -> close & hot-reopen
                     sess.Close();
                     streamActive = false;
                     silentFrames = 0;
@@ -314,6 +463,14 @@ struct WasapiAudioPlayer {
         }
 
         sess.Close();
+        if (notifyRegistered && notifyEnumerator && notifyClient) {
+            notifyEnumerator->UnregisterEndpointNotificationCallback(notifyClient);
+        }
+        if (notifyClient) {
+            notifyClient->Release();
+            notifyClient = nullptr;
+        }
+        notifyEnumerator.Reset();
         if (mmcssHandle) {
             AvRevertMmThreadCharacteristics(mmcssHandle);
         }
@@ -403,6 +560,8 @@ public:
         head_ = 0;
         tail_ = 0;
         primed_ = false;
+        windowMinDepth_ = INT_MAX;
+        windowRendered_ = 0;
     }
 
 private:
@@ -424,7 +583,8 @@ private:
                 int dstIdx = head_ + excess + i;
                 float blended = static_cast<float>(samples_[head_ + i]) * (1.0f - alpha)
                               + static_cast<float>(samples_[dstIdx]) * alpha;
-                samples_[dstIdx] = static_cast<int16_t>(std::lround(blended));
+                long rounded = std::clamp(std::lround(blended), -32768L, 32767L);
+                samples_[dstIdx] = static_cast<int16_t>(rounded);
             }
             head_ += excess;
         }
@@ -501,6 +661,7 @@ struct WasapiCallAudioEngine {
     std::atomic<bool> muted{ false };
     std::atomic<float> targetVolume{ kMandatoryInitialSafeVolumeCap };
     std::atomic<bool> volumeDirty{ false };
+    std::atomic<bool> endpointChanged{ false };
 
     HANDLE stopEvent = nullptr;
     HANDLE controlEvent = nullptr;
@@ -533,10 +694,10 @@ struct WasapiCallAudioEngine {
 
     bool Init(OmCallUplinkCallback cb, float initialSafeVolume) {
         uplinkCb = cb;
-        float safeInit = (initialSafeVolume < 0.0f)
+        float safeInit = (std::isnan(initialSafeVolume) || initialSafeVolume < 0.0f)
             ? kMandatoryInitialSafeVolumeCap
-            : (std::min)(initialSafeVolume, kMandatoryInitialSafeVolumeCap);
-        targetVolume.store(std::clamp(safeInit, 0.0f, kMandatoryInitialSafeVolumeCap));
+            : std::clamp(initialSafeVolume, 0.0f, kMandatoryInitialSafeVolumeCap);
+        targetVolume.store(safeInit);
 
         stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         controlEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -562,6 +723,7 @@ struct WasapiCallAudioEngine {
     }
 
     int SetVolume(float vol) {
+        if (std::isnan(vol)) return -1;
         targetVolume.store(std::clamp(vol, 0.0f, 1.0f));
         volumeDirty.store(true);
         if (controlEvent) SetEvent(controlEvent);
@@ -659,7 +821,20 @@ struct WasapiCallAudioEngine {
         DWORD mmcssTaskIndex = 0;
         HANDLE mmcssHandle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mmcssTaskIndex);
 
+        ComPtr<IMMDeviceEnumerator> notifyEnumerator;
+        EndpointChangeNotificationClient* notifyClient = nullptr;
+        bool notifyRegistered = false;
+        if (SUCCEEDED(CoCreateInstance(
+                __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&notifyEnumerator)))
+            && notifyEnumerator) {
+            notifyClient = new EndpointChangeNotificationClient(&endpointChanged, controlEvent, /*watchCommunicationsCapture=*/true);
+            if (SUCCEEDED(notifyEnumerator->RegisterEndpointNotificationCallback(notifyClient))) {
+                notifyRegistered = true;
+            }
+        }
+
         while (WaitForSingleObject(stopEvent, 0) != WAIT_OBJECT_0) {
+            endpointChanged.store(false);
             ComPtr<IMMDeviceEnumerator> enumerator;
             CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
 
@@ -686,9 +861,22 @@ struct WasapiCallAudioEngine {
                 if (waitRc == WAIT_OBJECT_0) {
                     renderStream.Close();
                     captureStream.Close();
+                    if (notifyRegistered && notifyEnumerator && notifyClient) {
+                        notifyEnumerator->UnregisterEndpointNotificationCallback(notifyClient);
+                    }
+                    if (notifyClient) {
+                        notifyClient->Release();
+                        notifyClient = nullptr;
+                    }
+                    notifyEnumerator.Reset();
                     if (mmcssHandle) AvRevertMmThreadCharacteristics(mmcssHandle);
                     if (SUCCEEDED(hrCo)) CoUninitialize();
                     return;
+                }
+
+                if (endpointChanged.exchange(false)) {
+                    needReopen = true;
+                    break;
                 }
 
                 if (volumeDirty.exchange(false) && renderStream.active && renderStream.volume) {
@@ -754,6 +942,14 @@ struct WasapiCallAudioEngine {
             if (WaitForSingleObject(stopEvent, 200) == WAIT_OBJECT_0) break;
         }
 
+        if (notifyRegistered && notifyEnumerator && notifyClient) {
+            notifyEnumerator->UnregisterEndpointNotificationCallback(notifyClient);
+        }
+        if (notifyClient) {
+            notifyClient->Release();
+            notifyClient = nullptr;
+        }
+        notifyEnumerator.Reset();
         if (mmcssHandle) {
             AvRevertMmThreadCharacteristics(mmcssHandle);
         }

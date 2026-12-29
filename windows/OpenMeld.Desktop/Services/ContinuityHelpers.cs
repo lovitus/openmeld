@@ -47,7 +47,7 @@ public sealed record ClipboardContent(string Mime, string? Text, byte[]? PngByte
 
     /// <summary>
     /// Computes format-independent SHA-256 over [u32BE width][u32BE height][Premultiplied RGBA8 pixels]
-    /// matching AndroMeld's ClipboardContent image identity so PNG re-encoding never triggers echo loops.
+    /// so PNG re-encoding or Bitmap format conversion never triggers clipboard echo loops.
     /// </summary>
     public static string ComputePixelSha256(BitmapSource source)
     {
@@ -645,4 +645,66 @@ public static class QrCodeBitmapGenerator
         }
         return (byte)z;
     }
+}
+
+// ==================== 6. DragOutFileNames (DOS-Reserved, Illegal-Char, Surrogate-Safe & Dedup) ====================
+public static class DragOutFileNames
+{
+    private static readonly HashSet<string> DosReservedNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+
+    public static string[] SanitizeBatch(IReadOnlyList<string> rawDisplayNames)
+    {
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var results = new string[rawDisplayNames.Count];
+
+        for (int idx = 0; idx < rawDisplayNames.Count; idx++)
+        {
+            string raw = rawDisplayNames[idx] ?? "";
+            char[] cleanedChars = raw
+                .Select(c => (c >= ' ' && !"<>:\"/\\|?*".Contains(c)) ? c : '_')
+                .ToArray();
+            string text = new string(cleanedChars).Trim().TrimEnd(' ', '.');
+            if (text.Length == 0)
+            {
+                text = "file";
+            }
+
+            string stem = Path.GetFileNameWithoutExtension(text);
+            if (DosReservedNames.Contains(stem))
+            {
+                text = "_" + text;
+            }
+
+            if (text.Length > 240)
+            {
+                text = text[..240];
+            }
+            if (text.Length > 0 && char.IsHighSurrogate(text[^1]))
+            {
+                text = text[..^1];
+            }
+            if (text.Length == 0)
+            {
+                text = "file";
+            }
+
+            string candidate = text;
+            int suffix = 2;
+            while (!used.Add(candidate))
+            {
+                candidate = $"{Path.GetFileNameWithoutExtension(text)} ({suffix}){Path.GetExtension(text)}";
+                suffix++;
+            }
+            results[idx] = candidate;
+        }
+        return results;
+    }
+
+    public static string SanitizeSingle(string? rawDisplayName) =>
+        SanitizeBatch(new[] { rawDisplayName ?? "" })[0];
 }

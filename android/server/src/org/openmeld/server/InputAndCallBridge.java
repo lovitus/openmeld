@@ -7,6 +7,7 @@ import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -16,13 +17,18 @@ import java.util.List;
 /**
  * Multi-display microsecond-paced touch, mouse hover, smooth scroll, 10-slot multi-touch & 2-finger pinch,
  * 4-phase Predictive Back / System Edge gestures (`LeftEdgeBack`, `BottomNav`, `TopNotif`),
- * physical keycode injector, MIUI `INJECT_EVENTS` detector, and Telecom call command bridge.
+ * physical keycode injector, global drag-out drop synthesizer, MIUI `INJECT_EVENTS` detector,
+ * and Telecom call command bridge (`X0.X2` / `X0.W1` 1:1 parity).
  */
 public final class InputAndCallBridge {
     private static final long MAX_TIMING_LAG_MS = 1000L;
 
     public interface CompatibilityListener {
         void onCompatibilityIssue(int code, String message);
+    }
+
+    public interface TouchDownListener {
+        void onTouchDown(int displayId);
     }
 
     private static final class ActivePointer {
@@ -48,12 +54,14 @@ public final class InputAndCallBridge {
     private Object inputManager;
     private Method injectInputEventMethod;
     private Method setDisplayIdMethod;
+    private int injectModeAsync = 0;
     private final DisplaySessionManager displayManager;
     private volatile CompatibilityListener compatibilityListener;
+    private volatile TouchDownListener touchDownListener;
     private long lastMiuiSecurityReportMs = 0L;
 
-    // Stateful multi-pointer & microsecond pacing state
-    private final List<ActivePointer> activePointers = new ArrayList<>(4);
+    // Stateful 10-slot multi-pointer & microsecond pacing state (`X0.X2`)
+    private final List<ActivePointer> activePointers = new ArrayList<>(10);
     private MotionEvent.PointerProperties[] scratchProps = new MotionEvent.PointerProperties[0];
     private MotionEvent.PointerCoords[] scratchCoords = new MotionEvent.PointerCoords[0];
     private long gestureDownTimeMs = 0L;
@@ -82,6 +90,14 @@ public final class InputAndCallBridge {
             injectInputEventMethod = imCls.getMethod("injectInputEvent", InputEvent.class, int.class);
             setDisplayIdMethod = InputEvent.class.getDeclaredMethod("setDisplayId", int.class);
             setDisplayIdMethod.setAccessible(true);
+            try {
+                Field asyncField = Class.forName("android.hardware.input.InputManager")
+                        .getDeclaredField("INJECT_INPUT_EVENT_MODE_ASYNC");
+                asyncField.setAccessible(true);
+                injectModeAsync = asyncField.getInt(null);
+            } catch (Throwable ignored) {
+                injectModeAsync = 0;
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -90,21 +106,25 @@ public final class InputAndCallBridge {
         this.compatibilityListener = listener;
     }
 
+    public void setTouchDownListener(TouchDownListener listener) {
+        this.touchDownListener = listener;
+    }
+
     private boolean inject(InputEvent ev, int displayId) {
         if (inputManager == null || injectInputEventMethod == null) {
             return false;
         }
         try {
             if (setDisplayIdMethod != null && displayId >= 0) {
-                setDisplayIdMethod.invoke(ev, displayId);
+                setDisplayIdMethod.invoke(ev, Math.max(0, displayId));
             }
-            Object res = injectInputEventMethod.invoke(inputManager, ev, 0); // INJECT_INPUT_EVENT_MODE_ASYNC
+            Object res = injectInputEventMethod.invoke(inputManager, ev, injectModeAsync);
             return !(res instanceof Boolean) || ((Boolean) res).booleanValue();
         } catch (InvocationTargetException ite) {
             Throwable cause = ite.getCause();
             if (cause instanceof SecurityException) {
                 String msg = cause.getMessage();
-                if (msg != null && msg.contains("INJECT_EVENTS")) {
+                if (msg != null && (msg.contains("INJECT_EVENTS") || msg.contains("injectInputEvent"))) {
                     long now = System.currentTimeMillis();
                     if (now - lastMiuiSecurityReportMs >= 3000L) {
                         lastMiuiSecurityReportMs = now;
@@ -153,13 +173,21 @@ public final class InputAndCallBridge {
 
         long now = SystemClock.uptimeMillis();
         switch (kind) {
-            case 0: // Touch (single or multi-slot via pointerCount >= 2 as slot id if desired)
-                if (action == 0 && displayManager != null) {
-                    displayManager.pokeDisplayInteractiveOnInput(displayId);
+            case 0: { // Touch: 10-slot multi-touch virtual ID (`0` for primary, `pointerCount - 1` when `pointerCount >= 2`)
+                if (action == 0) {
+                    if (displayManager != null) {
+                        displayManager.pokeDisplayInteractiveOnInput(displayId);
+                    }
+                    TouchDownListener tdl = this.touchDownListener;
+                    if (tdl != null) {
+                        tdl.onTouchDown(displayId);
+                    }
                 }
                 exitHoverIfActive(displayId, x1, y1, now);
-                handleTouchPointer(displayId, 0, action, x1, y1, timingUs, now);
+                int virtualSlotId = (pointerCount >= 2) ? (pointerCount - 1) : 0;
+                handleTouchPointer(displayId, virtualSlotId, action, x1, y1, timingUs, now);
                 break;
+            }
             case 1: // Smooth Trackpad / Wheel Scroll
                 if (displayManager != null) {
                     displayManager.pokeDisplayInteractiveOnInput(displayId);
@@ -197,6 +225,24 @@ public final class InputAndCallBridge {
         }
     }
 
+    /**
+     * Synthesizes `ACTION_MOVE` + `ACTION_UP` directly onto `MeldInputMethodService`'s `dragCatcherView`
+     * screen center when a desktop border-crossing drag handoff occurs (`MirrorServerMain.Q()` parity).
+     */
+    public synchronized boolean synthesizeDropAtDisplayPoint(int displayId, float rawDisplayX, float rawDisplayY) {
+        if (activePointers.isEmpty() || (activeDisplayId >= 0 && activeDisplayId != displayId)) {
+            return false;
+        }
+        long now = Math.max(SystemClock.uptimeMillis(), lastEventTimeMs + 1L);
+        ActivePointer primary = activePointers.get(0);
+        pointerMove(primary.virtualId, rawDisplayX, rawDisplayY, now);
+        while (!activePointers.isEmpty()) {
+            ActivePointer top = activePointers.get(activePointers.size() - 1);
+            pointerUp(top.virtualId, rawDisplayX, rawDisplayY, now + 2L);
+        }
+        return true;
+    }
+
     public synchronized void cancelDisplayPointers(int displayId) {
         long now = SystemClock.uptimeMillis();
         if (hoveringDisplayId == displayId) {
@@ -210,10 +256,14 @@ public final class InputAndCallBridge {
     }
 
     /**
-     * Converts relative `timingUs` elapsed since pointer `Down` into a strictly monotonic
-     * `SystemClock.uptimeMillis()` timestamp clamped to `[now - 1000ms, now]`.
+     * 1:1 port of `X0.X2.l()`: converts relative `timingUs` elapsed since pointer `Down` into a
+     * strictly monotonic `SystemClock.uptimeMillis()` timestamp clamped to `[now - 1000ms, now]`.
      */
-    private synchronized long resolvePacedEventTime(int virtualId, long timingUs, long now) {
+    private synchronized long resolvePacedEventTime(
+            int virtualId,
+            long timingUs,
+            long now,
+            boolean allowRelativeTiming) {
         int idx = findPointerIndex(virtualId);
         if (idx < 0) {
             long t = activePointers.isEmpty() ? now : Math.max(lastEventTimeMs, now);
@@ -221,7 +271,7 @@ public final class InputAndCallBridge {
             return t;
         }
         long downTime = activePointers.get(idx).downTimeMs;
-        if (timingUs > 0L && downTime > 0L) {
+        if (allowRelativeTiming && timingUs > 0L && downTime > 0L) {
             long target = downTime + (timingUs / 1000L);
             long clamped = Math.max(Math.min(target, now), now - MAX_TIMING_LAG_MS);
             long monotonic = Math.max(clamped, lastEventTimeMs);
@@ -241,7 +291,7 @@ public final class InputAndCallBridge {
             float y,
             long timingUs,
             long now) {
-        long eventTime = resolvePacedEventTime(virtualId, timingUs, now);
+        long eventTime = resolvePacedEventTime(virtualId, timingUs, now, wireAction != 0);
         if (wireAction == 0) { // Down / Begin
             pointerDown(displayId, virtualId, x, y, eventTime);
         } else if (wireAction == 2) { // Move
@@ -266,7 +316,7 @@ public final class InputAndCallBridge {
             float y2,
             long timingUs,
             long now) {
-        long eventTime = resolvePacedEventTime(10, timingUs, now);
+        long eventTime = resolvePacedEventTime(10, timingUs, now, wireAction != 0);
         if (wireAction == 0) { // Begin
             if (findPointerIndex(10) >= 0 || findPointerIndex(11) >= 0) {
                 emitPointerMotionEvent(MotionEvent.ACTION_CANCEL, eventTime);
@@ -298,7 +348,7 @@ public final class InputAndCallBridge {
      * Continuous 4-phase system edge gestures (`kind = 4`):
      * `gestureSubtype` (`pointer_count`): `1 = LeftEdgeBack`, `2 = BottomNav`, `3 = TopNotif`
      * `wireAction`: `0 = Begin, 2 = Move, 1 = End, 3 = Cancel`
-     * Ensures initial `ACTION_DOWN` anchors cleanly on the exact system gesture edge (`x=1`, `y=dispH-2`, or `y=1`)
+     * Anchors `ACTION_DOWN` cleanly on the system gesture edge (`x=1`, `y=dispH-2`, or `y=1`)
      * so Android 14-16 Predictive Back cross-activity animations scrub interactively with microsecond timing!
      */
     private synchronized void handleSystemEdgeGesture(
@@ -314,14 +364,14 @@ public final class InputAndCallBridge {
         float adjY = y;
         if (wireAction == 0) {
             if (gestureSubtype == 1) { // LeftEdgeBack
-                adjX = Math.min(x, 2.0f);
+                adjX = Math.min(x, 1.5f);
             } else if (gestureSubtype == 2 && displayManager != null) { // BottomNav
                 float bottomEdge = displayManager.mapStreamToDisplayY(displayId, 99999f);
                 if (bottomEdge > 10f) {
                     adjY = Math.max(y, bottomEdge - 2.0f);
                 }
             } else if (gestureSubtype == 3) { // TopNotif
-                adjY = Math.min(y, 2.0f);
+                adjY = Math.min(y, 1.5f);
             }
         }
         handleTouchPointer(displayId, gestureId, wireAction, adjX, adjY, timingUs, now);
@@ -401,6 +451,9 @@ public final class InputAndCallBridge {
             usedMask |= (1 << p.props.id);
         }
         int slotId = Integer.numberOfTrailingZeros(~usedMask);
+        if (slotId < 0 || slotId >= 32) {
+            return;
+        }
         activePointers.add(new ActivePointer(virtualId, slotId, x, y, eventTime));
         int action = first
                 ? MotionEvent.ACTION_DOWN
@@ -411,8 +464,15 @@ public final class InputAndCallBridge {
     }
 
     private void pointerMove(int virtualId, float x, float y, long eventTime) {
-        if (findPointerIndex(virtualId) < 0) return;
-        updatePointerCoords(virtualId, x, y);
+        int idx = findPointerIndex(virtualId);
+        if (idx < 0) return;
+        ActivePointer p = activePointers.get(idx);
+        if (Math.abs(p.coords.x - x) < 0.05f && Math.abs(p.coords.y - y) < 0.05f) {
+            return;
+        }
+        p.coords.x = x;
+        p.coords.y = y;
+        p.coords.pressure = 1.0f;
         if (!emitPointerMotionEvent(MotionEvent.ACTION_MOVE, eventTime)) {
             clearPointerState();
         }
@@ -453,6 +513,7 @@ public final class InputAndCallBridge {
             ActivePointer p = activePointers.get(idx);
             p.coords.x = x;
             p.coords.y = y;
+            p.coords.pressure = 1.0f;
         }
     }
 
@@ -576,8 +637,18 @@ public final class InputAndCallBridge {
                 if (argument != null && !argument.isEmpty()) {
                     String sanitized = argument.replaceAll("[^0-9+*#,;]", "");
                     if (!sanitized.isEmpty()) {
+                        if (pstnEngine != null) {
+                            pstnEngine.recordOutboundDialNumber(sanitized);
+                        }
                         WireProtocol.execShellCapture("am start -a android.intent.action.CALL -d tel:" + sanitized);
                     }
+                }
+                break;
+            case "open_dialer":
+                if (pstnEngine != null) {
+                    pstnEngine.openActiveDialerUi();
+                } else {
+                    WireProtocol.execShellCapture("am start -a android.intent.action.DIAL >/dev/null 2>&1 || true");
                 }
                 break;
             case "send_dtmf":
@@ -600,6 +671,11 @@ public final class InputAndCallBridge {
                 if (pstnEngine != null) {
                     boolean spk = "true".equalsIgnoreCase(argument) || "1".equals(argument);
                     pstnEngine.setSpeakerphone(spk);
+                }
+                break;
+            case "route_to_phone":
+                if (pstnEngine != null) {
+                    pstnEngine.setCallAudioOnHost(false);
                 }
                 break;
             default:

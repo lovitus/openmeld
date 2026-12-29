@@ -48,6 +48,31 @@ OM_API void om_window_apply_fluent_chrome(HWND hwnd, int dark_mode) {
     DwmSetWindowAttribute(hwnd, 38, &backdropType, sizeof(backdropType));
 }
 
+// Locates Windows Explorer's SHELLDLL_DefView desktop icon host (under Progman or WorkerW)
+// after sending 0x052C (wParam=0xD, lParam=1) to Progman so pinned desktop widgets parented via
+// GWLP_HWNDPARENT / SetParent remain visible across Win+D ("Show Desktop") on Win10 19045 & Win11.
+OM_API HWND om_desktop_find_shelldll_defview(void) {
+    HWND progman = FindWindowW(L"Progman", nullptr);
+    if (progman != nullptr) {
+        DWORD_PTR msgResult = 0;
+        SendMessageTimeoutW(progman, 0x052C, 0xD, 1, SMTO_NORMAL, 250, &msgResult);
+
+        HWND defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
+        if (defView != nullptr) {
+            return defView;
+        }
+    }
+
+    HWND worker = nullptr;
+    while ((worker = FindWindowExW(nullptr, worker, L"WorkerW", nullptr)) != nullptr) {
+        HWND defView = FindWindowExW(worker, nullptr, L"SHELLDLL_DefView", nullptr);
+        if (defView != nullptr) {
+            return defView;
+        }
+    }
+    return nullptr;
+}
+
 namespace {
 
 // Dynamic runtime loader for Windows 11 MFCreateVirtualCamera (mfvirtualcamera.dll)

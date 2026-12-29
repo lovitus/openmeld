@@ -1,21 +1,31 @@
 package org.openmeld.helper;
 
+import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.res.Configuration;
+import android.content.res.TypedArray;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Color;
 import android.graphics.Matrix;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.inputmethodservice.InputMethodService;
 import android.net.Uri;
+import android.os.Binder;
 import android.os.Build;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Base64;
 import android.view.Display;
+import android.view.DragAndDropPermissions;
+import android.view.DragEvent;
+import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.WindowManager;
 import android.view.inputmethod.CursorAnchorInfo;
 import android.view.inputmethod.EditorBoundsInfo;
 import android.view.inputmethod.EditorInfo;
@@ -23,30 +33,43 @@ import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputContentInfo;
+import android.widget.FrameLayout;
 
 import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.lang.reflect.Method;
+import java.text.Bidi;
 import java.text.BreakIterator;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
 
 /**
- * Multi-Display Cursor-Following Collaborative IME:
- * - Zero screen occlusion via `onComputeInsets` (`TOUCHABLE_INSETS_REGION = 3` + empty region).
- * - Multi-display `displayId` resolution across Display 0 and Fusion VirtualDisplays (`setDisplayImePolicy(..., 0)`).
- * - Full `CursorAnchorInfo` + API 33+ `EditorBoundsInfo` + `dark_appearance` reporting in `ime_caret_updated`.
- * - Atomic `beginBatchEdit()` / `endBatchEdit()` text commits & pre-edit composition.
- * - Direct `InputConnection.commitContent` image paste into chat apps (`clipboard_update` with `image_png_b64` + `paste_now: true`).
- * - Complete `ime_editor_command` (`1..10`: Copy, Paste, SelectAll, grapheme- & Bidi-aware `BreakIterator`
- *   SelectLeft/Right/Up/Down, Cut, Undo, Redo) + `set_ime_bridge_enabled` live keyboard yield.
+ * Multi-Display Cursor-Following Collaborative IME & Armed Global Drag-Out Catcher:
+ * - Zero screen occlusion via `onComputeInsets` (`TOUCHABLE_INSETS_REGION = 3`, empty region when idle,
+ *   `3dp x 3dp` `dragCatcherView` region only while an active global drag is in flight).
+ * - Multi-display `displayId` resolution across Display 0 and Fusion VirtualDisplays (`setDisplayImePolicy(..., 0)`
+ *   and Android 16+ `VirtualDeviceParams.setInputMethodComponent`).
+ * - Exact `CursorAnchorInfo` matrix mapping (`[insertionMarkerHorizontal, top, bottom]` + composing fallback +
+ *   API 33+ `EditorBoundsInfo` mapped through `info.getMatrix()` + `getLocationOnScreen` + dark/light theme luminance)
+ *   emitted in `ime_caret_updated`.
+ * - Armed `OnDragListener` (`DRAG_FLAG_GLOBAL | DRAG_FLAG_GLOBAL_URI_READ`) acquiring transient `DragAndDropPermissions`
+ *   and streaming outbound dragged files to PC via `MeldFileSaveActivity.stageAndOfferUrisAsync`.
+ * - Direct `InputConnection.commitContent` PNG image paste + complete `ime_editor_command` (`1..10`).
  */
 public final class MeldInputMethodService extends InputMethodService implements HelperWire.MessageListener {
     private static volatile Uri latestClipboardImageUri = null;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private View inputRootView;
+    private FrameLayout inputRootView;
+    private View dragCatcherView;
     private volatile boolean editorActive = false;
     private volatile boolean bridgeEnabled = true;
+    private volatile boolean dragInProgress = false;
+    private final Binder transientPermOwner = new Binder();
 
     public static void setLatestClipboardImageUri(Uri uri) {
         latestClipboardImageUri = uri;
@@ -61,16 +84,59 @@ public final class MeldInputMethodService extends InputMethodService implements 
 
     @Override
     public void onDestroy() {
+        dragInProgress = false;
         HelperWire.removeListener(this);
         super.onDestroy();
     }
 
+    private int dpToPx(float dp) {
+        return Math.max(1, Math.round(dp * getResources().getDisplayMetrics().density));
+    }
+
     @Override
     public View onCreateInputView() {
-        View v = new View(this);
-        v.setMinimumHeight(0);
-        this.inputRootView = v;
-        return v;
+        FrameLayout root = new FrameLayout(this);
+        root.setMinimumHeight(0);
+        root.setBackgroundColor(Color.TRANSPARENT);
+
+        // Armed 3dp x 3dp transparent drag catcher (`MirrorInputMethodService` parity)
+        View catcher = new View(this);
+        catcher.setAlpha(0.05f);
+        catcher.setBackgroundColor(0x01000000);
+        int sizePx = dpToPx(3f);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(sizePx, sizePx, Gravity.CENTER);
+        catcher.setLayoutParams(lp);
+        catcher.setOnDragListener(this::handleGlobalDragEvent);
+
+        root.addView(catcher, lp);
+        this.inputRootView = root;
+        this.dragCatcherView = catcher;
+        refreshDragCatcherLayout();
+        return root;
+    }
+
+    private void refreshDragCatcherLayout() {
+        if (inputRootView == null || dragCatcherView == null) return;
+        int fullH = 0;
+        if (dragInProgress) {
+            try {
+                WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                if (wm != null && Build.VERSION.SDK_INT >= 30) {
+                    Rect bounds = wm.getCurrentWindowMetrics().getBounds();
+                    fullH = bounds.height();
+                }
+            } catch (Throwable ignored) {
+            }
+            if (fullH <= 0) {
+                fullH = getResources().getDisplayMetrics().heightPixels;
+            }
+        }
+        int targetMinH = dragInProgress ? Math.max(dpToPx(64f), fullH) : 0;
+        if (inputRootView.getMinimumHeight() != targetMinH) {
+            inputRootView.setMinimumHeight(targetMinH);
+            inputRootView.requestLayout();
+        }
+        inputRootView.requestApplyInsets();
     }
 
     @Override
@@ -86,12 +152,167 @@ public final class MeldInputMethodService extends InputMethodService implements 
         if (height <= 0 && inputRootView != null) {
             height = Math.max(inputRootView.getHeight(), inputRootView.getMeasuredHeight());
         }
-        // Push contentTopInsets & visibleTopInsets all the way to the bottom and use TOUCHABLE_INSETS_REGION (3)
-        // with an empty touchableRegion so the IME takes ZERO screen space and passes 100% of touches through!
+        // Push contentTopInsets & visibleTopInsets all the way down and use TOUCHABLE_INSETS_REGION (3)
+        // so the IME occupies ZERO screen space and passes 100% of normal touches straight through!
         outInsets.contentTopInsets = height;
         outInsets.visibleTopInsets = height;
         outInsets.touchableInsets = InputMethodService.Insets.TOUCHABLE_INSETS_REGION; // 3
         outInsets.touchableRegion.setEmpty();
+
+        if (dragInProgress && dragCatcherView != null && dragCatcherView.getVisibility() == View.VISIBLE) {
+            int w = dragCatcherView.getWidth();
+            int h = dragCatcherView.getHeight();
+            if (w > 0 && h > 0) {
+                int[] loc = new int[2];
+                dragCatcherView.getLocationInWindow(loc);
+                outInsets.touchableRegion.set(loc[0], loc[1], loc[0] + w, loc[1] + h);
+            }
+        }
+    }
+
+    private boolean handleGlobalDragEvent(View v, DragEvent event) {
+        if (event == null) return false;
+        switch (event.getAction()) {
+            case DragEvent.ACTION_DRAG_STARTED: {
+                ClipDescription desc = event.getClipDescription();
+                if (!isSupportedDragDescription(desc)) {
+                    return false;
+                }
+                dragInProgress = true;
+                refreshDragCatcherLayout();
+                if (dragCatcherView != null) {
+                    dragCatcherView.post(this::reportDragCatcherScreenCenter);
+                }
+                return true;
+            }
+            case DragEvent.ACTION_DRAG_ENTERED:
+            case DragEvent.ACTION_DRAG_LOCATION:
+            case DragEvent.ACTION_DRAG_EXITED:
+                return dragInProgress;
+
+            case DragEvent.ACTION_DROP: {
+                if (!dragInProgress) return false;
+                ClipData clip = event.getClipData();
+                if (clip == null || clip.getItemCount() == 0) {
+                    return false;
+                }
+                final DragAndDropPermissions perms = acquireDragPermissionsReflect(event);
+                List<Uri> uris = new ArrayList<>();
+                StringBuilder textFallback = new StringBuilder();
+                LinkedHashSet<Uri> dedup = new LinkedHashSet<>();
+
+                int count = Math.min(clip.getItemCount(), 64);
+                for (int i = 0; i < count; i++) {
+                    ClipData.Item item = clip.getItemAt(i);
+                    if (item == null) continue;
+                    Uri u = item.getUri();
+                    if (u != null && u.getScheme() != null && !u.getScheme().trim().isEmpty()) {
+                        dedup.add(u);
+                    } else if (item.getText() != null && item.getText().length() > 0) {
+                        if (textFallback.length() > 0) textFallback.append('\n');
+                        textFallback.append(item.getText());
+                    }
+                }
+                uris.addAll(dedup);
+                int dispId = currentImeDisplayId();
+                if (!uris.isEmpty()) {
+                    MeldFileSaveActivity.stageAndOfferUrisAsync(
+                            getApplicationContext(),
+                            uris,
+                            dispId,
+                            () -> releaseDragPermissionsQuietly(perms));
+                    return true;
+                }
+                if (textFallback.length() > 0) {
+                    MeldFileSaveActivity.stageAndOfferTextAsync(textFallback.toString(), dispId);
+                    releaseDragPermissionsQuietly(perms);
+                    return true;
+                }
+                releaseDragPermissionsQuietly(perms);
+                return false;
+            }
+
+            case DragEvent.ACTION_DRAG_ENDED: {
+                dragInProgress = false;
+                refreshDragCatcherLayout();
+                if (!editorActive) {
+                    try { requestHideSelf(0); } catch (Throwable ignored) {}
+                }
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isSupportedDragDescription(ClipDescription desc) {
+        if (desc == null || desc.getMimeTypeCount() <= 0) {
+            return false;
+        }
+        for (int i = 0; i < desc.getMimeTypeCount(); i++) {
+            String mime = desc.getMimeType(i);
+            if (mime != null && !mime.trim().isEmpty()) {
+                // Skip Android internal intent-only launcher icon drags that carry no URI/text
+                if (!ClipDescription.MIMETYPE_TEXT_INTENT.equals(mime) || desc.getMimeTypeCount() > 1) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void reportDragCatcherScreenCenter() {
+        if (!dragInProgress || dragCatcherView == null) return;
+        try {
+            int[] loc = new int[2];
+            dragCatcherView.getLocationOnScreen(loc);
+            float cx = loc[0] + (Math.max(1, dragCatcherView.getWidth()) * 0.5f);
+            float cy = loc[1] + (Math.max(1, dragCatcherView.getHeight()) * 0.5f);
+            JSONObject ev = new JSONObject();
+            ev.put("type", "helper_drag_started");
+            ev.put("display_id", currentImeDisplayId());
+            ev.put("catcher_x", cx);
+            ev.put("catcher_y", cy);
+            HelperWire.sendJson(ev);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private DragAndDropPermissions acquireDragPermissionsReflect(DragEvent event) {
+        try {
+            Method obtain = DragAndDropPermissions.class.getDeclaredMethod("obtain", DragEvent.class);
+            obtain.setAccessible(true);
+            DragAndDropPermissions perms = (DragAndDropPermissions) obtain.invoke(null, event);
+            if (perms == null) return null;
+            try {
+                Method takeTransient = DragAndDropPermissions.class.getDeclaredMethod("takeTransient");
+                takeTransient.setAccessible(true);
+                Object ok = takeTransient.invoke(perms);
+                if (Boolean.TRUE.equals(ok)) {
+                    return perms;
+                }
+            } catch (NoSuchMethodException ignored) {
+            }
+            try {
+                Method take = DragAndDropPermissions.class.getDeclaredMethod("take", IBinder.class);
+                take.setAccessible(true);
+                Object ok = take.invoke(perms, transientPermOwner);
+                if (Boolean.TRUE.equals(ok)) {
+                    return perms;
+                }
+            } catch (Throwable ignored) {
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void releaseDragPermissionsQuietly(DragAndDropPermissions perms) {
+        if (perms == null) return;
+        try {
+            perms.release();
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
@@ -165,21 +386,23 @@ public final class MeldInputMethodService extends InputMethodService implements 
     }
 
     /**
-     * Resolves the exact displayId (Display 0 or secondary Fusion VirtualDisplay) this IME window is attached to.
+     * Multi-tier display resolution matching `MirrorInputMethodService.B()`:
+     * prefers attached decorView -> attached inputRootView -> Service.getDisplay() -> detached views -> 0.
      */
     private int currentImeDisplayId() {
+        View decor = null;
         try {
             if (getWindow() != null && getWindow().getWindow() != null) {
-                View decor = getWindow().getWindow().getDecorView();
-                if (decor != null && decor.getDisplay() != null) {
-                    return decor.getDisplay().getDisplayId();
+                decor = getWindow().getWindow().getDecorView();
+                if (decor != null && decor.isAttachedToWindow() && decor.getDisplay() != null) {
+                    return Math.max(0, decor.getDisplay().getDisplayId());
                 }
             }
         } catch (Throwable ignored) {
         }
         try {
-            if (inputRootView != null && inputRootView.getDisplay() != null) {
-                return inputRootView.getDisplay().getDisplayId();
+            if (inputRootView != null && inputRootView.isAttachedToWindow() && inputRootView.getDisplay() != null) {
+                return Math.max(0, inputRootView.getDisplay().getDisplayId());
             }
         } catch (Throwable ignored) {
         }
@@ -187,17 +410,50 @@ public final class MeldInputMethodService extends InputMethodService implements 
             try {
                 Display d = getDisplay();
                 if (d != null) {
-                    return d.getDisplayId();
+                    return Math.max(0, d.getDisplayId());
                 }
             } catch (Throwable ignored) {
             }
         }
+        try {
+            if (decor != null && decor.getDisplay() != null) {
+                return Math.max(0, decor.getDisplay().getDisplayId());
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (inputRootView != null && inputRootView.getDisplay() != null) {
+                return Math.max(0, inputRootView.getDisplay().getDisplayId());
+            }
+        } catch (Throwable ignored) {
+        }
         return 0;
     }
 
-    private boolean isDarkAppearance() {
-        int nightMode = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
-        return nightMode == Configuration.UI_MODE_NIGHT_YES;
+    /**
+     * Determines dark vs light appearance from display/VDM night mode (`UI_MODE_NIGHT_MASK`)
+     * with theme background luminance (`android.R.attr.colorBackground`) inspection fallback.
+     */
+    private boolean resolveDarkAppearance() {
+        int nightMask = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        if (nightMask == Configuration.UI_MODE_NIGHT_YES) {
+            return true;
+        }
+        if (nightMask == Configuration.UI_MODE_NIGHT_NO) {
+            return false;
+        }
+        TypedArray ta = null;
+        try {
+            ta = getTheme().obtainStyledAttributes(new int[]{android.R.attr.colorBackground});
+            int bg = ta.getColor(0, Color.WHITE);
+            return Color.luminance(bg) < 0.5f;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (ta != null) {
+                try { ta.recycle(); } catch (Throwable ignored) {}
+            }
+        }
     }
 
     private void notifyBindingState(boolean bound) {
@@ -215,23 +471,56 @@ public final class MeldInputMethodService extends InputMethodService implements 
     public void onUpdateCursorAnchorInfo(CursorAnchorInfo info) {
         super.onUpdateCursorAnchorInfo(info);
         if (info == null) return;
+
         float h = info.getInsertionMarkerHorizontal();
         float top = info.getInsertionMarkerTop();
         float bottom = info.getInsertionMarkerBottom();
+
+        // Fallback to composing character bounds if custom view omits insertionMarkerHorizontal
+        if (Float.isNaN(h) || Float.isNaN(bottom)) {
+            int compStart = info.getComposingTextStart();
+            if (compStart >= 0) {
+                RectF cb = info.getCharacterBounds(compStart);
+                if (cb != null) {
+                    h = cb.left;
+                    top = cb.top;
+                    bottom = cb.bottom;
+                }
+            }
+        }
         if (Float.isNaN(h) || Float.isNaN(bottom)) {
             return;
         }
         if (Float.isNaN(top)) {
             top = bottom - (20f * getResources().getDisplayMetrics().density);
         }
+
         Matrix m = info.getMatrix();
         float[] pts = new float[]{h, top, h, bottom};
+        boolean hasValidMatrix = false;
         if (m != null) {
-            m.mapPoints(pts);
+            float[] vals = new float[9];
+            m.getValues(vals);
+            hasValidMatrix = !Float.isNaN(vals[Matrix.MTRANS_X]) && !Float.isNaN(vals[Matrix.MTRANS_Y]);
+            if (hasValidMatrix) {
+                m.mapPoints(pts);
+            }
         }
+
+        // Window screen-offset guard if an unusual custom InputConnection supplied un-offset coordinates
+        if (!hasValidMatrix && inputRootView != null) {
+            int[] winLoc = new int[2];
+            inputRootView.getLocationOnScreen(winLoc);
+            pts[0] += winLoc[0];
+            pts[2] += winLoc[0];
+        }
+
         float screenX = pts[0];
         float topY = Math.min(pts[1], pts[3]);
         float bottomY = Math.max(pts[1], pts[3]);
+        if (bottomY <= topY) {
+            bottomY = topY + dpToPx(20f);
+        }
         float caretHeight = Math.max(16f, bottomY - topY);
 
         float edLeft = 0f, edTop = 0f, edRight = 0f, edBottom = 0f;
@@ -241,10 +530,14 @@ public final class MeldInputMethodService extends InputMethodService implements 
                 if (ebi != null) {
                     RectF eb = ebi.getEditorBounds();
                     if (eb != null) {
-                        edLeft = eb.left;
-                        edTop = eb.top;
-                        edRight = eb.right;
-                        edBottom = eb.bottom;
+                        RectF mappedEb = new RectF(eb);
+                        if (m != null && hasValidMatrix) {
+                            m.mapRect(mappedEb, eb);
+                        }
+                        edLeft = mappedEb.left;
+                        edTop = mappedEb.top;
+                        edRight = mappedEb.right;
+                        edBottom = mappedEb.bottom;
                     }
                 }
             } catch (Throwable ignored) {
@@ -271,7 +564,7 @@ public final class MeldInputMethodService extends InputMethodService implements 
             ev.put("caret_x", x);
             ev.put("caret_y", y);
             ev.put("caret_height", height);
-            ev.put("dark_appearance", isDarkAppearance());
+            ev.put("dark_appearance", resolveDarkAppearance());
             ev.put("editor_left", editorLeft);
             ev.put("editor_top", editorTop);
             ev.put("editor_right", editorRight);
@@ -294,7 +587,9 @@ public final class MeldInputMethodService extends InputMethodService implements 
             });
             return;
         }
-        if (!type.startsWith("ime_") && !"set_ime_bridge_enabled".equals(type) && !"clipboard_update".equals(type)) {
+        if (!type.startsWith("ime_")
+                && !"set_ime_bridge_enabled".equals(type)
+                && !"clipboard_update".equals(type)) {
             return;
         }
         mainHandler.post(() -> {
@@ -306,8 +601,18 @@ public final class MeldInputMethodService extends InputMethodService implements 
                 return;
             }
 
+            if ("ime_arm_drag_catcher".equals(type)) {
+                if (bridgeEnabled) {
+                    try {
+                        requestShowSelf(0);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                return;
+            }
+
             if ("clipboard_update".equals(type)) {
-                handleClipboardPasteIfRequested(msg);
+                handleClipboardUpdateAndOptionalPaste(msg);
                 return;
             }
 
@@ -350,7 +655,9 @@ public final class MeldInputMethodService extends InputMethodService implements 
                 }
                 case "ime_key_action": {
                     int action = msg.optInt("editor_action", EditorInfo.IME_ACTION_DONE);
-                    ic.performEditorAction(action);
+                    if (!ic.performEditorAction(action)) {
+                        sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);
+                    }
                     break;
                 }
                 case "ime_editor_command": {
@@ -364,9 +671,45 @@ public final class MeldInputMethodService extends InputMethodService implements 
         });
     }
 
-    private void handleClipboardPasteIfRequested(JSONObject msg) {
+    /**
+     * Stages incoming PNG clipboard images unconditionally so subsequent `ime_editor_command(2=Paste)`
+     * (`Ctrl+V`) ALWAYS has `latestClipboardImageUri` ready for `InputConnection.commitContent(...)`,
+     * and performs immediate paste when `paste_now == true`.
+     */
+    private void handleClipboardUpdateAndOptionalPaste(JSONObject msg) {
         boolean pasteNow = msg.optBoolean("paste_now", false);
-        if (!pasteNow) return;
+        boolean hasImage = msg.has("image_png_b64") && !msg.isNull("image_png_b64");
+        boolean hasText = msg.has("text") && !msg.isNull("text");
+
+        Uri stagedImageUri = null;
+        if (hasImage) {
+            try {
+                String b64 = msg.optString("image_png_b64", "");
+                if (!b64.isEmpty()) {
+                    byte[] png = Base64.decode(b64, Base64.DEFAULT);
+                    Bitmap bmp = BitmapFactory.decodeByteArray(png, 0, png.length);
+                    if (bmp != null) {
+                        File sharedDir = new File(getCacheDir(), "shared");
+                        sharedDir.mkdirs();
+                        File imgFile = new File(sharedDir, "clipboard_paste.png");
+                        try (FileOutputStream fos = new FileOutputStream(imgFile)) {
+                            bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
+                            fos.flush();
+                        }
+                        bmp.recycle();
+                        stagedImageUri = MeldFileProvider.uriForFile(imgFile);
+                        latestClipboardImageUri = stagedImageUri;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        } else if (hasText) {
+            latestClipboardImageUri = null;
+        }
+
+        if (!pasteNow) {
+            return;
+        }
 
         InputConnection ic = getCurrentInputConnection();
         int targetDisp = msg.optInt("target_display_id", 0);
@@ -376,32 +719,16 @@ public final class MeldInputMethodService extends InputMethodService implements 
             return;
         }
 
-        if (msg.has("image_png_b64") && !msg.isNull("image_png_b64")) {
-            try {
-                byte[] png = Base64.decode(msg.getString("image_png_b64"), Base64.DEFAULT);
-                Bitmap bmp = BitmapFactory.decodeByteArray(png, 0, png.length);
-                if (bmp != null) {
-                    File sharedDir = new File(getCacheDir(), "shared");
-                    sharedDir.mkdirs();
-                    File imgFile = new File(sharedDir, "clipboard_paste.png");
-                    try (FileOutputStream fos = new FileOutputStream(imgFile)) {
-                        bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
-                    }
-                    bmp.recycle();
-                    Uri uri = MeldFileProvider.uriForFile(imgFile);
-                    latestClipboardImageUri = uri;
-                    if (!commitImageUri(ic, uri)) {
-                        if (!ic.performContextMenuAction(android.R.id.paste)) {
-                            sendDownUpKeyEvents(KeyEvent.KEYCODE_PASTE);
-                        }
-                    }
+        if (stagedImageUri != null) {
+            if (!commitImageUri(ic, stagedImageUri)) {
+                if (!ic.performContextMenuAction(android.R.id.paste)) {
+                    sendDownUpKeyEvents(KeyEvent.KEYCODE_PASTE);
                 }
-            } catch (Throwable ignored) {
             }
             return;
         }
 
-        if (msg.has("text") && !msg.isNull("text")) {
+        if (hasText) {
             String txt = msg.optString("text", "");
             if (!txt.isEmpty()) {
                 ic.beginBatchEdit();
@@ -422,6 +749,21 @@ public final class MeldInputMethodService extends InputMethodService implements 
         String mime = getContentResolver().getType(uri);
         if (mime == null || mime.isEmpty()) {
             mime = "image/png";
+        }
+        // Check EditorInfo.contentMimeTypes if explicitly declared, while still allowing direct commitContent probe
+        if (ei.contentMimeTypes != null && ei.contentMimeTypes.length > 0) {
+            boolean acceptsImage = false;
+            for (String supported : ei.contentMimeTypes) {
+                if (supported == null) continue;
+                String lower = supported.toLowerCase(Locale.US);
+                if ("*/*".equals(lower) || "image/*".equals(lower) || lower.equals(mime.toLowerCase(Locale.US))) {
+                    acceptsImage = true;
+                    break;
+                }
+            }
+            if (!acceptsImage) {
+                return false;
+            }
         }
         try {
             InputContentInfo info = new InputContentInfo(
@@ -445,9 +787,11 @@ public final class MeldInputMethodService extends InputMethodService implements 
     private void executeEditorCommand(InputConnection ic, int command) {
         switch (command) {
             case 1: // Copy
-                ic.performContextMenuAction(android.R.id.copy);
+                if (!ic.performContextMenuAction(android.R.id.copy)) {
+                    sendDownUpKeyEvents(KeyEvent.KEYCODE_COPY);
+                }
                 break;
-            case 2: // Paste (prefer InputContentInfo image paste if clipboard holds an image!)
+            case 2: // Paste (prefer InputContentInfo PNG image paste if clipboard holds an image!)
                 if (latestClipboardImageUri != null && commitImageUri(ic, latestClipboardImageUri)) {
                     break;
                 }
@@ -456,7 +800,9 @@ public final class MeldInputMethodService extends InputMethodService implements 
                 }
                 break;
             case 3: // SelectAll
-                ic.performContextMenuAction(android.R.id.selectAll);
+                if (!ic.performContextMenuAction(android.R.id.selectAll)) {
+                    sendCtrlKey(ic, KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON);
+                }
                 break;
             case 4: // SelectLeft
                 extendSelectionWithBreakIterator(ic, KeyEvent.KEYCODE_DPAD_LEFT);
@@ -471,13 +817,19 @@ public final class MeldInputMethodService extends InputMethodService implements 
                 extendSelectionWithBreakIterator(ic, KeyEvent.KEYCODE_DPAD_DOWN);
                 break;
             case 8: // Cut
-                ic.performContextMenuAction(android.R.id.cut);
+                if (!ic.performContextMenuAction(android.R.id.cut)) {
+                    sendDownUpKeyEvents(KeyEvent.KEYCODE_CUT);
+                }
                 break;
-            case 9: // Undo (Ctrl+Z)
-                sendCtrlKey(ic, KeyEvent.KEYCODE_Z, KeyEvent.META_CTRL_ON);
+            case 9: // Undo (context menu action -> Ctrl+Z fallback)
+                if (!ic.performContextMenuAction(android.R.id.undo)) {
+                    sendCtrlKey(ic, KeyEvent.KEYCODE_Z, KeyEvent.META_CTRL_ON);
+                }
                 break;
-            case 10: // Redo (Ctrl+Shift+Z)
-                sendCtrlKey(ic, KeyEvent.KEYCODE_Z, KeyEvent.META_CTRL_ON | KeyEvent.META_SHIFT_ON);
+            case 10: // Redo (context menu action -> Ctrl+Shift+Z fallback)
+                if (!ic.performContextMenuAction(android.R.id.redo)) {
+                    sendCtrlKey(ic, KeyEvent.KEYCODE_Z, KeyEvent.META_CTRL_ON | KeyEvent.META_SHIFT_ON);
+                }
                 break;
             default:
                 break;
@@ -485,8 +837,9 @@ public final class MeldInputMethodService extends InputMethodService implements 
     }
 
     /**
-     * Exact grapheme-cluster (`BreakIterator.getCharacterInstance()`) & RTL/LTR (`Character.getDirectionality`)
-     * `Shift+Arrow` selection algorithm from decompiled `MirrorInputMethodService.w(int)`.
+     * Exact grapheme-cluster (`BreakIterator.getCharacterInstance()`) & RTL/LTR (`Bidi` + directionality)
+     * `Shift+Arrow` selection algorithm from decompiled `MirrorInputMethodService.w(int)`, falling back
+     * to DPAD key injection with `META_SHIFT_ON`.
      */
     private static void extendSelectionWithBreakIterator(InputConnection ic, int dpadKeyCode) {
         ExtractedText et = ic.getExtractedText(new ExtractedTextRequest(), 0);
@@ -562,6 +915,20 @@ public final class MeldInputMethodService extends InputMethodService implements 
     }
 
     private static boolean detectLocalRtl(String text, int pos) {
+        if (text == null || text.isEmpty()) return false;
+        if (Bidi.requiresBidi(text.toCharArray(), 0, text.length())) {
+            try {
+                int lineStart = text.lastIndexOf('\n', Math.max(0, pos - 1)) + 1;
+                int lineEnd = text.indexOf('\n', pos);
+                if (lineEnd < 0) lineEnd = text.length();
+                if (lineEnd > lineStart) {
+                    Bidi bidi = new Bidi(text.substring(lineStart, lineEnd), Bidi.DIRECTION_DEFAULT_LEFT_TO_RIGHT);
+                    int localIdx = Math.max(0, Math.min(pos - lineStart, (lineEnd - lineStart) - 1));
+                    return (bidi.getLevelAt(localIdx) & 1) != 0;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         int fwdLimit = Math.min(pos + 4, text.length());
         for (int i = pos; i < fwdLimit; i++) {
             byte dir = Character.getDirectionality(text.charAt(i));

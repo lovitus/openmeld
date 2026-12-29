@@ -16,10 +16,15 @@ using OpenMeld.Desktop.Services;
 namespace OpenMeld.Desktop.Windows;
 
 /// <summary>
-/// 1:1 AndroMeld 2.1.1-3 Compact 352 x 664 DIP Utility Panel &amp; Tray-Anchored Flyout.
-/// Features 5 top tabs (应用, 通知, 存储, 设备, 设置), DeviceSwitcher header, smart OpenContent search bar,
-/// 4x74-DIP AppTile grid, MediaCard + OTP VerificationCodeFeedback notifications, StorageRing donut +
-/// SquarifiedTreemap analyzer, scannable Wireless ADB QR + ConnectCode device cards, and zero commercial quotas.
+/// Compact 352 x 664 DIP Fluent Utility Panel &amp; Tray-Anchored Flyout (zero commercial quotas, pure-vector icons).
+/// 5 Top Tabs:
+/// - 应用 (Apps): Smart OpenContent search bar, Foreground App Handoff, Pinned Apps &amp; 4x74-DIP AppTile grid.
+/// - 通知 (Notifications): Dynamic-accent Bezier-wave MediaCardControl + 4 collapsible sections
+///   (重要通知, 次要/静默 with per-app mute filter, 稍后提醒 Snoozed, 历史记录), inline reply &amp; OTP HUD pill.
+/// - 存储 (Storage): Mount cards (Camera DCIM, SD Card, Downloads), live transfer status, "释放本地缓存"
+///   (om_cf_dehydrate_placeholder), and interactive StorageRing donut drilling down into StorageDrillDownControl.
+/// - 设备 (Devices): Connected DeviceCards with inline rename, Wireless ADB QR pairing, and 12-char ConnectCode.
+/// - 设置 (Settings): Fusion/Compatibility/Right-Click/Calls/Continuity, Camera, Win+D Widgets, PackageBatch, MCP JSON.
 /// </summary>
 public sealed class MainWindow : Window
 {
@@ -38,15 +43,14 @@ public sealed class MainWindow : Window
 
     private static readonly Color[] StoragePalette =
     {
-        Color.FromRgb(59, 130, 246),  // Blue
-        Color.FromRgb(168, 85, 247),  // Purple
-        Color.FromRgb(245, 158, 11),  // Amber
-        Color.FromRgb(16, 185, 129),  // Emerald
-        Color.FromRgb(236, 72, 153),  // Pink
-        Color.FromRgb(100, 116, 139)  // Slate
+        Color.FromRgb(59, 130, 246),
+        Color.FromRgb(168, 85, 247),
+        Color.FromRgb(245, 158, 11),
+        Color.FromRgb(16, 185, 129),
+        Color.FromRgb(236, 72, 153),
+        Color.FromRgb(100, 116, 139)
     };
 
-    // Dual-mode window state (Standalone vs Tray-Anchored Flyout)
     private bool _isFlyoutMode;
     private long _flyoutHiddenTick;
     private int _activeTabIndex;
@@ -76,14 +80,21 @@ public sealed class MainWindow : Window
     private readonly CheckBox _showSystemAppsCheck = new() { Content = "系统应用", FontSize = 11, Foreground = TextSecondary, VerticalAlignment = VerticalAlignment.Center };
     private JsonArray _cachedApps = new();
 
-    // Tab 1: Notifications (通知)
-    private readonly Border _mediaCard;
-    private readonly TextBlock _mediaTitleText = new() { FontSize = 13, FontWeight = FontWeights.Bold, Foreground = TextPrimary, TextTrimming = TextTrimming.CharacterEllipsis };
-    private readonly TextBlock _mediaArtistText = new() { FontSize = 11.5, Foreground = TextSecondary, TextTrimming = TextTrimming.CharacterEllipsis };
-    private readonly Button _mediaPlayPauseBtn;
-    private bool _mediaIsPlaying;
+    // Tab 1: Notifications (通知 — 4 collapsible sections + MediaCardControl)
+    private readonly MediaCardControl _mediaCard;
     private readonly StackPanel _activeNotificationsPanel = new();
     private readonly StackPanel _silentNotificationsPanel = new();
+    private readonly StackPanel _snoozedNotificationsPanel = new();
+    private readonly StackPanel _historyNotificationsPanel = new();
+    private Expander _activeSectionExpander = null!;
+    private Expander _silentSectionExpander = null!;
+    private Expander _snoozedSectionExpander = null!;
+    private Expander _historySectionExpander = null!;
+    private TextBlock _activeCountLabel = null!;
+    private TextBlock _silentCountLabel = null!;
+    private TextBlock _snoozedCountLabel = null!;
+    private TextBlock _historyCountLabel = null!;
+    private TextBlock _mutedFilterSummaryText = null!;
     private readonly TextBlock _emptyNotificationsHint = new()
     {
         Text = "暂无新通知 — 手机收到验证码、消息与媒体播放时将实时同步至此",
@@ -91,18 +102,23 @@ public sealed class MainWindow : Window
         FontSize = 12,
         TextWrapping = TextWrapping.Wrap,
         TextAlignment = TextAlignment.Center,
-        Margin = new Thickness(18, 42, 18, 20)
+        Margin = new Thickness(18, 28, 18, 16)
     };
     private readonly Dictionary<string, Border> _notificationCardsByKey = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, JsonNode> _notificationPayloadsByKey = new(StringComparer.Ordinal);
     private DateTimeOffset _clearAllConfirmArmedUntil = DateTimeOffset.MinValue;
     private Button? _clearAllNotifsBtn;
 
-    // Tab 2: Storage (存储)
-    private readonly StackPanel _storageVisualHost = new();
+    // Tab 2: Storage (存储 — Mounts + Transfer bar + Dehydrate Cache + Interactive StorageRing -> StorageDrillDownControl)
+    private readonly Border _transferStatusBar;
+    private readonly TextBlock _transferStatusText;
+    private readonly TextBlock _cacheReleaseStatusText = new() { FontSize = 11, Foreground = TextSecondary, Margin = new Thickness(2, 4, 2, 0), Visibility = Visibility.Collapsed };
+    private readonly ContentControl _storageDynamicHost = new();
+    private JsonNode? _lastStorageAnalyzeNode;
 
     // Tab 3: Devices (设备)
     private readonly StackPanel _deviceCardsPanel = new();
-    private readonly Image _wifiQrImage = new() { Width = 148, Height = 148, Stretch = Stretch.Uniform };
+    private readonly Image _wifiQrImage = new() { Width = 144, Height = 144, Stretch = Stretch.Uniform };
     private readonly TextBlock _wifiQrPayloadLabel = new() { FontSize = 10.5, Foreground = TextSecondary, FontFamily = new FontFamily("Consolas"), TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock _connectCodeLabel = new() { FontSize = 15, FontWeight = FontWeights.Bold, Foreground = AccentBlue, FontFamily = new FontFamily("Consolas"), VerticalAlignment = VerticalAlignment.Center };
 
@@ -115,6 +131,7 @@ public sealed class MainWindow : Window
     private CallOverlayWindow? _callOverlay;
     private CameraPreviewWindow? _cameraWindow;
     private HwndSource? _hwndSource;
+    private byte[]? _latestCallNotificationAvatar;
 
     public string SelectedSerial => (_deviceCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "";
 
@@ -141,18 +158,28 @@ public sealed class MainWindow : Window
             UseAeroCaptionButtons = false
         });
 
-        // Pre-initialize MediaCard & HandoffCard references before building tab pages
-        _mediaPlayPauseBtn = MakeIconPillButton("⏯", "播放 / 暂停", () =>
-        {
-            if (string.IsNullOrEmpty(SelectedSerial)) return;
-            string action = _mediaIsPlaying ? "pause" : "play";
-            _mediaIsPlaying = !_mediaIsPlaying;
-            _mediaPlayPauseBtn.Content = _mediaIsPlaying ? "⏸" : "▶";
-            MeldClientController.Instance.SendControl(SelectedSerial, new { type = "media_control_command", action });
-        });
-        _mediaCard = BuildMediaCardControl();
+        _mediaCard = new MediaCardControl(SendMediaCommand);
         _handoffCard = BuildHandoffCardControl();
         _pinnedSectionCard = BuildPinnedAppsSectionControl();
+
+        _transferStatusText = new TextBlock
+        {
+            FontSize = 11,
+            Foreground = Brushes.White,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        _transferStatusBar = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            Background = new SolidColorBrush(Color.FromArgb(48, 59, 130, 246)),
+            BorderBrush = AccentBlue,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(9, 5, 9, 5),
+            Margin = new Thickness(0, 0, 0, 6),
+            Visibility = Visibility.Collapsed,
+            Child = _transferStatusText
+        };
 
         _pages = new FrameworkElement[]
         {
@@ -169,7 +196,7 @@ public sealed class MainWindow : Window
         mainLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 2: DeviceSwitcher
         mainLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 3: PageHost
 
-        // Row 0: Unified 40px Custom WindowChrome Header (zero redundant double OS titlebar!)
+        // Row 0: Unified 40px Custom WindowChrome Header
         var headerBar = new Border
         {
             Height = 40,
@@ -308,10 +335,10 @@ public sealed class MainWindow : Window
         Grid.SetRow(_pageHost, 3);
         mainLayout.Children.Add(_pageHost);
 
-        // Full-Window APK/XAPK Package Drop Overlay
+        // Full-Window APK/XAPK Package Drop Overlay (pure-vector icon)
         _packageDropOverlay = new Border
         {
-            Background = new SolidColorBrush(Color.FromArgb(228, 13, 17, 26)),
+            Background = new SolidColorBrush(Color.FromArgb(232, 13, 17, 26)),
             BorderBrush = AccentBlue,
             BorderThickness = new Thickness(2),
             CornerRadius = new CornerRadius(12),
@@ -324,19 +351,19 @@ public sealed class MainWindow : Window
                 VerticalAlignment = VerticalAlignment.Center,
                 Children =
                 {
-                    new TextBlock { Text = "📦", FontSize = 42, HorizontalAlignment = HorizontalAlignment.Center },
+                    FluentTheme.Icon(FluentIconKind.Package, 40.0, AccentBlue),
                     new TextBlock
                     {
-                        Text = "松开以打开安装包检查器",
-                        FontSize = 15,
+                        Text = "松开以打开安装包检查器或批量队列",
+                        FontSize = 14.5,
                         FontWeight = FontWeights.Bold,
                         Foreground = Brushes.White,
                         HorizontalAlignment = HorizontalAlignment.Center,
-                        Margin = new Thickness(0, 8, 0, 4)
+                        Margin = new Thickness(0, 10, 0, 4)
                     },
                     new TextBlock
                     {
-                        Text = "支持 .apk / .apks / .apkm / .xapk 分包与 16 KB 页对齐检测",
+                        Text = "单包打开详情检查器 · 多包自动进入顺序批量安装队列",
                         FontSize = 11.5,
                         Foreground = TextSecondary,
                         HorizontalAlignment = HorizontalAlignment.Center
@@ -368,6 +395,17 @@ public sealed class MainWindow : Window
                 _logBox.ScrollToEnd();
             });
         };
+        MeldClientController.Instance.FileTransferProgressChanged += (ser, fileName, done, total, completed) =>
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (ser != SelectedSerial) return;
+                _transferStatusBar.Visibility = Visibility.Visible;
+                _transferStatusText.Text = completed
+                    ? $"传输完成：{fileName} ({StorageDrillDownControl.FormatBytes((ulong)Math.Max(0, total))})"
+                    : $"正在传输：{fileName} ({StorageDrillDownControl.FormatBytes((ulong)Math.Max(0, done))})";
+            });
+        };
         MeldClientController.Instance.ControlMessageReceived += OnDeviceControlMessage;
         MeldClientController.Instance.ConnectedDevicesChanged += () => Dispatcher.BeginInvoke(RenderDeviceCards);
         MeldClientController.Instance.UnboundWidgetFrameReceived += (ser, wid, w, h, png) =>
@@ -378,6 +416,7 @@ public sealed class MainWindow : Window
         {
             RenderAppsGrid();
             UpdateSwitcherAccessory();
+            UpdateNotificationSectionHeaders();
         });
 
         PreviewDragOver += OnWindowPreviewDragOver;
@@ -447,7 +486,6 @@ public sealed class MainWindow : Window
             workDip.Left + marginDip,
             Math.Max(workDip.Left + marginDip, workDip.Right - Width - marginDip));
 
-        // Anchor right above bottom taskbar (or below top taskbar if taskbar is docked at top)
         bool topDockedTaskbar = cursorDipY < workDip.Top + 48.0 && workDip.Top > 0;
         Top = topDockedTaskbar
             ? Math.Round(workDip.Top + marginDip)
@@ -598,7 +636,6 @@ public sealed class MainWindow : Window
     {
         var dock = new DockPanel();
 
-        // Top Search & Filter Bar
         var searchStack = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
         var searchGrid = new Grid();
         searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -646,8 +683,7 @@ public sealed class MainWindow : Window
         var dock = new DockPanel();
         var closeBtn = new Button
         {
-            Content = "✕",
-            Foreground = TextSecondary,
+            Content = FluentTheme.Icon(FluentIconKind.Close, 10.0, TextSecondary),
             Background = Brushes.Transparent,
             BorderThickness = new Thickness(0),
             Padding = new Thickness(5, 2, 5, 2),
@@ -656,7 +692,7 @@ public sealed class MainWindow : Window
         DockPanel.SetDock(closeBtn, Dock.Right);
         dock.Children.Add(closeBtn);
 
-        var openBtn = MakeMiniTagButton("接力打开 ↗", "在电脑独立融合窗口继续使用", () =>
+        var openBtn = MakeMiniTagButton("接力打开", "在电脑独立融合窗口继续使用", () =>
         {
             if (!string.IsNullOrEmpty(_currentHandoffPackage))
             {
@@ -687,14 +723,10 @@ public sealed class MainWindow : Window
     private Border BuildPinnedAppsSectionControl()
     {
         var stack = new StackPanel();
-        stack.Children.Add(new TextBlock
-        {
-            Text = "📌 常用固定应用",
-            FontSize = 11,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = TextSecondary,
-            Margin = new Thickness(4, 0, 0, 4)
-        });
+        var headerRow = FluentTheme.IconLabel(FluentIconKind.Pin, "常用固定应用", 11.5, TextSecondary, 5.0, 11.0);
+        headerRow.HorizontalAlignment = HorizontalAlignment.Left;
+        headerRow.Margin = new Thickness(4, 0, 0, 4);
+        stack.Children.Add(headerRow);
         stack.Children.Add(_pinnedAppsGrid);
         stack.Children.Add(new Separator { Background = BorderSubtle, Margin = new Thickness(2, 6, 2, 6) });
         return new Border
@@ -758,7 +790,6 @@ public sealed class MainWindow : Window
             ? Visibility.Visible
             : Visibility.Collapsed;
 
-        // Smart OpenContent action suggestions (URL / Phone Number / SMS / Text-to-Clipboard)
         if (!string.IsNullOrEmpty(query))
         {
             var planned = OpenContent.Plan(query);
@@ -770,7 +801,8 @@ public sealed class MainWindow : Window
                     case OpenContentKind.Email:
                     case OpenContentKind.Address:
                         _smartOpenContentPanel.Children.Add(BuildSmartActionRow(
-                            $"🌐 在手机打开网址：{planned.Uri}",
+                            FluentIconKind.Globe,
+                            $"在手机打开链接：{planned.Uri}",
                             () => OpenSmartUriOnPhone(planned)));
                         break;
                     case OpenContentKind.PhoneNumber:
@@ -778,12 +810,14 @@ public sealed class MainWindow : Window
                             ? planned.Uri["tel:".Length..]
                             : query;
                         _smartOpenContentPanel.Children.Add(BuildSmartActionRow(
-                            $"📞 在手机拨号：{dialDigits}",
+                            FluentIconKind.Call,
+                            $"在电脑拨号通话：{dialDigits}",
                             () => DialNumberFromDesktop(dialDigits)));
                         break;
                     case OpenContentKind.TextMessage:
                         _smartOpenContentPanel.Children.Add(BuildSmartActionRow(
-                            $"💬 在手机发送短信：{planned.Uri}",
+                            FluentIconKind.Send,
+                            $"在手机发送短信：{planned.Uri}",
                             () => OpenSmartUriOnPhone(planned)));
                         break;
                 }
@@ -792,7 +826,8 @@ public sealed class MainWindow : Window
             if (matchedCount == 0 || planned != null)
             {
                 _smartOpenContentPanel.Children.Add(BuildSmartActionRow(
-                    $"📋 发送文字到手机剪贴板：「{(query.Length > 22 ? query[..22] + "…" : query)}」",
+                    FluentIconKind.Clipboard,
+                    $"发送文字到手机剪贴板：「{(query.Length > 20 ? query[..20] + "…" : query)}」",
                     () =>
                     {
                         if (!string.IsNullOrEmpty(SelectedSerial))
@@ -805,11 +840,13 @@ public sealed class MainWindow : Window
         }
     }
 
-    private FrameworkElement BuildSmartActionRow(string caption, Action onInvoke)
+    private FrameworkElement BuildSmartActionRow(FluentIconKind icon, string caption, Action onInvoke)
     {
+        var labelRow = FluentTheme.IconLabel(icon, caption, 13.0, Brushes.White, 6.0, 12.0);
+        labelRow.HorizontalAlignment = HorizontalAlignment.Left;
         var btn = new Button
         {
-            Content = caption,
+            Content = labelRow,
             HorizontalContentAlignment = HorizontalAlignment.Left,
             Foreground = Brushes.White,
             Background = new SolidColorBrush(Color.FromArgb(65, 59, 130, 246)),
@@ -817,8 +854,6 @@ public sealed class MainWindow : Window
             BorderThickness = new Thickness(1),
             Padding = new Thickness(10, 6, 10, 6),
             Margin = new Thickness(0, 5, 0, 0),
-            FontSize = 12,
-            FontWeight = FontWeights.SemiBold,
             Cursor = Cursors.Hand
         };
         btn.Click += (_, _) => onInvoke();
@@ -851,10 +886,8 @@ public sealed class MainWindow : Window
         string? iconB64 = app["icon_png_b64"]?.GetValue<string>();
         var bmpIcon = MeldClientController.Instance.GetOrDecodeAppIcon(pkg, iconB64);
 
-        FrameworkElement iconElem;
-        if (bmpIcon != null)
-        {
-            iconElem = new Border
+        FrameworkElement iconElem = bmpIcon != null
+            ? new Border
             {
                 Width = 40,
                 Height = 40,
@@ -862,11 +895,8 @@ public sealed class MainWindow : Window
                 ClipToBounds = true,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Child = new Image { Source = bmpIcon, Width = 40, Height = 40, Stretch = Stretch.UniformToFill }
-            };
-        }
-        else
-        {
-            iconElem = new Border
+            }
+            : new Border
             {
                 Width = 40,
                 Height = 40,
@@ -883,7 +913,6 @@ public sealed class MainWindow : Window
                     VerticalAlignment = VerticalAlignment.Center
                 }
             };
-        }
 
         var tileStack = new StackPanel
         {
@@ -973,14 +1002,67 @@ public sealed class MainWindow : Window
         return tileBtn;
     }
 
-    // ==================== Tab 1: 通知 (MediaCard + Grouped Notifications + OTP Pill) ====================
+    // ==================== Tab 1: 通知 (MediaCardControl + 4 Collapsible Sections + Mute Filter + Snooze + History) ====================
     private FrameworkElement BuildNotificationsTabPage()
     {
         var stack = new StackPanel();
         stack.Children.Add(_mediaCard);
         stack.Children.Add(_emptyNotificationsHint);
-        stack.Children.Add(_activeNotificationsPanel);
-        stack.Children.Add(_silentNotificationsPanel);
+
+        (_activeSectionExpander, _activeCountLabel) = CreateCollapsibleNotifSection(
+            FluentIconKind.Bell, "重要通知", _activeNotificationsPanel, initiallyExpanded: true);
+        stack.Children.Add(_activeSectionExpander);
+
+        var silentContainer = new StackPanel();
+        var muteFilterBar = new Border
+        {
+            CornerRadius = new CornerRadius(7),
+            Background = BgSurface,
+            BorderBrush = BorderSubtle,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(9, 5, 8, 5),
+            Margin = new Thickness(0, 0, 0, 6)
+        };
+        var muteDock = new DockPanel();
+        var manageMutedBtn = MakeMiniTagButton("恢复全部提醒", "清除所有应用的静默折叠过滤", () =>
+        {
+            foreach (string mutedPkg in MeldPreferences.Instance.MutedNotificationPackages.ToArray())
+            {
+                MeldPreferences.Instance.ToggleNotificationPackageMuted(mutedPkg);
+            }
+            UpdateNotificationSectionHeaders();
+        });
+        manageMutedBtn.Height = 22;
+        manageMutedBtn.FontSize = 10.5;
+        DockPanel.SetDock(manageMutedBtn, Dock.Right);
+        muteDock.Children.Add(manageMutedBtn);
+
+        _mutedFilterSummaryText = new TextBlock
+        {
+            Text = "应用静默过滤：点击卡片右上铃铛可将指定应用收入此处",
+            FontSize = 10.5,
+            Foreground = TextSecondary,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        muteDock.Children.Add(_mutedFilterSummaryText);
+        muteFilterBar.Child = muteDock;
+        silentContainer.Children.Add(muteFilterBar);
+        silentContainer.Children.Add(_silentNotificationsPanel);
+
+        (_silentSectionExpander, _silentCountLabel) = CreateCollapsibleNotifSection(
+            FluentIconKind.BellOff, "次要 / 静默", silentContainer, initiallyExpanded: false);
+        stack.Children.Add(_silentSectionExpander);
+
+        (_snoozedSectionExpander, _snoozedCountLabel) = CreateCollapsibleNotifSection(
+            FluentIconKind.ClockSnooze, "稍后提醒", _snoozedNotificationsPanel, initiallyExpanded: false);
+        stack.Children.Add(_snoozedSectionExpander);
+
+        (_historySectionExpander, _historyCountLabel) = CreateCollapsibleNotifSection(
+            FluentIconKind.History, "历史记录", _historyNotificationsPanel, initiallyExpanded: false);
+        stack.Children.Add(_historySectionExpander);
+
+        UpdateNotificationSectionHeaders();
 
         return new ScrollViewer
         {
@@ -990,57 +1072,66 @@ public sealed class MainWindow : Window
         };
     }
 
-    private Border BuildMediaCardControl()
+    private static (Expander Section, TextBlock CountLabel) CreateCollapsibleNotifSection(
+        FluentIconKind icon,
+        string title,
+        FrameworkElement content,
+        bool initiallyExpanded)
     {
-        var outer = new StackPanel();
-
-        var topDock = new DockPanel();
-        var controlsRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        controlsRow.Children.Add(MakeIconPillButton("⏮", "上一曲", () => SendMediaCommand("previous")));
-        _mediaPlayPauseBtn.Margin = new Thickness(4, 0, 4, 0);
-        controlsRow.Children.Add(_mediaPlayPauseBtn);
-        controlsRow.Children.Add(MakeIconPillButton("⏭", "下一曲", () => SendMediaCommand("next")));
-        DockPanel.SetDock(controlsRow, Dock.Right);
-        topDock.Children.Add(controlsRow);
-
-        var badge = new Border
+        var countLabel = new TextBlock
         {
-            Width = 36,
-            Height = 36,
-            CornerRadius = new CornerRadius(9),
-            Background = new SolidColorBrush(Color.FromArgb(65, 59, 130, 246)),
-            Margin = new Thickness(0, 0, 10, 0),
-            Child = new TextBlock { Text = "🎵", FontSize = 17, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }
+            Text = "0",
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = TextSecondary,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(6, 0, 0, 0)
         };
-        DockPanel.SetDock(badge, Dock.Left);
-        topDock.Children.Add(badge);
-
-        var infoStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        infoStack.Children.Add(_mediaTitleText);
-        infoStack.Children.Add(_mediaArtistText);
-        topDock.Children.Add(infoStack);
-        outer.Children.Add(topDock);
-
-        // Android 13+ style accent wave indicator bar
-        outer.Children.Add(new Border
+        var hdrRow = new StackPanel { Orientation = Orientation.Horizontal };
+        var ic = FluentTheme.Icon(icon, 13.0, AccentBlue);
+        ic.Margin = new Thickness(0, 0, 7, 0);
+        hdrRow.Children.Add(ic);
+        hdrRow.Children.Add(new TextBlock
         {
-            Height = 3,
-            CornerRadius = new CornerRadius(1.5),
-            Margin = new Thickness(0, 8, 0, 0),
-            Background = new LinearGradientBrush(Color.FromRgb(59, 130, 246), Color.FromRgb(168, 85, 247), 0.0)
+            Text = title,
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = TextPrimary,
+            VerticalAlignment = VerticalAlignment.Center
         });
+        hdrRow.Children.Add(countLabel);
 
-        return new Border
+        var exp = new Expander
         {
-            Background = BgCard,
-            BorderBrush = AccentBlue,
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(12),
-            Padding = new Thickness(11, 9, 11, 9),
-            Margin = new Thickness(0, 0, 0, 8),
-            Visibility = Visibility.Collapsed,
-            Child = outer
+            Header = hdrRow,
+            Content = content,
+            IsExpanded = initiallyExpanded,
+            Margin = new Thickness(0, 0, 0, 4)
         };
+        return (exp, countLabel);
+    }
+
+    private void UpdateNotificationSectionHeaders()
+    {
+        if (_activeCountLabel == null) return;
+        int cActive = _activeNotificationsPanel.Children.Count;
+        int cSilent = _silentNotificationsPanel.Children.Count;
+        int cSnoozed = _snoozedNotificationsPanel.Children.Count;
+        int cHistory = _historyNotificationsPanel.Children.Count;
+
+        _activeCountLabel.Text = $"({cActive})";
+        _silentCountLabel.Text = $"({cSilent})";
+        _snoozedCountLabel.Text = $"({cSnoozed})";
+        _historyCountLabel.Text = $"({cHistory})";
+
+        int mutedCount = MeldPreferences.Instance.MutedNotificationPackages.Count;
+        _mutedFilterSummaryText.Text = mutedCount > 0
+            ? $"已对 {mutedCount} 个应用开启免打扰折叠"
+            : "点击通知右上铃铛可将对应应用设为静默免打扰";
+
+        bool anyVisible = _mediaCard.Visibility == Visibility.Visible
+            || cActive > 0 || cSilent > 0 || cSnoozed > 0 || cHistory > 0;
+        _emptyNotificationsHint.Visibility = anyVisible ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void SendMediaCommand(string action)
@@ -1053,13 +1144,21 @@ public sealed class MainWindow : Window
     {
         if (DateTimeOffset.UtcNow <= _clearAllConfirmArmedUntil)
         {
+            foreach (string key in _notificationCardsByKey.Keys.ToArray())
+            {
+                if (!string.IsNullOrEmpty(SelectedSerial))
+                {
+                    MeldClientController.Instance.SendControl(SelectedSerial, new { type = "notification_dismiss", key });
+                }
+            }
             _activeNotificationsPanel.Children.Clear();
             _silentNotificationsPanel.Children.Clear();
+            _snoozedNotificationsPanel.Children.Clear();
             _notificationCardsByKey.Clear();
             _mediaCard.Visibility = Visibility.Collapsed;
-            _emptyNotificationsHint.Visibility = Visibility.Visible;
             _clearAllConfirmArmedUntil = DateTimeOffset.MinValue;
             if (_clearAllNotifsBtn != null) _clearAllNotifsBtn.Content = "清空通知";
+            UpdateNotificationSectionHeaders();
         }
         else
         {
@@ -1086,19 +1185,27 @@ public sealed class MainWindow : Window
         string? iconB64 = node["icon_png_b64"]?.GetValue<string>();
         bool canReply = node["can_reply"]?.GetValue<bool>() ?? false;
 
-        // Media notification updates top MediaCard!
+        if (category == "call" && !string.IsNullOrEmpty(iconB64))
+        {
+            try { _latestCallNotificationAvatar = Convert.FromBase64String(iconB64); } catch { }
+        }
+
+        var bmpIcon = !string.IsNullOrEmpty(pkg) ? MeldClientController.Instance.GetOrDecodeAppIcon(pkg, iconB64) : null;
+
+        // Media notification drives rich MediaCardControl
         bool isMedia = category == "media" || node["media_artist"] != null || (node["media_playing"]?.GetValue<bool>() ?? false);
         if (isMedia)
         {
-            _mediaTitleText.Text = string.IsNullOrWhiteSpace(title) ? appName : title;
+            string mTitle = string.IsNullOrWhiteSpace(title) ? appName : title;
             string artist = node["media_artist"]?.GetValue<string>() ?? body;
-            _mediaArtistText.Text = string.IsNullOrWhiteSpace(artist) ? appName : $"{artist} · {appName}";
-            _mediaIsPlaying = node["media_playing"]?.GetValue<bool>() ?? true;
-            _mediaPlayPauseBtn.Content = _mediaIsPlaying ? "⏸" : "▶";
-            _mediaCard.Visibility = Visibility.Visible;
-            _emptyNotificationsHint.Visibility = Visibility.Collapsed;
+            string sub = string.IsNullOrWhiteSpace(artist) ? appName : $"{artist} · {appName}";
+            bool playing = node["media_playing"]?.GetValue<bool>() ?? true;
+            _mediaCard.UpdateMedia(mTitle, sub, playing, bmpIcon);
+            UpdateNotificationSectionHeaders();
             return;
         }
+
+        _notificationPayloadsByKey[key] = JsonNode.Parse(node.ToJsonString())!;
 
         string? otp = node["otp_code"]?.GetValue<string>();
         var allCodes = VerificationCodeExtractor.ExtractCodes(title, body, category, 3);
@@ -1111,24 +1218,49 @@ public sealed class MainWindow : Window
         {
             _activeNotificationsPanel.Children.Remove(existing);
             _silentNotificationsPanel.Children.Remove(existing);
+            _snoozedNotificationsPanel.Children.Remove(existing);
         }
+
+        bool isAppMuted = MeldPreferences.Instance.IsNotificationPackageMuted(pkg);
+        bool isSilentGroup = category == "silent" || isAppMuted;
 
         var cardStack = new StackPanel();
         var headerDock = new DockPanel();
+
         var dismissBtn = new Button
         {
-            Content = "✕",
-            FontSize = 10.5,
-            Foreground = TextSecondary,
-            Background = Brushes.Transparent,
-            BorderThickness = new Thickness(0),
-            Padding = new Thickness(4, 0, 4, 0),
-            Cursor = Cursors.Hand
+            Style = FluentTheme.TryGetStyle("FluentRailButton"),
+            Width = 22,
+            Height = 20,
+            Content = FluentTheme.Icon(FluentIconKind.Close, 9.5, TextSecondary),
+            ToolTip = "移除通知并归档至历史记录"
         };
         DockPanel.SetDock(dismissBtn, Dock.Right);
         headerDock.Children.Add(dismissBtn);
 
-        var bmpIcon = !string.IsNullOrEmpty(pkg) ? MeldClientController.Instance.GetOrDecodeAppIcon(pkg, iconB64) : null;
+        if (!string.IsNullOrEmpty(pkg))
+        {
+            var muteAppBtn = new Button
+            {
+                Style = FluentTheme.TryGetStyle("FluentRailButton"),
+                Width = 22,
+                Height = 20,
+                Margin = new Thickness(0, 0, 2, 0),
+                Content = FluentTheme.Icon(isAppMuted ? FluentIconKind.BellOff : FluentIconKind.Bell, 10.5, isAppMuted ? AccentBlue : TextSecondary),
+                ToolTip = isAppMuted ? $"取消 {appName} 的静默折叠" : $"将 {appName} 的通知设为静默免打扰"
+            };
+            muteAppBtn.Click += (_, _) =>
+            {
+                MeldPreferences.Instance.ToggleNotificationPackageMuted(pkg);
+                if (_notificationPayloadsByKey.TryGetValue(key, out var savedNode))
+                {
+                    AddOrUpdateNotificationCard(serial, savedNode);
+                }
+            };
+            DockPanel.SetDock(muteAppBtn, Dock.Right);
+            headerDock.Children.Add(muteAppBtn);
+        }
+
         if (bmpIcon != null)
         {
             var img = new Image { Source = bmpIcon, Width = 16, Height = 16, Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center };
@@ -1141,7 +1273,8 @@ public sealed class MainWindow : Window
             Text = $"{appName} · {DateTime.Now:HH:mm}",
             FontSize = 11,
             Foreground = TextSecondary,
-            TextTrimming = TextTrimming.CharacterEllipsis
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center
         });
         cardStack.Children.Add(headerDock);
 
@@ -1173,7 +1306,7 @@ public sealed class MainWindow : Window
         if (!string.IsNullOrEmpty(otp))
         {
             string capturedOtp = otp;
-            var otpBtn = MakePrimaryButton($"📋 复制验证码 {capturedOtp}", () => VerificationCodeFeedbackWindow.ShowCopied(capturedOtp));
+            var otpBtn = MakePrimaryButton($"复制验证码 {capturedOtp}", () => VerificationCodeFeedbackWindow.ShowCopied(capturedOtp));
             otpBtn.FontSize = 11.5;
             otpBtn.Padding = new Thickness(10, 4, 10, 4);
             actionsWrap.Children.Add(otpBtn);
@@ -1186,6 +1319,17 @@ public sealed class MainWindow : Window
             openBtn.Padding = new Thickness(9, 4, 9, 4);
             actionsWrap.Children.Add(openBtn);
         }
+
+        // Snooze Menu Button ("稍后")
+        var snoozeBtn = new Button
+        {
+            Content = "稍后",
+            FontSize = 11,
+            Padding = new Thickness(8, 3, 8, 3),
+            Margin = new Thickness(0, 0, 6, 4)
+        };
+        snoozeBtn.Click += (_, _) => OpenSnoozeMenu(snoozeBtn, serial, key, appName, title, body);
+        actionsWrap.Children.Add(snoozeBtn);
 
         if (node["actions"] is JsonArray actArr)
         {
@@ -1247,7 +1391,7 @@ public sealed class MainWindow : Window
         var border = new Border
         {
             CornerRadius = new CornerRadius(10),
-            Background = category == "silent" ? BgSurface : BgCard,
+            Background = isSilentGroup ? BgSurface : BgCard,
             BorderBrush = BorderSubtle,
             BorderThickness = new Thickness(1),
             Padding = new Thickness(11, 9, 11, 9),
@@ -1255,50 +1399,173 @@ public sealed class MainWindow : Window
             Child = cardStack
         };
 
-        var targetPanel = category == "silent" ? _silentNotificationsPanel : _activeNotificationsPanel;
+        var targetPanel = isSilentGroup ? _silentNotificationsPanel : _activeNotificationsPanel;
         dismissBtn.Click += (_, _) =>
         {
             targetPanel.Children.Remove(border);
+            _snoozedNotificationsPanel.Children.Remove(border);
             _notificationCardsByKey.Remove(key);
+            MeldClientController.Instance.SendControl(serial, new { type = "notification_dismiss", key });
+            AppendHistoryNotificationEntry(appName, title, body);
+            UpdateNotificationSectionHeaders();
         };
 
         _notificationCardsByKey[key] = border;
         targetPanel.Children.Insert(0, border);
-        _emptyNotificationsHint.Visibility = Visibility.Collapsed;
+        if (isSilentGroup && _activeNotificationsPanel.Children.Count == 0)
+        {
+            _silentSectionExpander.IsExpanded = true;
+        }
 
         while (targetPanel.Children.Count > 45)
         {
             targetPanel.Children.RemoveAt(targetPanel.Children.Count - 1);
         }
+        UpdateNotificationSectionHeaders();
     }
 
-    // ==================== Tab 2: 存储 (Explorer Locations + StorageRing Donut + SquarifiedTreemap) ====================
+    private void OpenSnoozeMenu(FrameworkElement anchor, string serial, string key, string appName, string title, string body)
+    {
+        var menu = new ContextMenu();
+        foreach (var (caption, mins) in new[] { ("15 分钟后提醒", 15), ("1 小时后提醒", 60), ("3 小时后提醒", 180) })
+        {
+            int capturedMins = mins;
+            var item = new MenuItem { Header = caption };
+            item.Click += (_, _) => SnoozeNotification(serial, key, appName, title, body, TimeSpan.FromMinutes(capturedMins));
+            menu.Items.Add(item);
+        }
+        menu.PlacementTarget = anchor;
+        menu.Placement = PlacementMode.Bottom;
+        menu.IsOpen = true;
+    }
+
+    private void SnoozeNotification(string serial, string key, string appName, string title, string body, TimeSpan duration)
+    {
+        if (_notificationCardsByKey.TryGetValue(key, out var card))
+        {
+            _activeNotificationsPanel.Children.Remove(card);
+            _silentNotificationsPanel.Children.Remove(card);
+            _notificationCardsByKey.Remove(key);
+        }
+
+        MeldClientController.Instance.SendControl(serial, new
+        {
+            type = "notification_snooze",
+            key,
+            duration_ms = (ulong)duration.TotalMilliseconds
+        });
+
+        DateTime wakeTime = DateTime.Now.Add(duration);
+        var snoozeCard = new Border
+        {
+            CornerRadius = new CornerRadius(9),
+            Background = BgSurface,
+            BorderBrush = BorderSubtle,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(10, 7, 10, 7),
+            Margin = new Thickness(0, 0, 0, 6)
+        };
+        var dock = new DockPanel();
+        var wakeNowBtn = MakeMiniTagButton("立即恢复", "提前移回重要通知", () =>
+        {
+            _snoozedNotificationsPanel.Children.Remove(snoozeCard);
+            if (_notificationPayloadsByKey.TryGetValue(key, out var saved))
+            {
+                AddOrUpdateNotificationCard(serial, saved);
+            }
+            UpdateNotificationSectionHeaders();
+        });
+        wakeNowBtn.Height = 22;
+        DockPanel.SetDock(wakeNowBtn, Dock.Right);
+        dock.Children.Add(wakeNowBtn);
+
+        dock.Children.Add(new StackPanel
+        {
+            Children =
+            {
+                new TextBlock { Text = $"{appName} · 将于 {wakeTime:HH:mm} 提醒", FontSize = 10.5, Foreground = AccentBlue },
+                new TextBlock { Text = string.IsNullOrEmpty(title) ? body : title, FontSize = 11.5, Foreground = TextPrimary, TextTrimming = TextTrimming.CharacterEllipsis }
+            }
+        });
+        snoozeCard.Child = dock;
+        _snoozedNotificationsPanel.Children.Insert(0, snoozeCard);
+        _snoozedSectionExpander.IsExpanded = true;
+        UpdateNotificationSectionHeaders();
+
+        var wakeTimer = new DispatcherTimer { Interval = duration };
+        wakeTimer.Tick += (_, _) =>
+        {
+            wakeTimer.Stop();
+            if (_snoozedNotificationsPanel.Children.Contains(snoozeCard))
+            {
+                _snoozedNotificationsPanel.Children.Remove(snoozeCard);
+                if (_notificationPayloadsByKey.TryGetValue(key, out var saved))
+                {
+                    AddOrUpdateNotificationCard(serial, saved);
+                }
+                UpdateNotificationSectionHeaders();
+            }
+        };
+        wakeTimer.Start();
+    }
+
+    private void AppendHistoryNotificationEntry(string appName, string title, string body)
+    {
+        string summary = !string.IsNullOrWhiteSpace(title) && !string.IsNullOrWhiteSpace(body)
+            ? $"{title} — {body}"
+            : (!string.IsNullOrWhiteSpace(title) ? title : body);
+        if (string.IsNullOrWhiteSpace(summary)) return;
+
+        var row = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            Background = BgSurface,
+            BorderBrush = BorderSubtle,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(9, 6, 9, 6),
+            Margin = new Thickness(0, 0, 0, 5),
+            Child = new StackPanel
+            {
+                Children =
+                {
+                    new TextBlock { Text = $"{appName} · {DateTime.Now:HH:mm:ss}", FontSize = 10, Foreground = FluentTheme.TextMutedBrush },
+                    new TextBlock { Text = summary, FontSize = 11, Foreground = TextSecondary, TextTrimming = TextTrimming.CharacterEllipsis }
+                }
+            }
+        };
+        _historyNotificationsPanel.Children.Insert(0, row);
+        while (_historyNotificationsPanel.Children.Count > 30)
+        {
+            _historyNotificationsPanel.Children.RemoveAt(_historyNotificationsPanel.Children.Count - 1);
+        }
+    }
+
+    // ==================== Tab 2: 存储 (Mount Cards + Transfer Status + Dehydrate Cache + Interactive StorageRing -> StorageDrillDown) ====================
     private FrameworkElement BuildStorageTabPage()
     {
         var stack = new StackPanel();
 
-        // Multi-entry Explorer Mount Cards (Camera DCIM, Internal SD Card, Downloads)
         var mountsCard = CreateCard(new Thickness(12, 10, 12, 10));
         mountsCard.Margin = new Thickness(0, 0, 0, 10);
         var mStack = new StackPanel();
-        mStack.Children.Add(SectionTitle("📁 资源管理器原生云挂载"));
+        mStack.Children.Add(IconSectionTitle(FluentIconKind.Folder, "资源管理器原生云挂载"));
+        mStack.Children.Add(_transferStatusBar);
 
-        mStack.Children.Add(BuildMountLocationTile("📷 相册与相机 (DCIM)", "浏览手机原图照片与视频缩略图", "DCIM"));
-        mStack.Children.Add(BuildMountLocationTile("💾 内部存储 (SD Card)", "双向读写任意深度目录与文档", ""));
-        mStack.Children.Add(BuildMountLocationTile("📥 下载目录 (Download)", "电脑拖入与手机下载文件汇总", "Download"));
+        mStack.Children.Add(BuildMountLocationTile(FluentIconKind.Camera, "相册与相机 (DCIM)", "浏览手机原图照片与视频缩略图", "DCIM"));
+        mStack.Children.Add(BuildMountLocationTile(FluentIconKind.HardDrive, "内部存储 (SD Card)", "双向读写任意深度目录与文档", ""));
+        mStack.Children.Add(BuildMountLocationTile(FluentIconKind.Folder, "下载目录 (Download)", "电脑拖入与手机下载文件汇总", "Download"));
 
-        var refreshRow = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
-        refreshRow.Children.Add(MakePrimaryButton("📊 扫描存储环形图与大文件分布", () =>
+        var actionBtns = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+        actionBtns.Children.Add(MakePrimaryButton("扫描存储环形图与应用占用", () =>
         {
             if (string.IsNullOrEmpty(SelectedSerial)) return;
-            _storageVisualHost.Children.Clear();
-            _storageVisualHost.Children.Add(new TextBlock
+            _storageDynamicHost.Content = new TextBlock
             {
-                Text = "⏳ 正在高速扫描手机存储分类与大文件树...",
+                Text = "正在高速扫描手机存储分类、应用占用与大文件树...",
                 Foreground = TextSecondary,
                 FontSize = 12,
                 Margin = new Thickness(4, 12, 4, 12)
-            });
+            };
             MeldClientController.Instance.SendControl(SelectedSerial, new
             {
                 type = "storage_analyze_request",
@@ -1306,11 +1573,25 @@ public sealed class MainWindow : Window
                 root_path = "/storage/emulated/0"
             });
         }));
-        mStack.Children.Add(refreshRow);
+
+        var releaseCacheBtn = MakeSubtleButton("释放本地缓存", async () =>
+        {
+            if (string.IsNullOrEmpty(SelectedSerial)) return;
+            _cacheReleaseStatusText.Visibility = Visibility.Visible;
+            _cacheReleaseStatusText.Text = "正在释放未固定的本地云同步缓存...";
+            var (count, freed) = await MeldClientController.Instance.ReleaseLocalCloudCacheAsync(SelectedSerial);
+            _cacheReleaseStatusText.Text = count > 0
+                ? $"已释放 {count} 个缓存文件，腾出 {StorageDrillDownControl.FormatBytes((ulong)Math.Max(0, freed))} 本地磁盘空间"
+                : "当前本地缓存已处于精简占位符状态 (0 MB 可释放)";
+        });
+        actionBtns.Children.Add(releaseCacheBtn);
+
+        mStack.Children.Add(actionBtns);
+        mStack.Children.Add(_cacheReleaseStatusText);
         mountsCard.Child = mStack;
         stack.Children.Add(mountsCard);
 
-        stack.Children.Add(_storageVisualHost);
+        stack.Children.Add(_storageDynamicHost);
 
         return new ScrollViewer
         {
@@ -1320,13 +1601,18 @@ public sealed class MainWindow : Window
         };
     }
 
-    private Border BuildMountLocationTile(string title, string subtitle, string subFolder)
+    private Border BuildMountLocationTile(FluentIconKind icon, string title, string subtitle, string subFolder)
     {
         var dock = new DockPanel();
-        var openBtn = MakeMiniTagButton("打开 ↗", "在 Windows 资源管理器打开并刷新目录缓存", () => OpenMountedSubfolder(subFolder));
+        var openBtn = MakeMiniTagButton("打开", "在 Windows 资源管理器打开并刷新目录缓存", () => OpenMountedSubfolder(subFolder));
         openBtn.Background = BgElevated;
         DockPanel.SetDock(openBtn, Dock.Right);
         dock.Children.Add(openBtn);
+
+        var iconView = FluentTheme.Icon(icon, 15.0, AccentBlue);
+        iconView.Margin = new Thickness(0, 0, 9, 0);
+        DockPanel.SetDock(iconView, Dock.Left);
+        dock.Children.Add(iconView);
 
         dock.Children.Add(new StackPanel
         {
@@ -1366,11 +1652,43 @@ public sealed class MainWindow : Window
 
     private void RenderStorageAnalysis(JsonNode node)
     {
-        _storageVisualHost.Children.Clear();
+        _lastStorageAnalyzeNode = node;
         ulong total = node["total_bytes"]?.GetValue<ulong>() ?? 1;
         ulong free = node["free_bytes"]?.GetValue<ulong>() ?? 0;
         ulong used = total > free ? total - free : 0;
         double usedRatio = Math.Clamp((double)used / Math.Max(1UL, total), 0.0, 1.0);
+
+        var appItems = new List<StorageDrillDownControl.AppStorageItem>();
+        if (node["app_stats"] is JsonArray appArr)
+        {
+            foreach (var a in appArr)
+            {
+                string pkg = a?["package_name"]?.GetValue<string>() ?? "";
+                if (string.IsNullOrEmpty(pkg)) continue;
+                string lbl = ResolveFriendlyAppLabel(pkg, a?["label"]?.GetValue<string>());
+                ulong ab = a?["app_bytes"]?.GetValue<ulong>() ?? 0;
+                ulong db = a?["data_bytes"]?.GetValue<ulong>() ?? 0;
+                ulong cb = a?["cache_bytes"]?.GetValue<ulong>() ?? 0;
+                if (ab + db + cb > 0)
+                {
+                    appItems.Add(new StorageDrillDownControl.AppStorageItem(pkg, lbl, ab, db, cb));
+                }
+            }
+        }
+
+        var fileItems = new List<StorageDrillDownControl.FileStorageItem>();
+        if (node["largest_files"] is JsonArray fArr)
+        {
+            foreach (var f in fArr)
+            {
+                string fp = f?["path"]?.GetValue<string>() ?? "";
+                ulong fb = f?["bytes"]?.GetValue<ulong>() ?? 0;
+                if (!string.IsNullOrEmpty(fp) && fb > 0)
+                {
+                    fileItems.Add(new StorageDrillDownControl.FileStorageItem(fp, fb));
+                }
+            }
+        }
 
         var cats = new List<(string Name, ulong Bytes, Color Color)>();
         if (node["categories"] is JsonArray catArr)
@@ -1384,38 +1702,65 @@ public sealed class MainWindow : Window
                 cats.Add((cn, cb, StoragePalette[idx++ % StoragePalette.Length]));
             }
         }
+        if (appItems.Count > 0 && !cats.Any(c => c.Name.Contains("应用", StringComparison.Ordinal)))
+        {
+            ulong sumApps = (ulong)appItems.Sum(a => (decimal)a.TotalBytes);
+            if (sumApps > 0)
+            {
+                cats.Insert(0, ("应用与数据", sumApps, StoragePalette[1]));
+            }
+        }
         if (cats.Count == 0 && used > 0)
         {
             cats.Add(("已用空间", used, StoragePalette[0]));
         }
 
-        // 1. StorageRing Donut Chart Card
+        void OpenDrillDown(string catTitle, ulong catBytes)
+        {
+            var filteredFiles = FilterFilesForCategory(fileItems, catTitle);
+            _storageDynamicHost.Content = new StorageDrillDownControl(
+                SelectedSerial,
+                catTitle,
+                catBytes,
+                appItems,
+                filteredFiles.Count > 0 ? filteredFiles : fileItems,
+                onBack: () => { if (_lastStorageAnalyzeNode != null) RenderStorageAnalysis(_lastStorageAnalyzeNode); },
+                onRevealInExplorer: RevealRemotePathInExplorer,
+                onOpenApp: (pkg, lbl) => OpenAppInMeldWindow(pkg, lbl));
+        }
+
+        var overviewStack = new StackPanel();
         var ringCard = CreateCard(new Thickness(12));
         ringCard.Margin = new Thickness(0, 0, 0, 10);
         var ringStack = new StackPanel();
-        ringStack.Children.Add(SectionTitle("🍩 存储占用环形图 (StorageRing)"));
+        ringStack.Children.Add(IconSectionTitle(FluentIconKind.HardDrive, "存储占用环形图 (点击任意分类钻取矩形树图)"));
 
         var ringRow = new Grid { Margin = new Thickness(0, 4, 0, 6) };
         ringRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         ringRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        var donut = BuildStorageDonutChart(cats, total, usedRatio);
+        var donut = BuildInteractiveStorageDonutChart(cats, total, usedRatio, OpenDrillDown);
         Grid.SetColumn(donut, 0);
         ringRow.Children.Add(donut);
 
-        var legendStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) };
+        var legendStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) };
         legendStack.Children.Add(new TextBlock
         {
             Text = $"已用 {used / (1024.0 * 1024 * 1024):F1} / {total / (1024.0 * 1024 * 1024):F1} GB",
             FontSize = 12,
             FontWeight = FontWeights.Bold,
             Foreground = TextPrimary,
-            Margin = new Thickness(0, 0, 0, 6)
+            Margin = new Thickness(4, 0, 0, 6)
         });
+
         foreach (var c in cats.Take(6))
         {
-            var itemRow = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
-            itemRow.Children.Add(new Border
+            var captured = c;
+            var rowDock = new DockPanel();
+            var chev = FluentTheme.Icon(FluentIconKind.ChevronRight, 10.0, FluentTheme.TextMutedBrush);
+            DockPanel.SetDock(chev, Dock.Right);
+            rowDock.Children.Add(chev);
+            rowDock.Children.Add(new Border
             {
                 Width = 9,
                 Height = 9,
@@ -1424,116 +1769,71 @@ public sealed class MainWindow : Window
                 Margin = new Thickness(0, 0, 6, 0),
                 VerticalAlignment = VerticalAlignment.Center
             });
-            itemRow.Children.Add(new TextBlock
+            rowDock.Children.Add(new TextBlock
             {
-                Text = $"{c.Name} · {FormatBytes(c.Bytes)}",
+                Text = $"{c.Name} · {StorageDrillDownControl.FormatBytes(c.Bytes)}",
                 FontSize = 11,
-                Foreground = TextSecondary,
-                TextTrimming = TextTrimming.CharacterEllipsis
+                Foreground = TextPrimary,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center
             });
-            legendStack.Children.Add(itemRow);
+
+            var catBtn = new Button
+            {
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(5, 3, 5, 3),
+                Margin = new Thickness(0, 0, 0, 2),
+                ToolTip = $"点击钻取「{c.Name}」空间树图与明细",
+                Content = rowDock
+            };
+            catBtn.Click += (_, _) => OpenDrillDown(captured.Name, captured.Bytes);
+            legendStack.Children.Add(catBtn);
         }
+
         Grid.SetColumn(legendStack, 1);
         ringRow.Children.Add(legendStack);
         ringStack.Children.Add(ringRow);
+
+        var quickDrillRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
+        if (appItems.Count > 0)
+        {
+            ulong appSum = (ulong)appItems.Sum(a => (decimal)a.TotalBytes);
+            quickDrillRow.Children.Add(MakeSubtleButton($"应用占用明细 ({appItems.Count})", () => OpenDrillDown("应用与数据", appSum)));
+        }
+        if (fileItems.Count > 0)
+        {
+            ulong fileSum = (ulong)fileItems.Sum(f => (decimal)f.Bytes);
+            quickDrillRow.Children.Add(MakeSubtleButton($"大文件树图 ({fileItems.Count})", () => OpenDrillDown("大文件排行", fileSum)));
+        }
+        if (quickDrillRow.Children.Count > 0)
+        {
+            ringStack.Children.Add(quickDrillRow);
+        }
+
         ringCard.Child = ringStack;
-        _storageVisualHost.Children.Add(ringCard);
+        overviewStack.Children.Add(ringCard);
+        _storageDynamicHost.Content = overviewStack;
+    }
 
-        // 2. Squarified Treemap Visual Drill-Down Card
-        var treemapInputs = new List<TreemapInput>();
-        if (node["largest_files"] is JsonArray topFiles && topFiles.Count > 0)
+    private static IReadOnlyList<StorageDrillDownControl.FileStorageItem> FilterFilesForCategory(
+        IReadOnlyList<StorageDrillDownControl.FileStorageItem> allFiles,
+        string categoryName)
+    {
+        if (categoryName.Contains("视频", StringComparison.OrdinalIgnoreCase) || categoryName.Contains("Video", StringComparison.OrdinalIgnoreCase))
         {
-            int idx = 0;
-            foreach (var f in topFiles.Take(16))
-            {
-                string fp = f?["path"]?.GetValue<string>() ?? "";
-                ulong fb = f?["bytes"]?.GetValue<ulong>() ?? 0;
-                if (fb == 0) continue;
-                string name = Path.GetFileName(fp);
-                if (string.IsNullOrEmpty(name)) name = fp;
-                treemapInputs.Add(new TreemapInput(name, FormatBytes(fb), fb, StoragePalette[idx++ % StoragePalette.Length], fp));
-            }
+            return allFiles.Where(f => Path.GetExtension(f.RemotePath).ToLowerInvariant() is ".mp4" or ".mkv" or ".mov" or ".webm" or ".avi").ToList();
         }
-        else
+        if (categoryName.Contains("图片", StringComparison.OrdinalIgnoreCase) || categoryName.Contains("照片", StringComparison.OrdinalIgnoreCase) || categoryName.Contains("Image", StringComparison.OrdinalIgnoreCase))
         {
-            foreach (var c in cats)
-            {
-                treemapInputs.Add(new TreemapInput(c.Name, FormatBytes(c.Bytes), c.Bytes, c.Color));
-            }
+            return allFiles.Where(f => Path.GetExtension(f.RemotePath).ToLowerInvariant() is ".jpg" or ".jpeg" or ".png" or ".webp" or ".heic" or ".gif").ToList();
         }
-
-        if (treemapInputs.Count > 0)
+        if (categoryName.Contains("音频", StringComparison.OrdinalIgnoreCase) || categoryName.Contains("音乐", StringComparison.OrdinalIgnoreCase) || categoryName.Contains("Audio", StringComparison.OrdinalIgnoreCase))
         {
-            var mapCard = CreateCard(new Thickness(12));
-            var mapStack = new StackPanel();
-            mapStack.Children.Add(SectionTitle("空间矩形树图 (Squarified Treemap — 点击定位文件)"));
-
-            const double mapW = 300.0;
-            const double mapH = 192.0;
-            var canvas = new Canvas
-            {
-                Width = mapW,
-                Height = mapH,
-                ClipToBounds = true,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 4, 0, 6)
-            };
-
-            foreach (var cell in SquarifiedTreemap.Layout(treemapInputs, mapW, mapH))
-            {
-                if (cell.Bounds.Width < 3 || cell.Bounds.Height < 3) continue;
-                var tile = new Border
-                {
-                    Width = Math.Max(2, cell.Bounds.Width - 2),
-                    Height = Math.Max(2, cell.Bounds.Height - 2),
-                    CornerRadius = new CornerRadius(5),
-                    Background = new SolidColorBrush(Color.FromArgb(205, cell.Item.Color.R, cell.Item.Color.G, cell.Item.Color.B)),
-                    BorderBrush = new SolidColorBrush(Color.FromArgb(75, 255, 255, 255)),
-                    BorderThickness = new Thickness(1),
-                    Padding = new Thickness(4, 3, 4, 3),
-                    ClipToBounds = true,
-                    Cursor = !string.IsNullOrEmpty(cell.Item.TagPath) ? Cursors.Hand : Cursors.Arrow,
-                    ToolTip = $"{cell.Item.Label}\n{cell.Item.Subtitle}\n{cell.Item.TagPath}"
-                };
-
-                if (cell.Bounds.Width >= 42 && cell.Bounds.Height >= 24)
-                {
-                    var lblStack = new StackPanel();
-                    lblStack.Children.Add(new TextBlock
-                    {
-                        Text = cell.Item.Label,
-                        FontSize = 10.5,
-                        FontWeight = FontWeights.SemiBold,
-                        Foreground = Brushes.White,
-                        TextTrimming = TextTrimming.CharacterEllipsis
-                    });
-                    if (cell.Bounds.Height >= 38)
-                    {
-                        lblStack.Children.Add(new TextBlock
-                        {
-                            Text = cell.Item.Subtitle,
-                            FontSize = 9.5,
-                            Foreground = new SolidColorBrush(Color.FromArgb(210, 255, 255, 255))
-                        });
-                    }
-                    tile.Child = lblStack;
-                }
-
-                string? remoteFilePath = cell.Item.TagPath;
-                if (!string.IsNullOrEmpty(remoteFilePath))
-                {
-                    tile.MouseLeftButtonDown += (_, _) => RevealRemotePathInExplorer(remoteFilePath);
-                }
-
-                Canvas.SetLeft(tile, cell.Bounds.X + 1);
-                Canvas.SetTop(tile, cell.Bounds.Y + 1);
-                canvas.Children.Add(tile);
-            }
-
-            mapStack.Children.Add(canvas);
-            mapCard.Child = mapStack;
-            _storageVisualHost.Children.Add(mapCard);
+            return allFiles.Where(f => Path.GetExtension(f.RemotePath).ToLowerInvariant() is ".mp3" or ".flac" or ".m4a" or ".wav" or ".ogg").ToList();
         }
+        return allFiles;
     }
 
     private void RevealRemotePathInExplorer(string remotePath)
@@ -1560,16 +1860,18 @@ public sealed class MainWindow : Window
         OpenMountedExplorerFolder();
     }
 
-    private static Grid BuildStorageDonutChart(List<(string Name, ulong Bytes, Color Color)> categories, ulong totalBytes, double usedRatio)
+    private static Grid BuildInteractiveStorageDonutChart(
+        List<(string Name, ulong Bytes, Color Color)> categories,
+        ulong totalBytes,
+        double usedRatio,
+        Action<string, ulong> onCategoryClick)
     {
-        const double size = 118.0;
-        const double stroke = 14.0;
+        const double size = 116.0;
+        const double stroke = 15.0;
         const double radius = (size - stroke) / 2.0;
         Point center = new(size / 2.0, size / 2.0);
 
         var grid = new Grid { Width = size, Height = size };
-
-        // Background track ring
         grid.Children.Add(new System.Windows.Shapes.Ellipse
         {
             Width = size,
@@ -1583,8 +1885,13 @@ public sealed class MainWindow : Window
         foreach (var seg in categories)
         {
             double sweep = Math.Clamp(seg.Bytes / safeTotal * 360.0, 0.0, 359.5);
-            if (sweep < 1.5) continue;
-            grid.Children.Add(CreateArcPath(center, radius, startDeg, sweep - 0.8, stroke, seg.Color));
+            if (sweep < 2.0) continue;
+            var arc = CreateArcPath(center, radius, startDeg, sweep - 1.0, stroke, seg.Color);
+            arc.Cursor = Cursors.Hand;
+            arc.ToolTip = $"{seg.Name} · {StorageDrillDownControl.FormatBytes(seg.Bytes)} (点击钻取明细)";
+            var captured = seg;
+            arc.MouseLeftButtonDown += (_, _) => onCategoryClick(captured.Name, captured.Bytes);
+            grid.Children.Add(arc);
             startDeg += sweep;
         }
 
@@ -1592,6 +1899,7 @@ public sealed class MainWindow : Window
         {
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false,
             Children =
             {
                 new TextBlock
@@ -1645,23 +1953,16 @@ public sealed class MainWindow : Window
         };
     }
 
-    private static string FormatBytes(ulong bytes)
-    {
-        if (bytes >= 1024UL * 1024 * 1024) return $"{bytes / (1024.0 * 1024 * 1024):F1} GB";
-        if (bytes >= 1024UL * 1024) return $"{bytes / (1024.0 * 1024):F1} MB";
-        return $"{bytes / 1024.0:F0} KB";
-    }
-
     // ==================== Tab 3: 设备 (DeviceCard + Scannable Wireless ADB QR + ConnectCode) ====================
     private FrameworkElement BuildDevicesTabPage()
     {
         var stack = new StackPanel();
 
         var headerRow = new DockPanel { Margin = new Thickness(2, 0, 2, 6) };
-        var refreshBtn = MakeMiniTagButton("🔄 扫描 USB / 无线设备", "扫描 ADB 已连接的设备", () => RefreshDevices(false));
+        var refreshBtn = MakeMiniTagButton("扫描设备", "扫描 ADB 已连接的设备", () => RefreshDevices(false));
         DockPanel.SetDock(refreshBtn, Dock.Right);
         headerRow.Children.Add(refreshBtn);
-        headerRow.Children.Add(SectionTitle("📱 已发现与已连接设备"));
+        headerRow.Children.Add(IconSectionTitle(FluentIconKind.Phone, "已发现与已连接设备"));
         stack.Children.Add(headerRow);
 
         stack.Children.Add(_deviceCardsPanel);
@@ -1670,7 +1971,7 @@ public sealed class MainWindow : Window
         var wifiCard = CreateCard(new Thickness(12));
         wifiCard.Margin = new Thickness(0, 4, 0, 10);
         var wifiStack = new StackPanel();
-        wifiStack.Children.Add(SectionTitle("📡 无线调试扫码与配对 (WifiConnectionCard)"));
+        wifiStack.Children.Add(IconSectionTitle(FluentIconKind.Bolt, "无线调试扫码与 6 位码配对"));
         wifiStack.Children.Add(new TextBlock
         {
             Text = "手机打开「开发者选项 -> 无线调试 -> 使用二维码配对设备」扫描下方二维码，或输入 6 位配对码：",
@@ -1696,7 +1997,7 @@ public sealed class MainWindow : Window
 
         var qrInfoStack = new StackPanel { Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
         qrInfoStack.Children.Add(_wifiQrPayloadLabel);
-        var regenQrBtn = MakeSubtleButton("🔄 刷新配对二维码", RefreshWirelessQrAndConnectCode);
+        var regenQrBtn = MakeSubtleButton("刷新配对二维码", RefreshWirelessQrAndConnectCode);
         regenQrBtn.Margin = new Thickness(0, 6, 0, 0);
         qrInfoStack.Children.Add(regenQrBtn);
         Grid.SetColumn(qrInfoStack, 1);
@@ -1716,7 +2017,7 @@ public sealed class MainWindow : Window
         pairGrid.Children.Add(pairCodeBox);
         wifiStack.Children.Add(pairGrid);
 
-        wifiStack.Children.Add(MakePrimaryButton("🔗 执行 6 位码无线配对", () =>
+        wifiStack.Children.Add(MakePrimaryButton("执行 6 位码无线配对", () =>
         {
             var res = MeldClientController.Instance.PairWirelessAdb(pairIpBox.Text.Trim(), pairCodeBox.Text.Trim());
             MeldClientController.Instance.Log($"无线配对结果: {res}");
@@ -1728,10 +2029,10 @@ public sealed class MainWindow : Window
         // RemoteConnectionCard (12-char ConnectCode + LAN/Tailscale TCP P2P)
         var remoteCard = CreateCard(new Thickness(12));
         var remStack = new StackPanel();
-        remStack.Children.Add(SectionTitle("🌍 远程连接码与 P2P 直连 (RemoteConnectionCard)"));
+        remStack.Children.Add(IconSectionTitle(FluentIconKind.Globe, "远程连接码与 P2P 直连"));
 
         var codeDock = new DockPanel { Margin = new Thickness(0, 2, 0, 8) };
-        var copyCodeBtn = MakeMiniTagButton("📋 复制连接码", "复制 12 位本机校验连接码", () =>
+        var copyCodeBtn = MakeMiniTagButton("复制连接码", "复制 12 位本机校验连接码", () =>
         {
             try
             {
@@ -1748,7 +2049,7 @@ public sealed class MainWindow : Window
         var remoteBox = MakeStyledTextBox("100.64.0.2:27185");
         remoteBox.Margin = new Thickness(0, 0, 0, 6);
         remStack.Children.Add(remoteBox);
-        remStack.Children.Add(MakePrimaryButton("⚡ 建立局域网 / Tailscale 点对点直连", () =>
+        remStack.Children.Add(MakePrimaryButton("建立局域网 / Tailscale 点对点直连", () =>
         {
             string ep = remoteBox.Text.Trim();
             var res = MeldClientController.Instance.ConnectWirelessOrP2p(ep, ep);
@@ -1830,7 +2131,7 @@ public sealed class MainWindow : Window
             renameBox.Width = 145;
             renameBox.Visibility = Visibility.Collapsed;
 
-            var editBtn = MakeIconPillButton("✏", "自定义设备备注名称", () =>
+            var editBtn = MakeVectorPillButton(FluentIconKind.Edit, "自定义设备备注名称", () =>
             {
                 if (renameBox.Visibility != Visibility.Visible)
                 {
@@ -1846,7 +2147,9 @@ public sealed class MainWindow : Window
                     RefreshDevices(false);
                 }
             });
-            editBtn.Margin = new Thickness(4, 0, 0, 0);
+            editBtn.Width = 26;
+            editBtn.Height = 24;
+            editBtn.Margin = new Thickness(5, 0, 0, 0);
 
             renameBox.KeyDown += (_, ke) =>
             {
@@ -1933,14 +2236,14 @@ public sealed class MainWindow : Window
             {
                 Children =
                 {
-                    new TextBlock { Text = "🔌 尚未检测到已连接手机", FontSize = 13, FontWeight = FontWeights.Bold, Foreground = TextPrimary },
+                    IconSectionTitle(FluentIconKind.Phone, "尚未检测到已连接手机"),
                     new TextBlock
                     {
                         Text = "1. 在手机「设置 -> 关于手机」连续点击版本号 7 次开启开发者选项\n2. 开启「USB 调试」（小米机型请同时开启「USB 调试(安全设置)」）\n3. 插入数据线并在手机弹窗点击允许调试",
                         FontSize = 11.5,
                         Foreground = TextSecondary,
                         TextWrapping = TextWrapping.Wrap,
-                        Margin = new Thickness(0, 6, 0, 0)
+                        Margin = new Thickness(0, 2, 0, 0)
                     }
                 }
             };
@@ -1958,10 +2261,9 @@ public sealed class MainWindow : Window
         var winCard = CreateCard(new Thickness(12));
         winCard.Margin = new Thickness(0, 0, 0, 9);
         var winStack = new StackPanel();
-        winStack.Children.Add(SectionTitle("融合多窗与触控输入"));
+        winStack.Children.Add(IconSectionTitle(FluentIconKind.WindowFusion, "融合多窗与触控输入"));
 
-        var fusionCheck = MakeSettingCheckBox("融合多窗模式 (点击应用独立成窗运行)", prefs.FusionModeEnabled, v => prefs.FusionModeEnabled = v);
-        winStack.Children.Add(fusionCheck);
+        winStack.Children.Add(MakeSettingCheckBox("融合多窗模式 (点击应用独立成窗运行)", prefs.FusionModeEnabled, v => prefs.FusionModeEnabled = v));
 
         winStack.Children.Add(new TextBlock { Text = "兼容分辨率默认策略 (固定 392dp 手机原生密度)：", FontSize = 11.5, Foreground = TextSecondary, Margin = new Thickness(0, 6, 0, 3) });
         var compatCombo = new ComboBox { Margin = new Thickness(0, 0, 0, 6) };
@@ -1979,8 +2281,8 @@ public sealed class MainWindow : Window
         winStack.Children.Add(compatCombo);
 
         winStack.Children.Add(new TextBlock { Text = "镜像画面鼠标右键行为：", FontSize = 11.5, Foreground = TextSecondary, Margin = new Thickness(0, 2, 0, 3) });
-        var rcCombo = new ComboBox();
-        rcCombo.Items.Add(new ComboBoxItem { Tag = 0, Content = "600ms 长按唤出菜单 (AndroMeld 默认)" });
+        var rcCombo = new ComboBox { Margin = new Thickness(0, 0, 0, 6) };
+        rcCombo.Items.Add(new ComboBoxItem { Tag = 0, Content = "600ms 原生长按菜单 (默认)" });
         rcCombo.Items.Add(new ComboBoxItem { Tag = 1, Content = "Android 返回键 (KEYCODE_BACK)" });
         rcCombo.SelectedIndex = prefs.RightClickMode == 1 ? 1 : 0;
         rcCombo.SelectionChanged += (_, _) =>
@@ -1991,6 +2293,12 @@ public sealed class MainWindow : Window
             }
         };
         winStack.Children.Add(rcCombo);
+
+        winStack.Children.Add(MakeSubtleButton("自定义系统导航快捷键...", () =>
+        {
+            var dlg = new NavigationShortcutsWindow { Owner = this };
+            dlg.ShowDialog();
+        }));
         winCard.Child = winStack;
         stack.Children.Add(winCard);
 
@@ -1998,9 +2306,10 @@ public sealed class MainWindow : Window
         var callCard = CreateCard(new Thickness(12));
         callCard.Margin = new Thickness(0, 0, 0, 9);
         var callStack = new StackPanel();
-        callStack.Children.Add(SectionTitle("📞 16kHz 零蓝牙通话 · 音频与连续互通"));
+        callStack.Children.Add(IconSectionTitle(FluentIconKind.Call, "16kHz 零蓝牙通话 · 音频与连续互通"));
 
         callStack.Children.Add(MakeSettingCheckBox("在电脑接打电话 (灵动岛弹窗 + 16kHz 双向语音)", prefs.PhoneCallsEnabled, v => prefs.PhoneCallsEnabled = v));
+        callStack.Children.Add(MakeSettingCheckBox("自动同步双端剪贴板 (文字 + 图片像素哈希防回环)", prefs.ClipboardAutoSync, v => prefs.ClipboardAutoSync = v));
         callStack.Children.Add(MakeSettingCheckBox("手机插入耳机时自动礼让系统音频", prefs.AudioHeadphoneYield, v =>
         {
             prefs.AudioHeadphoneYield = v;
@@ -2013,13 +2322,13 @@ public sealed class MainWindow : Window
         callStack.Children.Add(MakeSettingCheckBox("忽略 Windows 系统隐藏文件 (desktop.ini / Thumbs.db)", prefs.IgnoreSystemFiles, v => prefs.IgnoreSystemFiles = v));
 
         var callQuickRow = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
-        callQuickRow.Children.Add(MakeSubtleButton("📂 通话录音目录", () =>
+        callQuickRow.Children.Add(MakeSubtleButton("通话录音目录", () =>
         {
             string dir = MeldClientController.Instance.DirectCalls.RecordingsDirectory;
             Directory.CreateDirectory(dir);
             Process.Start(new ProcessStartInfo("explorer.exe", dir) { UseShellExecute = true });
         }));
-        callQuickRow.Children.Add(MakeSubtleButton("🎧 可选蓝牙 HFP", async () =>
+        callQuickRow.Children.Add(MakeSubtleButton("可选蓝牙 HFP", async () =>
         {
             var (_, msg) = await MeldClientController.Instance.CallAudio.ConnectBluetoothHandsFreeAsync();
             MeldClientController.Instance.Log(msg);
@@ -2032,18 +2341,23 @@ public sealed class MainWindow : Window
         var toolsCard = CreateCard(new Thickness(12));
         toolsCard.Margin = new Thickness(0, 0, 0, 9);
         var tStack = new StackPanel();
-        tStack.Children.Add(SectionTitle("📷 摄像头 · Win+D 桌面小组件 · APK 安装器"));
+        tStack.Children.Add(IconSectionTitle(FluentIconKind.Camera, "摄像头 · Win+D 桌面小组件 · APK 批量安装"));
 
         var toolBtns = new WrapPanel();
         toolBtns.Children.Add(MakePrimaryButton("后置高清镜头", () => OpenLiveCameraMonitor(false)));
         toolBtns.Children.Add(MakeSubtleButton("前置镜头", () => OpenLiveCameraMonitor(true)));
-        toolBtns.Children.Add(MakeSubtleButton("检查 APK/XAPK...", () =>
+        toolBtns.Children.Add(MakeSubtleButton("安装 APK/XAPK (支持多选)...", () =>
         {
             var dlg = new Microsoft.Win32.OpenFileDialog
             {
+                Multiselect = true,
                 Filter = "Android Packages (*.apk;*.apks;*.apkm;*.xapk)|*.apk;*.apks;*.apkm;*.xapk|All Files (*.*)|*.*"
             };
-            if (dlg.ShowDialog() == true) PackageWindow.Open(dlg.FileName, SelectedSerial);
+            if (dlg.ShowDialog() == true && dlg.FileNames.Length > 0)
+            {
+                if (dlg.FileNames.Length > 1) PackageBatchWindow.Open(dlg.FileNames, SelectedSerial);
+                else PackageWindow.Open(dlg.FileNames[0], SelectedSerial);
+            }
         }));
         toolBtns.Children.Add(MakeSubtleButton("拉取桌面小组件", () =>
         {
@@ -2056,7 +2370,7 @@ public sealed class MainWindow : Window
         tStack.Children.Add(_widgetsWrapPanel);
 
         var webRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
-        webRow.Children.Add(MakeSubtleButton("🌐 启动 Web 桌面网关", () =>
+        webRow.Children.Add(MakeSubtleButton("启动 Web 桌面网关", () =>
         {
             var res = MeldClientController.Instance.StartWebDesktop(27184);
             if (res?["ok"]?.GetValue<bool>() == true)
@@ -2065,7 +2379,7 @@ public sealed class MainWindow : Window
                 _webHostStatusText.Text = $"http://127.0.0.1:27184  |  授权码: {code}";
             }
         }));
-        webRow.Children.Add(MakeSubtleButton("⏹ 停止网关", () =>
+        webRow.Children.Add(MakeSubtleButton("停止网关", () =>
         {
             MeldClientController.Instance.StopWebDesktop();
             _webHostStatusText.Text = "Web 桌面网关已停止";
@@ -2078,12 +2392,12 @@ public sealed class MainWindow : Window
         // 4. Android Use MCP Config & Diagnostics Log
         var mcpCard = CreateCard(new Thickness(12));
         var mcpStack = new StackPanel();
-        mcpStack.Children.Add(SectionTitle("Android Use — AI 控机 MCP Server"));
+        mcpStack.Children.Add(IconSectionTitle(FluentIconKind.BotMcp, "Android Use — AI 控机 MCP Server"));
         _mcpConfigBox.Background = BgCanvas;
         _mcpConfigBox.Foreground = TextSecondary;
         _mcpConfigBox.BorderBrush = BorderSubtle;
         mcpStack.Children.Add(_mcpConfigBox);
-        var copyMcpBtn = MakePrimaryButton("📋 一键复制 MCP 配置 JSON", () =>
+        var copyMcpBtn = MakePrimaryButton("一键复制 MCP 配置 JSON", () =>
         {
             try
             {
@@ -2252,7 +2566,13 @@ public sealed class MainWindow : Window
         OpenAppInMeldWindowForDevice(serial, packageName, label, appIcon, forceNewSlot);
     }
 
-    public void OpenAppInMeldWindowForDevice(string serial, string packageName, string label, ImageSource? appIcon = null, bool forceNewSlot = false)
+    public void OpenAppInMeldWindowForDevice(
+        string serial,
+        string packageName,
+        string label,
+        ImageSource? appIcon = null,
+        bool forceNewSlot = false,
+        Window? placeBesideWindow = null)
     {
         if (string.IsNullOrEmpty(serial) || string.IsNullOrEmpty(packageName)) return;
         string resolvedLabel = ResolveFriendlyAppLabel(packageName, label);
@@ -2265,7 +2585,8 @@ public sealed class MainWindow : Window
             title: $"{resolvedLabel} — {devName}",
             packageName: packageName,
             appIcon: resolvedIcon,
-            autoRequestOpenOnLoaded: true);
+            autoRequestOpenOnLoaded: true,
+            placeBesideWindow: placeBesideWindow);
         win.Show();
     }
 
@@ -2389,7 +2710,16 @@ public sealed class MainWindow : Window
                     {
                         _activeNotificationsPanel.Children.Remove(card);
                         _silentNotificationsPanel.Children.Remove(card);
+                        _snoozedNotificationsPanel.Children.Remove(card);
                         _notificationCardsByKey.Remove(key);
+                        if (_notificationPayloadsByKey.TryGetValue(key, out var saved))
+                        {
+                            AppendHistoryNotificationEntry(
+                                saved["app_name"]?.GetValue<string>() ?? "Android",
+                                saved["title"]?.GetValue<string>() ?? "",
+                                saved["body"]?.GetValue<string>() ?? "");
+                        }
+                        UpdateNotificationSectionHeaders();
                     }
                     break;
                 }
@@ -2404,7 +2734,7 @@ public sealed class MainWindow : Window
                     bool? supported = node["is_audio_supported"]?.GetValue<bool>();
                     bool holding = node["holding"]?.GetValue<bool>() ?? false;
                     if (holding && state == "active") state = "holding";
-                    EnsureCallOverlay().UpdateCallState(serial, state, num, cname, muted, route, onHost, supported);
+                    EnsureCallOverlay().UpdateCallState(serial, state, num, cname, muted, route, onHost, supported, _latestCallNotificationAvatar);
                     break;
                 }
                 case "storage_analyze_response":
@@ -2423,7 +2753,7 @@ public sealed class MainWindow : Window
                             string label = p?["label"]?.GetValue<string>() ?? prov;
                             int mw = p?["min_width_dp"]?.GetValue<int>() ?? 240;
                             int mh = p?["min_height_dp"]?.GetValue<int>() ?? 140;
-                            _widgetsWrapPanel.Children.Add(MakeSubtleButton($"➕ {label}", () =>
+                            _widgetsWrapPanel.Children.Add(MakeSubtleButton($"+ {label}", () =>
                             {
                                 MeldClientController.Instance.SendControl(serial, new
                                 {
@@ -2441,7 +2771,7 @@ public sealed class MainWindow : Window
         });
     }
 
-    // ==================== Package Drag-Drop & Clipboard Hook ====================
+    // ==================== Multi-APK Drag-Drop & Clipboard Hook ====================
     private void OnWindowPreviewDragOver(object sender, DragEventArgs e)
     {
         bool hasPkg = false;
@@ -2464,10 +2794,16 @@ public sealed class MainWindow : Window
         if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
         if (e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
         {
-            var pkgFile = files.FirstOrDefault(f => Path.GetExtension(f).ToLowerInvariant() is ".apk" or ".apks" or ".apkm" or ".xapk");
-            if (!string.IsNullOrEmpty(pkgFile))
+            var pkgFiles = files
+                .Where(f => Path.GetExtension(f).ToLowerInvariant() is ".apk" or ".apks" or ".apkm" or ".xapk")
+                .ToArray();
+            if (pkgFiles.Length > 1)
             {
-                PackageWindow.Open(pkgFile, SelectedSerial);
+                PackageBatchWindow.Open(pkgFiles, SelectedSerial);
+            }
+            else if (pkgFiles.Length == 1)
+            {
+                PackageWindow.Open(pkgFiles[0], SelectedSerial);
             }
         }
     }
@@ -2483,7 +2819,6 @@ public sealed class MainWindow : Window
         IntPtr hwnd = new WindowInteropHelper(this).Handle;
         NativeMethods.om_window_apply_fluent_chrome(hwnd, 1);
 
-        // Disable maximize box to preserve compact utility panel geometry
         long style = NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_STYLE).ToInt64();
         style &= ~NativeMethods.WS_MAXIMIZEBOX;
         NativeMethods.SetWindowLongPtr(hwnd, NativeMethods.GWL_STYLE, new IntPtr(style));
@@ -2515,7 +2850,7 @@ public sealed class MainWindow : Window
         }
     }
 
-    // ==================== Compact UI Component Factories ====================
+    // ==================== Compact Pure-Vector UI Component Factories ====================
     private static string MiddleEllipsize(string s, int maxChars)
     {
         if (string.IsNullOrEmpty(s) || s.Length <= maxChars) return s;
@@ -2532,14 +2867,26 @@ public sealed class MainWindow : Window
         Padding = padding
     };
 
-    private static TextBlock SectionTitle(string text) => new()
+    private static StackPanel IconSectionTitle(FluentIconKind icon, string text)
     {
-        Text = text,
-        FontSize = 13,
-        FontWeight = FontWeights.Bold,
-        Foreground = TextPrimary,
-        Margin = new Thickness(0, 0, 0, 6)
-    };
+        var row = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Margin = new Thickness(0, 0, 0, 6)
+        };
+        var ic = FluentTheme.Icon(icon, 13.5, AccentBlue);
+        ic.Margin = new Thickness(0, 0, 6, 0);
+        row.Children.Add(ic);
+        row.Children.Add(new TextBlock
+        {
+            Text = text,
+            FontSize = 13,
+            FontWeight = FontWeights.Bold,
+            Foreground = TextPrimary,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        return row;
+    }
 
     private static TextBox MakeStyledTextBox(string initialText) => new()
     {
@@ -2592,21 +2939,6 @@ public sealed class MainWindow : Window
             Padding = new Thickness(0),
             Content = FluentTheme.Icon(icon, 13.5, TextPrimary),
             ToolTip = tooltip
-        };
-        b.Click += (_, _) => onClick();
-        return b;
-    }
-
-    private static Button MakeIconPillButton(string icon, string tooltip, Action onClick)
-    {
-        var b = new Button
-        {
-            Content = icon,
-            ToolTip = tooltip,
-            Foreground = TextPrimary,
-            FontSize = 12,
-            Padding = new Thickness(8, 4, 8, 4),
-            Margin = new Thickness(3, 0, 0, 0)
         };
         b.Click += (_, _) => onClick();
         return b;

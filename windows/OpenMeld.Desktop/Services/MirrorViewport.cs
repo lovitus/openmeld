@@ -3,7 +3,6 @@ using OpenMeld.Desktop.Interop;
 namespace OpenMeld.Desktop.Services;
 
 /// <summary>
-/// Verbatim port of AndroMeld.Core.Mirror.MirrorViewport (AndroMeld 2.1.1-3).
 /// Computes adaptive VirtualDisplay dimensions and densityDpi for Fusion windows
 /// as well as pinned-density Compatibility Resolution viewports.
 /// </summary>
@@ -71,7 +70,7 @@ public readonly record struct MirrorViewport(int Width, int Height, int DensityD
 }
 
 /// <summary>
-/// Verbatim port of PhoneScreenWindow sizing & WM_SIZING aspect-ratio lock math (AndroMeld 2.1.1-3).
+/// PhoneScreenWindow sizing &amp; WM_SIZING aspect-ratio lock math.
 /// </summary>
 public static class PhoneScreenSizing
 {
@@ -219,7 +218,6 @@ public enum FusionLaunchEvent
 public readonly record struct FusionLaunchTarget(int DisplayId, string PackageName, int UserId);
 
 /// <summary>
-/// Verbatim port of AndroMeld.Core.Mirror.FusionLaunchRecovery:
 /// Automatically relaunches an app once if its VirtualDisplay task drops back to Home/Empty within 4 seconds.
 /// </summary>
 public sealed class FusionLaunchRecovery
