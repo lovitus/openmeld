@@ -1450,6 +1450,7 @@ public final class DisplaySessionManager {
         private final AtomicBoolean running = new AtomicBoolean(false);
         private volatile MediaCodec encoder;
         private Surface encoderSurface;
+        private volatile int activeTierIndex = 0;
         private HandlerThread callbackThread;
         private Handler callbackHandler;
         private VirtualDisplay virtualDisplay;
@@ -1503,50 +1504,31 @@ public final class DisplaySessionManager {
         }
 
         /**
-         * Resolves the lowest-latency zero-B-frame AVC profile (`AVCProfileConstrainedBaseline` -> `AVCProfileBaseline`)
-         * and matching level supported by the target `MediaCodec` so desktop `CMSH264DecoderMFT` decodes
-         * every frame with `max_num_reorder_frames = 0` (zero DPB reorder delay!).
+         * Applies Constrained Baseline / Baseline profile WITHOUT inflating `KEY_LEVEL` to `AVCLevel42`
+         * so multi-window hardware VPU macroblock/s quotas are sized strictly to `(encW, encH, encFps)`
+         * (`MirrorServerMain.B()` multi-display compatibility).
          */
-        private static void applyZeroReorderAvcProfileIfSupported(
-                MediaCodec codec,
-                MediaFormat fmt,
-                int encW,
-                int encH,
-                int encFps) {
+        private static void applyZeroReorderAvcProfileIfSupported(MediaCodec codec, MediaFormat fmt) {
             try {
                 MediaCodecInfo.CodecCapabilities caps =
                         codec.getCodecInfo().getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC);
                 if (caps == null || caps.profileLevels == null || caps.profileLevels.length == 0) {
                     return;
                 }
-                int chosenProfile = 0;
-                int maxLevelForConstrained = 0;
-                int maxLevelForBaseline = 0;
+                boolean hasConstrained = false;
+                boolean hasBaseline = false;
                 for (MediaCodecInfo.CodecProfileLevel pl : caps.profileLevels) {
                     if (pl == null) continue;
                     if (pl.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline) {
-                        maxLevelForConstrained = Math.max(maxLevelForConstrained, pl.level);
+                        hasConstrained = true;
                     } else if (pl.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline) {
-                        maxLevelForBaseline = Math.max(maxLevelForBaseline, pl.level);
+                        hasBaseline = true;
                     }
                 }
-                int chosenLevel = 0;
-                if (maxLevelForConstrained > 0) {
-                    chosenProfile = MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline;
-                    chosenLevel = maxLevelForConstrained;
-                } else if (maxLevelForBaseline > 0) {
-                    chosenProfile = MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline;
-                    chosenLevel = maxLevelForBaseline;
-                }
-                if (chosenProfile != 0 && chosenLevel != 0) {
-                    // Cap level at AVCLevel51 (0x8000) for <= 2400p60 so hardware VPU doesn't over-reserve DPB memory
-                    int desiredCap = (Math.max(encW, encH) > 1920 || encFps > 60)
-                            ? MediaCodecInfo.CodecProfileLevel.AVCLevel51
-                            : MediaCodecInfo.CodecProfileLevel.AVCLevel42;
-                    int finalLevel = Math.min(chosenLevel, desiredCap);
-                    if (finalLevel <= 0) finalLevel = chosenLevel;
-                    fmt.setInteger(MediaFormat.KEY_PROFILE, chosenProfile);
-                    fmt.setInteger(MediaFormat.KEY_LEVEL, finalLevel);
+                if (hasConstrained) {
+                    fmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline);
+                } else if (hasBaseline) {
+                    fmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
                 }
             } catch (Throwable ignored) {
             }
@@ -1575,11 +1557,12 @@ public final class DisplaySessionManager {
 
         private Surface tryStartSingleEncoderAttempt(
                 final WireProtocol.Writer writer,
+                final int tierIndex,
                 final int encW,
                 final int encH,
                 final int encFps,
                 final int encBitrate,
-                final boolean enableLowLatencyExtensions,
+                final boolean enableLowLatencyKey,
                 final boolean enforceBaselineProfile,
                 final String explicitCodecName) throws Exception {
             final MediaCodec codec = (explicitCodecName != null && !explicitCodecName.isEmpty())
@@ -1592,30 +1575,20 @@ public final class DisplaySessionManager {
             fmt.setInteger(MediaFormat.KEY_FRAME_RATE, encFps);
             fmt.setFloat("max-fps-to-encoder", (float) encFps);
             fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10);
-            // Enforce ZERO B-frames & realtime priority across all encoder tiers!
+            // Enforce ZERO B-frames & realtime priority across all encoder tiers (`MirrorServerMain.B()` parity),
+            // WITHOUT setting inflated KEY_LEVEL / KEY_OPERATING_RATE / vendor single-session VPU locks!
             fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
             fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
-            fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, encFps);
             // 25ms static settle flush: ensures the final settled UI frame after a button click
             // exits GraphicBufferSource/MediaCodec immediately instead of stranding in the VPU!
             fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 25_000L);
             fmt.setInteger("prepend-sps-pps-to-idr-frames", 1);
 
             if (enforceBaselineProfile) {
-                applyZeroReorderAvcProfileIfSupported(codec, fmt, encW, encH, encFps);
+                applyZeroReorderAvcProfileIfSupported(codec, fmt);
             }
-            if (enableLowLatencyExtensions) {
-                if (Build.VERSION.SDK_INT >= 30) {
-                    fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
-                }
-                if (explicitCodecName == null) {
-                    // Vendor hardware zero-frame-delay extensions (Qualcomm C2, MediaTek/RTC, HiSilicon, Exynos)
-                    fmt.setInteger("vendor.qti-ext-enc-low-latency.enable", 1);
-                    fmt.setInteger("vendor.rtc-ext-enc-low-latency.enable", 1);
-                    fmt.setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1);
-                    fmt.setInteger("vendor.hisi-ext-low-latency-video-enc.video-scene-for-low-latency-req", 1);
-                    fmt.setInteger("vendor.sec-ext-enc-low-latency.enable", 1);
-                }
+            if (enableLowLatencyKey && Build.VERSION.SDK_INT >= 30) {
+                fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
             }
 
             Surface surf = null;
@@ -1677,7 +1650,17 @@ public final class DisplaySessionManager {
                     }
 
                     @Override
-                    public void onError(MediaCodec mc, MediaCodec.CodecException e) {}
+                    public void onError(MediaCodec mc, MediaCodec.CodecException e) {
+                        if (!running.get() || mc != encoder) {
+                            return;
+                        }
+                        System.err.println("[OpenMeld] Async MediaCodec onError on display " + displayId
+                                + " tier " + tierIndex + " (" + e + ") -> hot-falling back to tier " + (tierIndex + 1));
+                        Handler h = callbackHandler;
+                        if (h != null) {
+                            h.post(() -> recoverFromAsyncEncoderError(writer, mc, tierIndex + 1));
+                        }
+                    }
 
                     @Override
                     public void onOutputFormatChanged(MediaCodec mc, MediaFormat format) {
@@ -1689,6 +1672,7 @@ public final class DisplaySessionManager {
                 surf = codec.createInputSurface();
                 encoder = codec;
                 encoderSurface = surf;
+                activeTierIndex = tierIndex;
                 running.set(true);
                 codec.start();
                 return surf;
@@ -1707,13 +1691,67 @@ public final class DisplaySessionManager {
             }
         }
 
+        private synchronized void recoverFromAsyncEncoderError(
+                final WireProtocol.Writer writer,
+                final MediaCodec failedCodec,
+                final int nextTierIndex) {
+            if (encoder != failedCodec) {
+                return;
+            }
+            final Surface oldSurface = this.encoderSurface;
+            this.running.set(false);
+            this.encoder = null;
+            this.encoderSurface = null;
+            try { failedCodec.stop(); } catch (Throwable ignored) {}
+            try { failedCodec.release(); } catch (Throwable ignored) {}
+
+            Surface newSurface = null;
+            try {
+                newSurface = configureAndStartAsyncEncoderFromTier(writer, nextTierIndex);
+                if (virtualDisplay != null) {
+                    virtualDisplay.setSurface(newSurface);
+                    if (isVirtual) {
+                        try { virtualDisplay.resize(this.width, this.height, this.dpi); } catch (Throwable ignored) {}
+                    }
+                } else if (surfaceControlDisplay != null) {
+                    updateSurfaceControlMirrorSurface(surfaceControlDisplay, newSurface, srcWidth, srcHeight, width, height);
+                }
+                requestSyncFrame();
+            } catch (Throwable fallbackErr) {
+                System.err.println("[OpenMeld] Async encoder hot-fallback failed on display " + displayId + ": " + fallbackErr);
+            } finally {
+                if (oldSurface != null && oldSurface != newSurface) {
+                    try { oldSurface.release(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+
+        private static void updateSurfaceControlMirrorSurface(IBinder token, Surface surface, int srcW, int srcH, int dstW, int dstH) {
+            if (token == null || surface == null) return;
+            try {
+                Class<?> sc = Class.forName("android.view.SurfaceControl");
+                sc.getMethod("openTransaction").invoke(null);
+                try {
+                    sc.getMethod("setDisplaySurface", IBinder.class, Surface.class).invoke(null, token, surface);
+                    sc.getMethod("setDisplayProjection", IBinder.class, int.class, Rect.class, Rect.class)
+                            .invoke(null, token, 0, new Rect(0, 0, srcW, srcH), new Rect(0, 0, dstW, dstH));
+                } finally {
+                    sc.getMethod("closeTransaction").invoke(null);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        private Surface configureAndStartAsyncEncoder(final WireProtocol.Writer writer) throws Exception {
+            return configureAndStartAsyncEncoderFromTier(writer, 0);
+        }
+
         /**
          * Multi-Tier Zero-Latency Hardware/Software MediaCodec H.264 Fallback Ladder:
-         * Tier 0 enforces Constrained Baseline + `max-bframes=0` + `low-latency=1` + vendor zero-delay extensions;
-         * subsequent tiers gracefully relax explicit profile/FPS/resolution or fall back to software C2/OMX
-         * if concurrent multi-display hardware VPU macroblock/s limits are reached.
+         * Supports both synchronous `configure()`/`start()` fallback AND asynchronous `Callback.onError`
+         * (`CCodec` `NO_MEMORY` `0xfffffff4`) hot-fallback across concurrent multi-display sessions!
          */
-        private Surface configureAndStartAsyncEncoder(final WireProtocol.Writer writer) throws Exception {
+        private Surface configureAndStartAsyncEncoderFromTier(final WireProtocol.Writer writer, final int startTier) throws Exception {
             if (callbackThread == null) {
                 callbackThread = new HandlerThread("OpenMeld-Codec-" + (displayId >= 0 ? displayId : uniqueToken));
                 callbackThread.start();
@@ -1728,20 +1766,23 @@ public final class DisplaySessionManager {
             final int[] dim960  = scaleDownToCapEven(origW, origH, 960);
 
             final int[][] attempts = new int[][]{
-                    // {w, h, fps, maxBitrateCap, lowLatencyExt(1/0), baselineProfile(1/0), swCodecIdx(0=hw, 1=c2.android, 2=OMX.google)}
-                    {origW, origH, maxFps, currentBitrate, 1, 1, 0},
+                    // {w, h, fps, maxBitrateCap, lowLatencyKey(1/0), baselineProfile(1/0), swCodecIdx(0=hw, 1=c2.android, 2=OMX.google)}
                     {origW, origH, maxFps, currentBitrate, 1, 0, 0},
-                    {origW, origH, 30, Math.min(currentBitrate, 8_000_000), 1, 1, 0},
+                    {origW, origH, maxFps, currentBitrate, 0, 0, 0},
                     {origW, origH, 30, Math.min(currentBitrate, 8_000_000), 0, 0, 0},
-                    {dim1600[0], dim1600[1], 30, Math.min(currentBitrate, 6_000_000), 1, 1, 0},
-                    {dim1280[0], dim1280[1], 30, Math.min(currentBitrate, 5_000_000), 1, 1, 0},
+                    {dim1600[0], dim1600[1], 30, Math.min(currentBitrate, 6_000_000), 0, 0, 0},
+                    {dim1280[0], dim1280[1], 30, Math.min(currentBitrate, 5_000_000), 0, 0, 0},
                     {dim960[0], dim960[1], 30, Math.min(currentBitrate, 4_000_000), 0, 0, 0},
                     {dim1280[0], dim1280[1], 30, Math.min(currentBitrate, 4_000_000), 0, 1, 1},
                     {dim1280[0], dim1280[1], 30, Math.min(currentBitrate, 4_000_000), 0, 1, 2}
             };
 
+            if (startTier >= attempts.length) {
+                throw new IllegalStateException("Exhausted all H.264 encoder fallback tiers");
+            }
+
             Exception lastErr = null;
-            for (int i = 0; i < attempts.length; i++) {
+            for (int i = Math.max(0, startTier); i < attempts.length; i++) {
                 int candW = attempts[i][0];
                 int candH = attempts[i][1];
                 int candFps = attempts[i][2];
@@ -1753,7 +1794,7 @@ public final class DisplaySessionManager {
                         ? "c2.android.avc.encoder"
                         : ((swIdx == 2) ? "OMX.google.h264.encoder" : null);
 
-                if (i > 0
+                if (i > startTier
                         && candW == attempts[i - 1][0]
                         && candH == attempts[i - 1][1]
                         && candFps == attempts[i - 1][2]
@@ -1765,7 +1806,7 @@ public final class DisplaySessionManager {
 
                 try {
                     Surface surf = tryStartSingleEncoderAttempt(
-                            writer, candW, candH, candFps, candBitrate, lowLat, baselineProf, codecName);
+                            writer, i, candW, candH, candFps, candBitrate, lowLat, baselineProf, codecName);
                     this.width = candW;
                     this.height = candH;
                     this.maxFps = candFps;
