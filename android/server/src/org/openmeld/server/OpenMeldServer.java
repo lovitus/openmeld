@@ -12,11 +12,13 @@ import android.view.KeyEvent;
 
 import org.json.JSONObject;
 
+import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Method;
+import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
@@ -159,12 +161,29 @@ public final class OpenMeldServer {
         bootstrapThread.setDaemon(true);
         bootstrapThread.start();
 
-        // 1. Companion Helper APK abstract socket listener
+        // 1. Companion Helper APK localhost-only TCP loopback listener (127.0.0.1:27186 — permitted by Android 14-16 SELinux,
+        //    unlike untrusted_app -> u:r:shell abstract unix_stream_socket which triggers avc: denied { connectto }!)
+        Thread helperTcpAccept = new Thread(() -> {
+            try (ServerSocket hss = new ServerSocket(27186, 8, InetAddress.getByName("127.0.0.1"))) {
+                hss.setReuseAddress(true);
+                while (true) {
+                    final Socket sock = hss.accept();
+                    sock.setTcpNoDelay(true);
+                    handleHelperStream(sock.getInputStream(), sock.getOutputStream(), sock);
+                }
+            } catch (IOException e) {
+                System.err.println("[OpenMeld] Helper loopback listener error: " + e);
+            }
+        }, "OpenMeld-HelperTcpAccept");
+        helperTcpAccept.setDaemon(true);
+        helperTcpAccept.start();
+
+        // 1b. Legacy abstract socket listener kept for shell/debug tools
         Thread helperAccept = new Thread(() -> {
             try (LocalServerSocket lss = new LocalServerSocket("openmeld_helper")) {
                 while (true) {
-                    LocalSocket sock = lss.accept();
-                    handleHelperConnection(sock);
+                    final LocalSocket sock = lss.accept();
+                    handleHelperStream(sock.getInputStream(), sock.getOutputStream(), sock);
                 }
             } catch (IOException ignored) {
             }
@@ -290,12 +309,13 @@ public final class OpenMeldServer {
         }
     }
 
-    private void handleHelperConnection(final LocalSocket sock) {
+    private void handleHelperStream(final InputStream rawIn, final OutputStream rawOut, final Closeable closeable) {
         Thread t = new Thread(() -> {
+            WireProtocol.Writer writer = null;
             try {
-                WireProtocol.Writer writer = new WireProtocol.Writer(sock.getOutputStream());
+                writer = new WireProtocol.Writer(rawOut);
                 helperClient = writer;
-                DataInputStream in = new DataInputStream(sock.getInputStream());
+                DataInputStream in = new DataInputStream(rawIn);
                 WireProtocol.Frame frame;
                 while ((frame = WireProtocol.readFrame(in)) != null) {
                     if (frame.type == WireProtocol.FRAME_CONTROL_JSON) {
@@ -340,10 +360,12 @@ public final class OpenMeldServer {
                 }
             } catch (Exception ignored) {
             } finally {
-                helperClient = null;
-                helperBoundImeDisplays.clear();
-                helperImeAnyBound = false;
-                try { sock.close(); } catch (Exception ignored) {}
+                if (writer != null && helperClient == writer) {
+                    helperClient = null;
+                    helperBoundImeDisplays.clear();
+                    helperImeAnyBound = false;
+                }
+                try { closeable.close(); } catch (Exception ignored) {}
             }
         }, "OpenMeld-HelperBridge");
         t.setDaemon(true);

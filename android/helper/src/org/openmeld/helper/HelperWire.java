@@ -1,14 +1,13 @@
 package org.openmeld.helper;
 
-import android.net.LocalSocket;
-import android.net.LocalSocketAddress;
-
 import org.json.JSONObject;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -43,14 +42,17 @@ public final class HelperWire {
         return activeOut != null;
     }
 
+    public static final int HELPER_LOOPBACK_PORT = 27186;
+
     public static synchronized void ensureStarted() {
         if (loopStarted) return;
         loopStarted = true;
         Thread t = new Thread(() -> {
             while (true) {
-                LocalSocket sock = new LocalSocket();
+                Socket sock = new Socket();
                 try {
-                    sock.connect(new LocalSocketAddress("openmeld_helper", LocalSocketAddress.Namespace.ABSTRACT));
+                    sock.connect(new InetSocketAddress("127.0.0.1", HELPER_LOOPBACK_PORT), 1500);
+                    sock.setTcpNoDelay(true);
                     activeOut = new DataOutputStream(sock.getOutputStream());
                     JSONObject connectedEv = new JSONObject();
                     connectedEv.put("type", "_helper_wire_connected");

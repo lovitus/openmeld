@@ -24,7 +24,7 @@ pub const DEFAULT_DAEMON_IPC_PORT: u16 = 27183;
 pub const DEFAULT_ADB_SERVER_PORT: u16 = 5037;
 pub const REMOTE_DEX_PATH: &str = "/data/local/tmp/openmeld-server.dex";
 pub const SERVER_MAIN_CLASS: &str = "org.openmeld.server.OpenMeldServer";
-pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.3.1";
+pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.3.2";
 
 fn default_swipe_duration_ms() -> u64 {
     300
