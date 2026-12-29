@@ -1214,6 +1214,7 @@ fn render_solid_color_rgba(argb: u32) -> Vec<u8> {
     pixels
 }
 
+#[allow(dead_code)]
 fn render_solid_color_icon_png(argb: u32) -> Vec<u8> {
     let pixels = render_solid_color_rgba(argb);
     encode_rgba_png(ICON_RASTER_DIM as u32, ICON_RASTER_DIM as u32, &pixels)

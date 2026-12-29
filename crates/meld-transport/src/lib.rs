@@ -1989,7 +1989,7 @@ impl MeldSession {
             last_clipboard_sha256: Mutex::new(String::new()),
             latest_clipboard_text: RwLock::new(None),
             mcp_state: Mutex::new(McpSessionState::default()),
-            cached_apps: RwLock<Vec<AppEntry>>::new(Vec::new()),
+            cached_apps: RwLock::new(Vec::new()),
             task_aborts: Mutex::new(Vec::new()),
         });
 
