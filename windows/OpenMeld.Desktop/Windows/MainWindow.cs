@@ -2549,7 +2549,8 @@ public sealed class MainWindow : Window
     {
         string serial = SelectedSerial;
         if (string.IsNullOrEmpty(serial)) return;
-        string displayName = MeldPreferences.Instance.GetDeviceDisplayName(serial, serial);
+        string fallbackModel = MeldClientController.Instance.GetDeviceInfo(serial)?.Model ?? serial;
+        string displayName = MeldPreferences.Instance.GetDeviceDisplayName(serial, fallbackModel);
         var win = new AndroidStreamWindow(
             serial,
             0,
@@ -2577,7 +2578,8 @@ public sealed class MainWindow : Window
         if (string.IsNullOrEmpty(serial) || string.IsNullOrEmpty(packageName)) return;
         string resolvedLabel = ResolveFriendlyAppLabel(packageName, label);
         ImageSource? resolvedIcon = appIcon ?? ResolveCachedAppIcon(packageName);
-        string devName = MeldPreferences.Instance.GetDeviceDisplayName(serial, serial);
+        string fallbackModel = MeldClientController.Instance.GetDeviceInfo(serial)?.Model ?? serial;
+        string devName = MeldPreferences.Instance.GetDeviceDisplayName(serial, fallbackModel);
         var win = new AndroidStreamWindow(
             serial,
             -1,

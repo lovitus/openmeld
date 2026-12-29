@@ -953,6 +953,46 @@ public sealed class AndroidStreamWindow : Window
         }
     }
 
+    private void RefreshDynamicWindowIdentity()
+    {
+        string fallbackModel = MeldClientController.Instance.GetDeviceInfo(_serial)?.Model ?? _serial;
+        string devName = MeldPreferences.Instance.GetDeviceDisplayName(_serial, fallbackModel);
+
+        if (_isMeldVirtualApp && !string.IsNullOrEmpty(_packageName))
+        {
+            foreach (var app in MeldClientController.Instance.GetCachedApps(_serial))
+            {
+                string? p = app?["package_name"]?.GetValue<string>();
+                if (string.Equals(p, _packageName, StringComparison.Ordinal))
+                {
+                    string? lbl = app?["label"]?.GetValue<string>();
+                    if (!string.IsNullOrWhiteSpace(lbl))
+                    {
+                        _friendlyAppLabel = lbl;
+                    }
+                    if (_appIcon == null)
+                    {
+                        string? b64 = app?["icon_png_b64"]?.GetValue<string>();
+                        _appIcon = MeldClientController.Instance.GetOrDecodeAppIcon(_packageName, b64);
+                        if (_appIcon != null)
+                        {
+                            Icon = _appIcon;
+                            RefreshHeaderIconVisual();
+                        }
+                    }
+                    break;
+                }
+            }
+            Title = $"{_friendlyAppLabel} — {devName}";
+            _titleTextBlock.Text = Title;
+        }
+        else if (!_isMeldVirtualApp)
+        {
+            Title = $"{devName} — 手机主屏";
+            _titleTextBlock.Text = Title;
+        }
+    }
+
     private void UpdatePhoneRoundedStageMask()
     {
         if (_isMeldVirtualApp || _phoneBezelFrame == null) return;
@@ -1064,7 +1104,8 @@ public sealed class AndroidStreamWindow : Window
         if (newIcon != null) Icon = newIcon;
         RefreshHeaderIconVisual();
 
-        string devName = MeldPreferences.Instance.GetDeviceDisplayName(_serial, _serial);
+        string fallbackModel = MeldClientController.Instance.GetDeviceInfo(_serial)?.Model ?? _serial;
+        string devName = MeldPreferences.Instance.GetDeviceDisplayName(_serial, fallbackModel);
         Title = $"{newLabel} — {devName}";
         _titleTextBlock.Text = Title;
 
@@ -2456,9 +2497,20 @@ public sealed class AndroidStreamWindow : Window
                 });
             }
         }
-        else if (type == "device_hello" && !_isMeldVirtualApp)
+        else if (type == "device_hello")
         {
-            Dispatcher.BeginInvoke(UpdatePhoneRoundedStageMask);
+            Dispatcher.BeginInvoke(() =>
+            {
+                RefreshDynamicWindowIdentity();
+                if (!_isMeldVirtualApp)
+                {
+                    UpdatePhoneRoundedStageMask();
+                }
+            });
+        }
+        else if (type == "list_apps_response")
+        {
+            Dispatcher.BeginInvoke(RefreshDynamicWindowIdentity);
         }
         else if (type == "display_power_changed" && !_isMeldVirtualApp)
         {

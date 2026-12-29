@@ -403,9 +403,9 @@ public final class DisplaySessionManager {
         JSONObject opened = new JSONObject();
         opened.put("type", "display_opened");
         opened.put("display_id", 0);
-        opened.put("width", outW);
-        opened.put("height", outH);
-        opened.put("dpi", dpi);
+        opened.put("width", stream.width);
+        opened.put("height", stream.height);
+        opened.put("dpi", stream.dpi);
         opened.put("is_virtual", false);
         writer.sendJson(opened);
     }
@@ -454,9 +454,9 @@ public final class DisplaySessionManager {
         opened.put("type", "display_opened");
         opened.put("display_id", vdId);
         opened.put("package_name", packageName);
-        opened.put("width", outW);
-        opened.put("height", outH);
-        opened.put("dpi", outDpi);
+        opened.put("width", stream.width);
+        opened.put("height", stream.height);
+        opened.put("dpi", stream.dpi);
         opened.put("is_virtual", true);
         opened.put("vdm_backed", stream.vdmHandle != null);
         writer.sendJson(opened);
@@ -544,9 +544,9 @@ public final class DisplaySessionManager {
                 resized.put("type", "display_opened");
                 resized.put("display_id", displayId);
                 if (stream.packageName != null) resized.put("package_name", stream.packageName);
-                resized.put("width", newW);
-                resized.put("height", newH);
-                resized.put("dpi", newDpi);
+                resized.put("width", stream.width);
+                resized.put("height", stream.height);
+                resized.put("dpi", stream.dpi);
                 resized.put("is_virtual", true);
                 resized.put("vdm_backed", stream.vdmHandle != null);
                 writer.sendJson(resized);
@@ -1348,7 +1348,7 @@ public final class DisplaySessionManager {
         final int maxBitrate;
         final int minBitrate;
         int currentBitrate;
-        final int maxFps;
+        int maxFps;
         final boolean isVirtual;
         boolean pinsDensity;
         final Handler insetHandler;
@@ -1414,78 +1414,187 @@ public final class DisplaySessionManager {
             this.insetHandler = insetHandler;
         }
 
-        private Surface configureAndStartAsyncEncoder(final WireProtocol.Writer writer) throws Exception {
-            MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
+        private static int[] scaleDownToCapEven(int w, int h, int maxCap) {
+            int maxDim = Math.max(w, h);
+            if (maxCap <= 0 || maxDim <= maxCap) {
+                return new int[]{alignEven2(w), alignEven2(h)};
+            }
+            float s = (float) maxCap / (float) maxDim;
+            return new int[]{alignEven2(Math.round(w * s)), alignEven2(Math.round(h * s))};
+        }
+
+        private Surface tryStartSingleEncoderAttempt(
+                final WireProtocol.Writer writer,
+                final int encW,
+                final int encH,
+                final int encFps,
+                final int encBitrate,
+                final boolean enableLowLatencyKey,
+                final String explicitCodecName) throws Exception {
+            MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH);
             fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            fmt.setInteger(MediaFormat.KEY_BIT_RATE, currentBitrate);
-            fmt.setInteger(MediaFormat.KEY_FRAME_RATE, maxFps);
-            fmt.setFloat("max-fps-to-encoder", (float) maxFps);
+            fmt.setInteger(MediaFormat.KEY_BIT_RATE, encBitrate);
+            fmt.setInteger(MediaFormat.KEY_FRAME_RATE, encFps);
+            fmt.setFloat("max-fps-to-encoder", (float) encFps);
             fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 30);
             fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
             fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 150_000L);
-            if (Build.VERSION.SDK_INT >= 30) {
+            if (enableLowLatencyKey && Build.VERSION.SDK_INT >= 30) {
                 fmt.setInteger("low-latency", 1);
             }
 
+            final MediaCodec codec = (explicitCodecName != null && !explicitCodecName.isEmpty())
+                    ? MediaCodec.createByCodecName(explicitCodecName)
+                    : MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            Surface surf = null;
+            try {
+                codec.setCallback(new MediaCodec.Callback() {
+                    private byte[] scratch = new byte[512 * 1024];
+
+                    @Override
+                    public void onInputBufferAvailable(MediaCodec mc, int index) {}
+
+                    @Override
+                    public void onOutputBufferAvailable(MediaCodec mc, int outIdx, MediaCodec.BufferInfo info) {
+                        if (!running.get() || mc != encoder) {
+                            try { mc.releaseOutputBuffer(outIdx, false); } catch (Throwable ignored) {}
+                            return;
+                        }
+                        try {
+                            if (info.size > 0) {
+                                ByteBuffer ob = mc.getOutputBuffer(outIdx);
+                                if (ob != null) {
+                                    ob.position(info.offset);
+                                    ob.limit(info.offset + info.size);
+                                    if (info.size > scratch.length) {
+                                        scratch = new byte[info.size];
+                                    }
+                                    ob.get(scratch, 0, info.size);
+                                    byte flags = 0;
+                                    boolean isKey = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+                                    boolean isConfig = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+                                    if (isKey) flags |= 0x01;
+                                    if (isConfig) flags |= 0x02;
+                                    writer.sendVideoFrame(displayId, info.presentationTimeUs, flags, encW, encH, scratch, 0, info.size);
+                                    if (!isConfig) {
+                                        recordFrameSent(info.size);
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        } finally {
+                            try { mc.releaseOutputBuffer(outIdx, false); } catch (Throwable ignored) {}
+                        }
+                    }
+
+                    @Override
+                    public void onError(MediaCodec mc, MediaCodec.CodecException e) {}
+
+                    @Override
+                    public void onOutputFormatChanged(MediaCodec mc, MediaFormat format) {}
+                }, callbackHandler);
+
+                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                surf = codec.createInputSurface();
+                encoder = codec;
+                encoderSurface = surf;
+                running.set(true);
+                codec.start();
+                return surf;
+            } catch (Throwable err) {
+                running.set(false);
+                if (encoder == codec) encoder = null;
+                if (encoderSurface == surf) encoderSurface = null;
+                if (surf != null) {
+                    try { surf.release(); } catch (Throwable ignored) {}
+                }
+                try { codec.release(); } catch (Throwable ignored) {}
+                if (err instanceof Exception) {
+                    throw (Exception) err;
+                }
+                throw new RuntimeException(err);
+            }
+        }
+
+        /**
+         * 5-Tier Hardware/Software MediaCodec H.264 Fallback Ladder:
+         * Gracefully degrades FPS (`60 -> 30`) and resolution (`-> 1600 -> 1280`) or falls back to
+         * `c2.android.avc.encoder` / `OMX.google.h264.encoder` whenever mid-range SoCs (e.g. Snapdragon 695
+         * `c2.qti.avc.encoder`) hit concurrent multi-display macroblock/s `NO_MEMORY` (`0xfffffff4`) limits!
+         */
+        private Surface configureAndStartAsyncEncoder(final WireProtocol.Writer writer) throws Exception {
             if (callbackThread == null) {
                 callbackThread = new HandlerThread("OpenMeld-Codec-" + (displayId >= 0 ? displayId : uniqueToken));
                 callbackThread.start();
                 callbackHandler = new Handler(callbackThread.getLooper());
             }
 
-            final MediaCodec codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-            codec.setCallback(new MediaCodec.Callback() {
-                private byte[] scratch = new byte[512 * 1024];
+            final int origW = width;
+            final int origH = height;
+            final int origDpi = dpi;
+            final int[] dim1600 = scaleDownToCapEven(origW, origH, 1600);
+            final int[] dim1280 = scaleDownToCapEven(origW, origH, 1280);
+            final int[] dim960  = scaleDownToCapEven(origW, origH, 960);
 
-                @Override
-                public void onInputBufferAvailable(MediaCodec mc, int index) {}
+            final int[][] attempts = new int[][]{
+                    // {w, h, fps, maxBitrateCap, lowLatencyKey(1/0), swCodecIdx(0=hw, 1=c2.android, 2=OMX.google)}
+                    {origW, origH, maxFps, currentBitrate, 1, 0},
+                    {origW, origH, 30, Math.min(currentBitrate, 8_000_000), 0, 0},
+                    {dim1600[0], dim1600[1], 30, Math.min(currentBitrate, 6_000_000), 0, 0},
+                    {dim1280[0], dim1280[1], 30, Math.min(currentBitrate, 5_000_000), 0, 0},
+                    {dim960[0], dim960[1], 30, Math.min(currentBitrate, 4_000_000), 0, 0},
+                    {dim1280[0], dim1280[1], 30, Math.min(currentBitrate, 4_000_000), 0, 1},
+                    {dim1280[0], dim1280[1], 30, Math.min(currentBitrate, 4_000_000), 0, 2}
+            };
 
-                @Override
-                public void onOutputBufferAvailable(MediaCodec mc, int outIdx, MediaCodec.BufferInfo info) {
-                    if (!running.get() || mc != encoder) {
-                        try { mc.releaseOutputBuffer(outIdx, false); } catch (Throwable ignored) {}
-                        return;
-                    }
-                    try {
-                        if (info.size > 0) {
-                            ByteBuffer ob = mc.getOutputBuffer(outIdx);
-                            if (ob != null) {
-                                ob.position(info.offset);
-                                ob.limit(info.offset + info.size);
-                                if (info.size > scratch.length) {
-                                    scratch = new byte[info.size];
-                                }
-                                ob.get(scratch, 0, info.size);
-                                byte flags = 0;
-                                boolean isKey = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
-                                boolean isConfig = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
-                                if (isKey) flags |= 0x01;
-                                if (isConfig) flags |= 0x02;
-                                writer.sendVideoFrame(displayId, info.presentationTimeUs, flags, width, height, scratch, 0, info.size);
-                                if (!isConfig) {
-                                    recordFrameSent(info.size);
-                                }
-                            }
-                        }
-                    } catch (Throwable ignored) {
-                    } finally {
-                        try { mc.releaseOutputBuffer(outIdx, false); } catch (Throwable ignored) {}
-                    }
+            Exception lastErr = null;
+            for (int i = 0; i < attempts.length; i++) {
+                int candW = attempts[i][0];
+                int candH = attempts[i][1];
+                int candFps = attempts[i][2];
+                int candBitrate = Math.max(1_000_000, attempts[i][3]);
+                boolean lowLat = attempts[i][4] != 0;
+                int swIdx = attempts[i][5];
+                String codecName = (swIdx == 1)
+                        ? "c2.android.avc.encoder"
+                        : ((swIdx == 2) ? "OMX.google.h264.encoder" : null);
+
+                // Skip duplicate (w, h, fps, lowLat, swIdx) attempts
+                if (i > 0
+                        && candW == attempts[i - 1][0]
+                        && candH == attempts[i - 1][1]
+                        && candFps == attempts[i - 1][2]
+                        && attempts[i][4] == attempts[i - 1][4]
+                        && swIdx == attempts[i - 1][5]) {
+                    continue;
                 }
 
-                @Override
-                public void onError(MediaCodec mc, MediaCodec.CodecException e) {}
-
-                @Override
-                public void onOutputFormatChanged(MediaCodec mc, MediaFormat format) {}
-            }, callbackHandler);
-
-            codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            encoder = codec;
-            encoderSurface = codec.createInputSurface();
-            running.set(true);
-            codec.start();
-            return encoderSurface;
+                try {
+                    Surface surf = tryStartSingleEncoderAttempt(
+                            writer, candW, candH, candFps, candBitrate, lowLat, codecName);
+                    this.width = candW;
+                    this.height = candH;
+                    this.maxFps = candFps;
+                    this.currentBitrate = candBitrate;
+                    if (isVirtual && (candW != origW || candH != origH)) {
+                        this.srcWidth = candW;
+                        this.srcHeight = candH;
+                        this.dpi = Math.max(120, Math.round(origDpi * ((float) candW / (float) Math.max(1, origW))));
+                        if (this.virtualDisplay != null) {
+                            try { this.virtualDisplay.resize(candW, candH, this.dpi); } catch (Throwable ignored) {}
+                        }
+                    }
+                    if (i > 0) {
+                        System.err.println("[OpenMeld] Encoder fallback tier " + i + " succeeded: "
+                                + candW + "x" + candH + "@" + candFps + "fps ("
+                                + (codecName != null ? codecName : "hw-default") + ")");
+                    }
+                    return surf;
+                } catch (Exception e) {
+                    lastErr = e;
+                }
+            }
+            throw (lastErr != null) ? lastErr : new IllegalStateException("All H.264 encoder tiers failed");
         }
 
         private void recordFrameSent(int sizeBytes) {

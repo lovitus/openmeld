@@ -377,6 +377,7 @@ struct OmStreamSurface {
 
     bool pointerDown = false;
     bool pointerDragging = false;
+    bool releasingCaptureSelf = false;
     int pointerDownClientX = 0;
     int pointerDownClientY = 0;
     float pointerDownAx = 0.0f;
@@ -1897,7 +1898,7 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             break;
 
         case WM_CAPTURECHANGED:
-            if (surf && reinterpret_cast<HWND>(lParam) != hwnd) {
+            if (surf && !surf->releasingCaptureSelf && reinterpret_cast<HWND>(lParam) != hwnd) {
                 if (surf->pointerDown) {
                     surf->pointerDown = false;
                     if (surf->eventCb) {
@@ -2064,7 +2065,9 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
                 surf->FinishActiveRightPress();
                 surf->hoverActive = false;
-                SetCapture(hwnd);
+                if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+                    SetCapture(hwnd);
+                }
                 surf->pointerDown = true;
                 surf->pointerDragging = false;
                 surf->pointerDownClientX = cx;
@@ -2145,17 +2148,22 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_LBUTTONUP:
             if (surf && surf->pointerDown) {
-                ReleaseCapture();
                 bool wasDragging = surf->pointerDragging;
+                float ax = surf->pointerDownAx;
+                float ay = surf->pointerDownAy;
+                LONGLONG downQpc = surf->pointerDownQpc;
                 surf->pointerDown = false;
                 surf->pointerDragging = false;
+                if (GetCapture() == hwnd) {
+                    surf->releasingCaptureSelf = true;
+                    ReleaseCapture();
+                    surf->releasingCaptureSelf = false;
+                }
                 if (surf->eventCb) {
-                    float ax = surf->pointerDownAx;
-                    float ay = surf->pointerDownAy;
                     if (wasDragging) {
                         surf->MapClientPointToAndroid(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), ax, ay, /*clampToRect=*/true);
                     }
-                    surf->lastTimingUs.store(ElapsedMicrosSince(surf->pointerDownQpc));
+                    surf->lastTimingUs.store(ElapsedMicrosSince(downQpc));
                     surf->eventCb(OM_SURFACE_EVENT_FAST_INPUT, 0, 1, 1, ax, ay, 0, 0, 0, 0, 0, 0, nullptr);
                 }
             }
@@ -2178,7 +2186,9 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     }
                     surf->FinishActiveRightPress();
                     surf->hoverActive = false;
-                    SetCapture(hwnd);
+                    if ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) {
+                        SetCapture(hwnd);
+                    }
                     surf->rightPressActive = true;
                     surf->rightButtonPhysicallyDown = true;
                     surf->rightPressTimerElapsed = false;
@@ -2196,7 +2206,11 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_RBUTTONUP:
             if (surf && surf->rightPressActive) {
-                ReleaseCapture();
+                if (GetCapture() == hwnd) {
+                    surf->releasingCaptureSelf = true;
+                    ReleaseCapture();
+                    surf->releasingCaptureSelf = false;
+                }
                 surf->rightButtonPhysicallyDown = false;
                 if (surf->rightPressTimerElapsed) {
                     surf->rightPressActive = false;
