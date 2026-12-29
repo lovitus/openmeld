@@ -1062,6 +1062,7 @@ pub struct MeldSession {
     last_clipboard_sha256: Mutex<String>,
     mcp_state: Mutex<McpSessionState>,
     cached_apps: RwLock<Vec<AppEntry>>,
+    task_aborts: Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
 impl MeldSession {
@@ -1115,11 +1116,12 @@ impl MeldSession {
             last_clipboard_sha256: Mutex::new(String::new()),
             mcp_state: Mutex::new(McpSessionState::default()),
             cached_apps: RwLock::new(Vec::new()),
+            task_aborts: Mutex::new(Vec::new()),
         });
 
         // Writer loop
         let connected_w = connected.clone();
-        tokio::spawn(async move {
+        let writer_join = tokio::spawn(async move {
             while let Some(frame) = rx_writer.recv().await {
                 if frame.write_to(&mut writer).await.is_err() {
                     break;
@@ -1127,10 +1129,11 @@ impl MeldSession {
             }
             connected_w.store(false, Ordering::SeqCst);
         });
+        session.task_aborts.lock().push(writer_join.abort_handle());
 
         // Reader loop
         let session_r = session.clone();
-        tokio::spawn(async move {
+        let reader_join = tokio::spawn(async move {
             loop {
                 match WireFrame::read_from(&mut reader).await {
                     Ok(frame) => match frame.frame_type {
@@ -1223,6 +1226,7 @@ impl MeldSession {
                 }
             }
         });
+        session.task_aborts.lock().push(reader_join.abort_handle());
 
         // Send DesktopHello immediately
         session
@@ -1239,6 +1243,22 @@ impl MeldSession {
 
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
+    }
+
+    pub fn shutdown(&self) {
+        self.connected.store(false, Ordering::SeqCst);
+        self.pending_control.lock().clear();
+        self.pending_chunks.lock().clear();
+        for h in self.task_aborts.lock().drain(..) {
+            h.abort();
+        }
+    }
+
+    pub fn send_control_nonblocking(&self, msg: &ControlMessage) -> Result<()> {
+        let frame = WireFrame::control(msg)?;
+        self.tx_writer
+            .try_send(frame)
+            .map_err(|_| anyhow!("session control queue full or closed"))
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {

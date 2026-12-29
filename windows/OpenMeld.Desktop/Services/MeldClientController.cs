@@ -49,6 +49,7 @@ public sealed class MeldClientController : IDisposable
     public static MeldClientController Instance { get; } = new();
 
     private IntPtr _engine = IntPtr.Zero;
+    private readonly object _mountGate = new();
     private IntPtr _audioPlayer = IntPtr.Zero;
     private IntPtr _vcamHandle = IntPtr.Zero;
     private float _currentAudioVolume = 0.02f; // Mandatory 2% safe default volume
@@ -368,115 +369,127 @@ public sealed class MeldClientController : IDisposable
     {
         return await Task.Run(() =>
         {
-            if (_cfMountHandles.ContainsKey(serial))
+            lock (_mountGate)
             {
-                return _mountedPaths.GetValueOrDefault(serial);
-            }
-            string safeFolder = string.Concat(serial.Where(c => char.IsLetterOrDigit(c) || c == '_' || c == '-'));
-            string mountRoot = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "OpenMeld",
-                safeFolder);
-            Directory.CreateDirectory(mountRoot);
-
-            NativeMethods.OmFetchRangeCallback fetchDataCb = (string relPath, ulong offset, uint length, IntPtr outBuf, out uint outRead) =>
-            {
-                outRead = 0;
-                string normalized = NormalizeRelativeSyncPath(relPath, safeFolder);
-                string remotePath = "/storage/emulated/0/" + normalized;
-                int rc = NativeMethods.meld_fs_read_range(
-                    _engine,
-                    NativeMethods.Utf8Z(serial),
-                    NativeMethods.Utf8Z(remotePath),
-                    offset,
-                    length,
-                    out IntPtr rustBuf,
-                    out UIntPtr rustLen);
-                if (rc != 0 || rustBuf == IntPtr.Zero) return -1;
-                try
+                if (Volatile.Read(ref _engine) == IntPtr.Zero) return null;
+                if (_cfMountHandles.ContainsKey(serial))
                 {
-                    uint copyBytes = (uint)Math.Min((ulong)rustLen, length);
-                    if (copyBytes > 0)
+                    return _mountedPaths.GetValueOrDefault(serial);
+                }
+                string safeFolder = string.Concat(serial.Where(c => char.IsLetterOrDigit(c) || c == '_' || c == '-'));
+                string mountRoot = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    "OpenMeld",
+                    safeFolder);
+                Directory.CreateDirectory(mountRoot);
+
+                NativeMethods.OmFetchRangeCallback fetchDataCb = (string relPath, ulong offset, uint length, IntPtr outBuf, out uint outRead) =>
+                {
+                    outRead = 0;
+                    IntPtr eng = Volatile.Read(ref _engine);
+                    if (eng == IntPtr.Zero) return -1;
+                    string normalized = NormalizeRelativeSyncPath(relPath, safeFolder);
+                    string remotePath = "/storage/emulated/0/" + normalized;
+                    int rc = NativeMethods.meld_fs_read_range(
+                        eng,
+                        NativeMethods.Utf8Z(serial),
+                        NativeMethods.Utf8Z(remotePath),
+                        offset,
+                        length,
+                        out IntPtr rustBuf,
+                        out UIntPtr rustLen);
+                    if (rc != 0 || rustBuf == IntPtr.Zero) return -1;
+                    try
                     {
-                        unsafe
+                        uint copyBytes = (uint)Math.Min((ulong)rustLen, length);
+                        if (copyBytes > 0)
                         {
-                            Buffer.MemoryCopy((void*)rustBuf, (void*)outBuf, length, copyBytes);
+                            unsafe
+                            {
+                                Buffer.MemoryCopy((void*)rustBuf, (void*)outBuf, length, copyBytes);
+                            }
                         }
+                        outRead = copyBytes;
+                        return 0;
                     }
-                    outRead = copyBytes;
-                    return 0;
-                }
-                finally
-                {
-                    NativeMethods.meld_buffer_free(rustBuf, rustLen);
-                }
-            };
-
-            NativeMethods.OmFetchDirEntriesCallback fetchDirCb = (string relDirPath, IntPtr outTableUtf16, uint maxChars) =>
-            {
-                try
-                {
-                    string normalized = NormalizeRelativeSyncPath(relDirPath, safeFolder);
-                    string remoteDir = string.IsNullOrEmpty(normalized)
-                        ? "/storage/emulated/0"
-                        : ("/storage/emulated/0/" + normalized);
-
-                    var node = JsonNode.Parse(NativeMethods.FsListDirJson(_engine, serial, remoteDir));
-                    if (node?["ok"]?.GetValue<bool>() != true) return -1;
-
-                    var sb = new StringBuilder();
-                    if (node["data"] is JsonArray arr)
+                    finally
                     {
-                        foreach (var item in arr)
+                        NativeMethods.meld_buffer_free(rustBuf, rustLen);
+                    }
+                };
+
+                NativeMethods.OmFetchDirEntriesCallback fetchDirCb = (string relDirPath, IntPtr outTableUtf16, uint maxChars) =>
+                {
+                    try
+                    {
+                        IntPtr eng = Volatile.Read(ref _engine);
+                        if (eng == IntPtr.Zero) return -1;
+                        string normalized = NormalizeRelativeSyncPath(relDirPath, safeFolder);
+                        string remoteDir = string.IsNullOrEmpty(normalized)
+                            ? "/storage/emulated/0"
+                            : ("/storage/emulated/0/" + normalized);
+
+                        var node = JsonNode.Parse(NativeMethods.FsListDirJson(eng, serial, remoteDir));
+                        if (node?["ok"]?.GetValue<bool>() != true) return -1;
+
+                        var sb = new StringBuilder();
+                        if (node["data"] is JsonArray arr)
                         {
-                            string name = item?["name"]?.GetValue<string>() ?? "";
-                            if (string.IsNullOrEmpty(name) || name.StartsWith('.') || IsJunkFileName(name)) continue;
-                            bool isDir = item?["is_dir"]?.GetValue<bool>() ?? false;
-                            ulong size = item?["size"]?.GetValue<ulong>() ?? 0;
-                            long modMs = item?["modified_ms"]?.GetValue<long>() ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                            sb.Append(name).Append('\t')
-                              .Append(isDir ? '1' : '0').Append('\t')
-                              .Append(size).Append('\t')
-                              .Append(modMs).Append('\n');
+                            foreach (var item in arr)
+                            {
+                                string name = item?["name"]?.GetValue<string>() ?? "";
+                                if (string.IsNullOrEmpty(name) || name.StartsWith('.') || IsJunkFileName(name)) continue;
+                                bool isDir = item?["is_dir"]?.GetValue<bool>() ?? false;
+                                ulong size = item?["size"]?.GetValue<ulong>() ?? 0;
+                                long modMs = item?["modified_ms"]?.GetValue<long>() ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                                sb.Append(name).Append('\t')
+                                  .Append(isDir ? '1' : '0').Append('\t')
+                                  .Append(size).Append('\t')
+                                  .Append(modMs).Append('\n');
+                            }
                         }
+                        string table = sb.ToString();
+                        if (table.Length + 1 >= maxChars)
+                        {
+                            table = table[..(int)(maxChars - 2)];
+                        }
+                        char[] chars = (table + "\0").ToCharArray();
+                        Marshal.Copy(chars, 0, outTableUtf16, chars.Length);
+
+                        // 2-second ListingReuse hook: re-enable CF_UPDATE_FLAG_ENABLE_ON_DEMAND_POPULATION so Explorer F5 live-refreshes!
+                        string localSubDir = string.IsNullOrEmpty(normalized)
+                            ? mountRoot
+                            : Path.Combine(mountRoot, normalized.Replace('/', Path.DirectorySeparatorChar));
+                        _ = Task.Delay(2000).ContinueWith(_ => EnableExplorerDirPopulation(localSubDir));
+                        return 0;
                     }
-                    string table = sb.ToString();
-                    if (table.Length + 1 >= maxChars)
+                    catch
                     {
-                        table = table[..(int)(maxChars - 2)];
+                        return -1;
                     }
-                    char[] chars = (table + "\0").ToCharArray();
-                    Marshal.Copy(chars, 0, outTableUtf16, chars.Length);
+                };
 
-                    // 2-second ListingReuse hook: re-enable CF_UPDATE_FLAG_ENABLE_ON_DEMAND_POPULATION so Explorer F5 live-refreshes!
-                    string localSubDir = string.IsNullOrEmpty(normalized)
-                        ? mountRoot
-                        : Path.Combine(mountRoot, normalized.Replace('/', Path.DirectorySeparatorChar));
-                    _ = Task.Delay(2000).ContinueWith(_ => EnableExplorerDirPopulation(localSubDir));
-                    return 0;
-                }
-                catch
+                _cfFetchDataDelegates[serial] = fetchDataCb;
+                _cfFetchDirDelegates[serial] = fetchDirCb;
+
+                string displayLabel = $"OpenMeld - {modelName}";
+                IntPtr hMount = NativeMethods.om_cf_mount_device_v2(serial, displayLabel, mountRoot, fetchDataCb, fetchDirCb);
+                if (hMount != IntPtr.Zero)
                 {
-                    return -1;
+                    _cfMountHandles[serial] = hMount;
+                    _mountedPaths[serial] = mountRoot;
+                    IntPtr eng = Volatile.Read(ref _engine);
+                    if (eng != IntPtr.Zero)
+                    {
+                        NativeMethods.meld_set_mounted_sync_root(eng, NativeMethods.Utf8Z(serial), NativeMethods.Utf8Z(mountRoot));
+                    }
+                    PopulateExplorerRootPlaceholders(serial, mountRoot, "/storage/emulated/0");
+                    StartBidirectionalExplorerWatcher(serial, mountRoot);
+                    Log($"已挂载至 Windows 资源管理器左侧栏 (支持任意子目录实时刷新与零内存峰值写入): {displayLabel}");
+                    return mountRoot;
                 }
-            };
-
-            _cfFetchDataDelegates[serial] = fetchDataCb;
-            _cfFetchDirDelegates[serial] = fetchDirCb;
-
-            string displayLabel = $"OpenMeld - {modelName}";
-            IntPtr hMount = NativeMethods.om_cf_mount_device_v2(serial, displayLabel, mountRoot, fetchDataCb, fetchDirCb);
-            if (hMount != IntPtr.Zero)
-            {
-                _cfMountHandles[serial] = hMount;
-                _mountedPaths[serial] = mountRoot;
-                NativeMethods.meld_set_mounted_sync_root(_engine, NativeMethods.Utf8Z(serial), NativeMethods.Utf8Z(mountRoot));
-                PopulateExplorerRootPlaceholders(serial, mountRoot, "/storage/emulated/0");
-                StartBidirectionalExplorerWatcher(serial, mountRoot);
-                Log($"已挂载至 Windows 资源管理器左侧栏 (支持任意子目录实时刷新与零内存峰值写入): {displayLabel}");
-                return mountRoot;
+                return null;
             }
-            return null;
         });
     }
 
@@ -496,7 +509,9 @@ public sealed class MeldClientController : IDisposable
     {
         try
         {
-            var node = JsonNode.Parse(NativeMethods.FsListDirJson(_engine, serial, remoteDir));
+            IntPtr eng = Volatile.Read(ref _engine);
+            if (eng == IntPtr.Zero) return;
+            var node = JsonNode.Parse(NativeMethods.FsListDirJson(eng, serial, remoteDir));
             var arr = node?["data"]?.AsArray();
             if (arr == null) return;
 
@@ -1386,10 +1401,13 @@ public sealed class MeldClientController : IDisposable
             NativeMethods.om_cf_unmount_device(kv.Value);
         }
         _cfMountHandles.Clear();
-        if (_engine != IntPtr.Zero)
+        IntPtr eng = Interlocked.Exchange(ref _engine, IntPtr.Zero);
+        if (eng != IntPtr.Zero)
         {
-            NativeMethods.meld_engine_destroy(_engine);
-            _engine = IntPtr.Zero;
+            lock (_mountGate)
+            {
+                NativeMethods.meld_engine_destroy(eng);
+            }
         }
     }
 }

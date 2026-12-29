@@ -14,8 +14,9 @@ use std::net::SocketAddr;
 use std::os::raw::{c_char, c_int, c_uchar, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::runtime::Runtime;
 
 static LIVE_ALLOCATIONS: AtomicI64 = AtomicI64::new(0);
@@ -41,12 +42,39 @@ struct CallbackSink {
 }
 
 pub struct MeldEngine {
-    rt: Runtime,
+    shutting_down: AtomicBool,
     adb: AdbBridge,
     sessions: Arc<RwLock<HashMap<String, Arc<MeldSession>>>>,
     callbacks: Arc<RwLock<CallbackSink>>,
     web_host: Mutex<Option<RunningWebHost>>,
     last_wireless_qr: RwLock<Option<WirelessAdbQrPayload>>,
+    ipc_abort: Mutex<Option<tokio::task::AbortHandle>>,
+    rt: Option<Runtime>,
+}
+
+impl MeldEngine {
+    fn run_blocking<T, F>(&self, fut: F) -> Result<T, anyhow::Error>
+    where
+        F: std::future::Future<Output = Result<T, anyhow::Error>>,
+    {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(anyhow::anyhow!("engine is shutting down"));
+        }
+        let Some(ref rt) = self.rt else {
+            return Err(anyhow::anyhow!("runtime unavailable"));
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::task::block_in_place(|| rt.handle().block_on(fut))
+            } else {
+                rt.block_on(fut)
+            }
+        }));
+        match res {
+            Ok(inner) => inner,
+            Err(_) => Err(anyhow::anyhow!("runtime shutting down during operation")),
+        }
+    }
 }
 
 fn alloc_c_string(s: String) -> *mut c_char {
@@ -119,12 +147,12 @@ pub extern "C" fn meld_engine_create(ipc_port: u16) -> *mut MeldEngine {
         ipc_port
     };
     let sessions_ipc = sessions.clone();
-    rt.spawn(async move {
+    let ipc_join = rt.spawn(async move {
         let _ = start_daemon_ipc_listener(sessions_ipc, port).await;
     });
 
     let engine = Box::new(MeldEngine {
-        rt,
+        shutting_down: AtomicBool::new(false),
         adb: AdbBridge::discover(None),
         sessions,
         callbacks: Arc::new(RwLock::new(CallbackSink {
@@ -134,6 +162,8 @@ pub extern "C" fn meld_engine_create(ipc_port: u16) -> *mut MeldEngine {
         })),
         web_host: Mutex::new(None),
         last_wireless_qr: RwLock::new(None),
+        ipc_abort: Mutex::new(Some(ipc_join.abort_handle())),
+        rt: Some(rt),
     });
     LIVE_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
     Box::into_raw(engine)
@@ -142,14 +172,32 @@ pub extern "C" fn meld_engine_create(ipc_port: u16) -> *mut MeldEngine {
 #[no_mangle]
 pub extern "C" fn meld_engine_destroy(handle: *mut MeldEngine) {
     if !handle.is_null() {
-        unsafe {
-            let engine = Box::from_raw(handle);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            let mut engine = Box::from_raw(handle);
+            engine.shutting_down.store(true, Ordering::SeqCst);
+            {
+                let mut cb = engine.callbacks.write();
+                cb.on_control = None;
+                cb.on_binary = None;
+            }
+            if let Some(h) = engine.ipc_abort.lock().take() {
+                h.abort();
+            }
             if let Some(mut wh) = engine.web_host.lock().take() {
                 wh.stop();
             }
-            engine.sessions.write().clear();
+            {
+                let mut map = engine.sessions.write();
+                for sess in map.values() {
+                    sess.shutdown();
+                }
+                map.clear();
+            }
+            if let Some(rt) = engine.rt.take() {
+                rt.shutdown_timeout(Duration::from_millis(200));
+            }
             drop(engine);
-        }
+        }));
         LIVE_ALLOCATIONS.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -177,7 +225,7 @@ pub extern "C" fn meld_list_adb_devices_json(handle: *mut MeldEngine) -> *mut c_
         return json_err("null engine handle");
     }
     let engine = unsafe { &*handle };
-    match engine.rt.block_on(engine.adb.list_devices()) {
+    match engine.run_blocking(engine.adb.list_devices()) {
         Ok(devs) => json_ok(devs),
         Err(e) => json_err(e),
     }
@@ -196,7 +244,7 @@ pub extern "C" fn meld_pair_wireless_adb(
         return json_err("invalid string argument");
     };
     let engine = unsafe { &*handle };
-    match engine.rt.block_on(engine.adb.pair_wireless(hp, c)) {
+    match engine.run_blocking(engine.adb.pair_wireless(hp, c)) {
         Ok(out) => json_ok(out),
         Err(e) => json_err(e),
     }
@@ -241,18 +289,44 @@ pub extern "C" fn meld_enforce_safe_min_volume(
         return json_err("invalid serial");
     };
     let engine = unsafe { &*handle };
-    match engine.rt.block_on(engine.adb.enforce_minimum_safe_volume(s)) {
+    match engine.run_blocking(engine.adb.enforce_minimum_safe_volume(s)) {
         Ok(()) => json_ok("volume clamped to minimum safe level"),
         Err(e) => json_err(e),
     }
 }
 
+fn emit_control_to_callback(
+    callbacks: &RwLock<CallbackSink>,
+    serial_c: &CString,
+    msg: &ControlMessage,
+) {
+    if let Ok(json) = serde_json::to_string(msg) {
+        if let Ok(c_json) = CString::new(json) {
+            let cb = callbacks.read();
+            if let Some(f) = cb.on_control {
+                f(cb.user_data as *mut c_void, serial_c.as_ptr(), c_json.as_ptr());
+            }
+        }
+    }
+}
+
 fn attach_session_pump(engine: &MeldEngine, sess: Arc<MeldSession>) {
+    let Some(ref rt) = engine.rt else {
+        return;
+    };
     let callbacks = engine.callbacks.clone();
+    // Subscribe BEFORE checking cached device_hello so zero DeviceHello messages can slip through!
     let mut rx = sess.subscribe();
+    let initial_hello = sess.device_hello.read().clone();
     let serial_c = CString::new(sess.serial.clone()).unwrap_or_default();
 
-    engine.rt.spawn(async move {
+    rt.spawn(async move {
+        let mut hello_delivered = false;
+        if let Some(ref hello_msg) = initial_hello {
+            emit_control_to_callback(&callbacks, &serial_c, hello_msg);
+            hello_delivered = true;
+        }
+
         loop {
             let ev = match rx.recv().await {
                 Ok(e) => e,
@@ -261,14 +335,13 @@ fn attach_session_pump(engine: &MeldEngine, sess: Arc<MeldSession>) {
             };
             match ev {
                 SessionEvent::Control(msg) => {
-                    if let Ok(json) = serde_json::to_string(&msg) {
-                        if let Ok(c_json) = CString::new(json) {
-                            let cb = callbacks.read();
-                            if let Some(f) = cb.on_control {
-                                f(cb.user_data as *mut c_void, serial_c.as_ptr(), c_json.as_ptr());
-                            }
+                    if matches!(msg, ControlMessage::DeviceHello { .. }) {
+                        if hello_delivered {
+                            continue;
                         }
+                        hello_delivered = true;
                     }
+                    emit_control_to_callback(&callbacks, &serial_c, &msg);
                 }
                 SessionEvent::VideoFrame(b) => dispatch_bin(&callbacks, &serial_c, 0x02, &b),
                 SessionEvent::AudioFrame(b) => dispatch_bin(&callbacks, &serial_c, 0x03, &b),
@@ -329,7 +402,7 @@ pub extern "C" fn meld_connect_usb_device(
         "linux"
     };
 
-    let res = engine.rt.block_on(async {
+    let res = engine.run_blocking(async {
         let local_port = engine
             .adb
             .bootstrap_device_server(ser, Path::new(dex), apk_opt.as_deref(), 27185)
@@ -340,8 +413,8 @@ pub extern "C" fn meld_connect_usb_device(
 
     match res {
         Ok(sess) => {
-            attach_session_pump(engine, sess.clone());
-            engine.sessions.write().insert(ser.to_string(), sess);
+            engine.sessions.write().insert(ser.to_string(), sess.clone());
+            attach_session_pump(engine, sess);
             json_ok(serde_json::json!({"serial": ser, "transport": "usb_adb"}))
         }
         Err(e) => json_err(e),
@@ -368,13 +441,10 @@ pub extern "C" fn meld_connect_tcp_endpoint(
     } else {
         "linux"
     };
-    match engine
-        .rt
-        .block_on(MeldSession::connect_tcp(ser.to_string(), hp, platform))
-    {
+    match engine.run_blocking(MeldSession::connect_tcp(ser.to_string(), hp, platform)) {
         Ok(sess) => {
-            attach_session_pump(engine, sess.clone());
-            engine.sessions.write().insert(ser.to_string(), sess);
+            engine.sessions.write().insert(ser.to_string(), sess.clone());
+            attach_session_pump(engine, sess);
             json_ok(serde_json::json!({"serial": ser, "endpoint": hp}))
         }
         Err(e) => json_err(e),
@@ -418,10 +488,13 @@ pub extern "C" fn meld_send_control_json(
         Err(e) => return json_err(format!("invalid ControlMessage JSON: {e}")),
     };
     let engine = unsafe { &*handle };
+    if engine.shutting_down.load(Ordering::SeqCst) {
+        return json_err("engine is shutting down");
+    }
     let Some(sess) = engine.sessions.read().get(ser).cloned() else {
         return json_err("session not found");
     };
-    match engine.rt.block_on(sess.send_control(&msg)) {
+    match sess.send_control_nonblocking(&msg) {
         Ok(()) => json_ok(true),
         Err(e) => json_err(e),
     }
@@ -575,7 +648,7 @@ pub extern "C" fn meld_set_clipboard(
     let Some(sess) = engine.sessions.read().get(ser).cloned() else {
         return -1;
     };
-    match engine.rt.block_on(sess.set_clipboard_dedup(m, text, img, sha)) {
+    match engine.run_blocking(sess.set_clipboard_dedup(m, text, img, sha)) {
         Ok(_) => 0,
         Err(_) => -1,
     }
@@ -597,7 +670,7 @@ pub extern "C" fn meld_fs_list_dir_json(
     let Some(sess) = engine.sessions.read().get(ser).cloned() else {
         return json_err("session not found");
     };
-    match engine.rt.block_on(sess.fs_list_dir(rp)) {
+    match engine.run_blocking(sess.fs_list_dir(rp)) {
         Ok(entries) => json_ok(entries),
         Err(e) => json_err(e),
     }
@@ -623,7 +696,7 @@ pub extern "C" fn meld_fs_read_range(
     let Some(sess) = engine.sessions.read().get(ser).cloned() else {
         return -1;
     };
-    match engine.rt.block_on(sess.fs_read_range(rp, offset, length)) {
+    match engine.run_blocking(sess.fs_read_range(rp, offset, length)) {
         Ok(bytes) => {
             let mut vec = bytes.to_vec();
             vec.shrink_to_fit();
@@ -664,7 +737,7 @@ pub extern "C" fn meld_fs_write_file(
     let Some(sess) = engine.sessions.read().get(ser).cloned() else {
         return -1;
     };
-    if engine.rt.block_on(sess.fs_write_file(rp, data)).is_ok() {
+    if engine.run_blocking(sess.fs_write_file(rp, data)).is_ok() {
         0
     } else {
         -1
@@ -695,10 +768,7 @@ pub extern "C" fn meld_install_package_json(
         return json_err("invalid arguments");
     };
     let engine = unsafe { &*handle };
-    match engine
-        .rt
-        .block_on(engine.adb.install_package_bundle(ser, Path::new(p)))
-    {
+    match engine.run_blocking(engine.adb.install_package_bundle(ser, Path::new(p))) {
         Ok(meta) => json_ok(meta),
         Err(e) => json_err(e),
     }
@@ -719,10 +789,11 @@ pub extern "C" fn meld_start_web_host(
     let engine = unsafe { &*handle };
     let bind: SocketAddr = ([0, 0, 0, 0], if port == 0 { 27184 } else { port }).into();
     let sessions = engine.sessions.clone();
-    match engine
-        .rt
-        .block_on(start_web_desktop_host(bind, PathBuf::from(root_str), sessions))
-    {
+    match engine.run_blocking(start_web_desktop_host(
+        bind,
+        PathBuf::from(root_str),
+        sessions,
+    )) {
         Ok(host) => {
             let addr = host.listen_addr.to_string();
             let code = host.pairing_code.read().clone();
