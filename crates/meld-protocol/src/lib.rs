@@ -11,6 +11,15 @@ fn default_true() -> bool {
     true
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<T>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 #[derive(Debug, Error)]
 pub enum ProtocolError {
     #[error("invalid wire magic: 0x{0:04X}")]
@@ -587,7 +596,7 @@ pub enum ControlMessage {
     },
     RotateMainDisplay,
     OpenMeldAppDisplay {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         package_name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         activity: Option<String>,
@@ -639,6 +648,16 @@ pub enum ControlMessage {
     DisplayClosed {
         #[serde(default)]
         display_id: i32,
+    },
+    DisplayOpenFailed {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        package_name: String,
+        #[serde(default)]
+        user_id: i32,
+        #[serde(default)]
+        is_virtual: bool,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        error: String,
     },
     ForegroundAppChanged {
         #[serde(default)]
@@ -907,7 +926,7 @@ pub enum ControlMessage {
         apps: Vec<AppEntry>,
     },
     LaunchApp {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         package_name: String,
         #[serde(default)]
         in_meld_window: bool,
@@ -1489,6 +1508,12 @@ mod tests {
                 opened: true,
             },
             ControlMessage::RotateMainDisplay,
+            ControlMessage::DisplayOpenFailed {
+                package_name: "com.coolapk.market".into(),
+                user_id: 10,
+                is_virtual: true,
+                error: "VirtualDisplay creation failed".into(),
+            },
             ControlMessage::InputTestEcho {
                 text: "ok".into(),
             },
@@ -1573,6 +1598,55 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+
+        // DisplayOpenFailed backwards-compatible defaults + null resilience + realtime priority routing
+        for partial_failed in [
+            r#"{"type":"display_open_failed"}"#,
+            r#"{"type":"display_open_failed","package_name":null,"user_id":0,"is_virtual":false,"error":null}"#,
+        ] {
+            match serde_json::from_str::<ControlMessage>(partial_failed).unwrap() {
+                ControlMessage::DisplayOpenFailed {
+                    package_name,
+                    user_id,
+                    is_virtual,
+                    error,
+                } => {
+                    assert!(package_name.is_empty());
+                    assert_eq!(user_id, 0);
+                    assert!(!is_virtual);
+                    assert!(error.is_empty());
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+
+        assert!(ControlMessage::OpenMeldAppDisplay {
+            package_name: "com.coolapk.market".into(),
+            activity: None,
+            width: 960,
+            height: 1280,
+            dpi: 240,
+            bitrate_bps: 8_000_000,
+            pins_density: false,
+            user_id: 10,
+        }
+        .is_realtime_priority());
+        assert!(ControlMessage::OpenMainDisplay {
+            max_size: 1600,
+            bitrate_bps: 8_000_000,
+            max_fps: 60,
+        }
+        .is_realtime_priority());
+        assert!(ControlMessage::CloseDisplay { display_id: 3 }.is_realtime_priority());
+        assert!(ControlMessage::LaunchApp {
+            package_name: "com.android.calendar".into(),
+            in_meld_window: false,
+            width: 0,
+            height: 0,
+            dpi: 0,
+            user_id: 0,
+        }
+        .is_realtime_priority());
     }
 
     #[test]

@@ -382,22 +382,32 @@ fn attach_session_pump(engine: &MeldEngine, sess: Arc<MeldSession>) {
         }
     }
 
-    // Subscribe BOTH independent channels BEFORE checking cached `device_hello` so zero frames can slip through!
+    // Subscribe BOTH independent channels BEFORE checking cached `device_hello` / `is_connected`
+    // (`rx_ctrl` uses `subscribe_control()`, 1024-slot lossless control channel isolated from video/audio frames!)
     let mut rx_bin = sess.subscribe();
-    let mut rx_ctrl = sess.subscribe();
+    let mut rx_ctrl = sess.subscribe_control();
     let initial_hello = sess.device_hello.read().clone();
 
     let callbacks_bin = engine.callbacks.clone();
     let shutting_bin = engine.shutting_down.clone();
     let serial_bin = CString::new(sess.serial.clone()).unwrap_or_default();
+    let sess_bin = sess.clone();
 
     // 1) Dedicated Ultra-Low-Latency Binary Media Pump (`VideoH264`, `AudioPcm`, `CallAudioPcm`, `CameraH264`, `WidgetFrame`):
     //    NEVER stalls behind large `ControlJson` serialization or C# `JsonDocument` parsing (e.g. 73-icon `ListAppsResponse`)!
     let bin_join = rt.spawn(async move {
+        if !sess_bin.is_connected() {
+            return;
+        }
         loop {
             let ev = match rx_bin.recv().await {
                 Ok(e) => e,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if !sess_bin.is_connected() {
+                        break;
+                    }
+                    continue;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             };
             match ev {
@@ -422,22 +432,78 @@ fn attach_session_pump(engine: &MeldEngine, sess: Arc<MeldSession>) {
         }
     });
 
-    // 2) Dedicated Control JSON Pump (`DeviceHello`, `ListAppsResponse`, `StorageAnalyzeResponse`, `Disconnected`, etc.)
+    // 2) Dedicated Control JSON Pump (`DeviceHello`, `DisplayOpened`, `DisplayOpenFailed`, `ListAppsResponse`, `Disconnected`, etc.)
     let callbacks_ctrl = engine.callbacks.clone();
     let shutting_ctrl = engine.shutting_down.clone();
-    let serial_ctrl = CString::new(sess.serial.clone()).unwrap_or_default();
+    let sessions_ctrl = engine.sessions.clone();
+    let sess_ctrl = sess.clone();
+    let serial_str = sess.serial.clone();
+    let serial_ctrl = CString::new(serial_str.clone()).unwrap_or_default();
 
     let ctrl_join = rt.spawn(async move {
+        let handle_disconnect = |reason: String| {
+            let should_notify = {
+                let mut map = sessions_ctrl.write();
+                match map.get(&serial_str) {
+                    Some(current) if Arc::ptr_eq(current, &sess_ctrl) => {
+                        map.remove(&serial_str);
+                        true
+                    }
+                    None => true,
+                    Some(_) => {
+                        // A newly reconnected MeldSession has already replaced `sess_ctrl`!
+                        // Never evict the newer session and do not emit a stale disconnect for it.
+                        false
+                    }
+                }
+            };
+            sess_ctrl.shutdown();
+            if should_notify {
+                if let Some((user_data, f)) =
+                    snapshot_control_cb(&callbacks_ctrl, &shutting_ctrl)
+                {
+                    let payload = serde_json::json!({
+                        "type": "session_disconnected",
+                        "serial": &serial_str,
+                        "reason": reason,
+                    })
+                    .to_string();
+                    if let Ok(c_json) = CString::new(payload) {
+                        if !shutting_ctrl.load(Ordering::Acquire) {
+                            f(user_data as *mut c_void, serial_ctrl.as_ptr(), c_json.as_ptr());
+                        }
+                    }
+                }
+            }
+        };
+
         let mut hello_delivered = false;
         if let Some(ref hello_msg) = initial_hello {
             emit_control_to_callback(&callbacks_ctrl, &shutting_ctrl, &serial_ctrl, hello_msg);
             hello_delivered = true;
         }
 
+        if !sess_ctrl.is_connected() {
+            let reason = sess_ctrl
+                .disconnect_reason()
+                .unwrap_or_else(|| "session closed".to_string());
+            handle_disconnect(reason);
+            return;
+        }
+
         loop {
             let ev = match rx_ctrl.recv().await {
                 Ok(e) => e,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if !sess_ctrl.is_connected() {
+                        let reason = sess_ctrl
+                            .disconnect_reason()
+                            .unwrap_or_else(|| "session closed".to_string());
+                        handle_disconnect(reason);
+                        break;
+                    }
+                    continue;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             };
             match ev {
@@ -462,18 +528,7 @@ fn attach_session_pump(engine: &MeldEngine, sess: Arc<MeldSession>) {
                     }
                 }
                 SessionEvent::Disconnected(reason) => {
-                    if let Some((user_data, f)) =
-                        snapshot_control_cb(&callbacks_ctrl, &shutting_ctrl)
-                    {
-                        let payload =
-                            serde_json::json!({"type": "disconnected", "reason": reason})
-                                .to_string();
-                        if let Ok(c_json) = CString::new(payload) {
-                            if !shutting_ctrl.load(Ordering::Acquire) {
-                                f(user_data as *mut c_void, serial_ctrl.as_ptr(), c_json.as_ptr());
-                            }
-                        }
-                    }
+                    handle_disconnect(reason);
                     break;
                 }
                 SessionEvent::VideoFrame(_)
@@ -1164,6 +1219,142 @@ mod tests {
             )
         );
 
+        meld_engine_destroy(eng);
+        assert_eq!(meld_debug_live_allocations(), baseline);
+    }
+
+    extern "C" fn capture_control_json_cb(
+        user_data: *mut c_void,
+        serial_utf8: *const c_char,
+        control_json_utf8: *const c_char,
+    ) {
+        if user_data.is_null() || serial_utf8.is_null() || control_json_utf8.is_null() {
+            return;
+        }
+        let sink = unsafe { &*(user_data as *const Mutex<Vec<(String, String)>>) };
+        let ser = unsafe { CStr::from_ptr(serial_utf8).to_string_lossy().into_owned() };
+        let js = unsafe { CStr::from_ptr(control_json_utf8).to_string_lossy().into_owned() };
+        sink.lock().push((ser, js));
+    }
+
+    #[test]
+    fn session_disconnect_evicts_dead_session_emits_callback_and_preserves_reconnected_session() {
+        let _guard = FFI_TEST_LOCK.lock();
+        let baseline = meld_debug_live_allocations();
+        let eng = meld_engine_create(37185);
+        assert!(!eng.is_null());
+
+        let events: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        meld_register_callbacks(
+            eng,
+            (&events as *const Mutex<Vec<(String, String)>>) as *mut c_void,
+            Some(capture_control_json_cb),
+            None,
+        );
+
+        let (addr1, drop_tx1) = {
+            let engine_ref = unsafe { &*eng };
+            let rt = engine_ref.rt.as_ref().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let bound = rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let local = listener.local_addr().unwrap();
+                tokio::spawn(async move {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let _hello = meld_protocol::WireFrame::read_from(&mut sock).await.unwrap();
+                    let _ = rx.await;
+                    drop(sock);
+                });
+                local
+            });
+            (bound, tx)
+        };
+
+        let ser_c = CString::new("USB_DROP_DEV").unwrap();
+        let hp1_c = CString::new(addr1.to_string()).unwrap();
+        let conn1_ptr = meld_connect_tcp_endpoint(eng, ser_c.as_ptr(), hp1_c.as_ptr());
+        meld_string_free(conn1_ptr);
+
+        // Drop remote socket #1 -> must evict dead session from engine.sessions and emit session_disconnected!
+        let _ = drop_tx1.send(());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_disconnect = false;
+        while std::time::Instant::now() < deadline {
+            {
+                let guard = events.lock();
+                for (ser, js) in guard.iter() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(js) {
+                        if v["type"] == "session_disconnected" {
+                            assert_eq!(ser, "USB_DROP_DEV");
+                            assert_eq!(v["serial"], "USB_DROP_DEV");
+                            assert!(!v["reason"].as_str().unwrap_or("").is_empty());
+                            saw_disconnect = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if saw_disconnect {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_disconnect, "expected session_disconnected callback");
+
+        let engine_ref = unsafe { &*eng };
+        assert!(
+            engine_ref.sessions.read().get("USB_DROP_DEV").is_none(),
+            "dead MeldSession must be evicted from engine.sessions"
+        );
+        let open_c = CString::new(
+            r#"{"type":"open_meld_app_display","package_name":"com.coolapk.market","user_id":10,"width":960,"height":1280,"dpi":240,"bitrate_bps":8000000}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            meld_post_control_json(eng, ser_c.as_ptr(), open_c.as_ptr()),
+            -1,
+            "meld_post_control_json must return -1 once dead session is evicted so C# auto-reconnects"
+        );
+
+        // Reconnect to a fresh server #2 and verify post_control_json succeeds cleanly (`0`)
+        let (addr2, server2_rx) = {
+            let rt = engine_ref.rt.as_ref().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let bound = rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let local = listener.local_addr().unwrap();
+                tokio::spawn(async move {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let _hello = meld_protocol::WireFrame::read_from(&mut sock).await.unwrap();
+                    let cmd = meld_protocol::WireFrame::read_from(&mut sock).await.unwrap();
+                    let parsed: ControlMessage = serde_json::from_slice(&cmd.payload).unwrap();
+                    let _ = tx.send(parsed);
+                });
+                local
+            });
+            (bound, rx)
+        };
+        let hp2_c = CString::new(addr2.to_string()).unwrap();
+        let conn2_ptr = meld_connect_tcp_endpoint(eng, ser_c.as_ptr(), hp2_c.as_ptr());
+        meld_string_free(conn2_ptr);
+
+        assert_eq!(
+            meld_post_control_json(eng, ser_c.as_ptr(), open_c.as_ptr()),
+            0
+        );
+        match server2_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            ControlMessage::OpenMeldAppDisplay {
+                package_name,
+                user_id,
+                ..
+            } => {
+                assert_eq!(package_name, "com.coolapk.market");
+                assert_eq!(user_id, 10);
+            }
+            other => panic!("expected OpenMeldAppDisplay, got {other:?}"),
+        }
+
+        meld_register_callbacks(eng, ptr::null_mut(), None, None);
         meld_engine_destroy(eng);
         assert_eq!(meld_debug_live_allocations(), baseline);
     }

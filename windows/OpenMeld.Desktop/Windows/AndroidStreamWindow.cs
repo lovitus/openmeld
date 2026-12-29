@@ -60,6 +60,11 @@ public sealed class AndroidStreamWindow : Window
     private double _aspect = PhoneScreenSizing.FallbackPortraitAspect;
     private bool _landscape;
     private bool _hasReceivedFirstFrame;
+    private int _firstVideoPacketDismissed;
+    private bool _displayOpenedAcked;
+    private bool _sessionDisconnectedNeedsReopen;
+    private int _launchWatchdogStage;
+    private readonly DispatcherTimer _launchWatchdogTimer;
     private bool _programmaticSizing;
     private bool _userInteractiveResizing;
 
@@ -633,10 +638,14 @@ public sealed class AndroidStreamWindow : Window
         _smoothResizeAnimTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(15) };
         _smoothResizeAnimTimer.Tick += OnSmoothResizeAnimTick;
 
-        // Note: Do NOT start _frameAckTimer here! It arms on-demand when OnRawVideoFrame receives packets
-        // and stops automatically in FlushCoalescedFrameAck when the Android screen is static (0 idle CPU wakeups/sec).
+        // Note: Do NOT start _frameAckTimer or _launchWatchdogTimer here! _frameAckTimer arms on-demand when
+        // OnRawVideoFrame receives packets, and _launchWatchdogTimer arms only while awaiting the first frame
+        // and stops immediately once _hasReceivedFirstFrame becomes true (0.0000% steady-state idle CPU).
         _frameAckTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
         _frameAckTimer.Tick += (_, _) => FlushCoalescedFrameAck();
+
+        _launchWatchdogTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3.5) };
+        _launchWatchdogTimer.Tick += OnLaunchWatchdogTick;
 
         SizeChanged += (_, _) =>
         {
@@ -1181,36 +1190,27 @@ public sealed class AndroidStreamWindow : Window
     {
         if (string.IsNullOrEmpty(targetPkg)) return;
         _appConfirmedOnVirtualDisplay = false;
+        _sessionDisconnectedNeedsReopen = false;
+        _compatIssueBanner.Visibility = Visibility.Collapsed;
         if (_displayId > 0)
         {
             int oldId = _displayId;
             _displayId = -1;
+            MeldClientController.Instance.DisplayClaims.Release(_serial, oldId, this);
             MeldClientController.Instance.UnregisterVideoSink(_serial, oldId);
             MeldClientController.Instance.SendControl(_serial, new { type = "close_display", display_id = oldId });
         }
 
+        _stageOverlay?.HideRelaunchVeil();
         if (showLaunchingVeil)
         {
-            _hasReceivedFirstFrame = false;
             EnsureStageOverlay();
             _stageOverlay?.ShowLaunchingVeil(_friendlyAppLabel, _appIcon);
             SyncOverlayPosition();
         }
 
-        var vp = ComputeCurrentFusionViewport(out bool pinsDensity);
-        _lastSentFusionViewport = (vp, pinsDensity);
-        _resBadgeText.Text = $"{vp.Width}×{vp.Height}";
-        MeldClientController.Instance.SendControl(_serial, new
-        {
-            type = "open_meld_app_display",
-            package_name = targetPkg,
-            user_id = _userId,
-            width = vp.Width,
-            height = vp.Height,
-            dpi = vp.DensityDpi,
-            bitrate_bps = FusionBitrateBps,
-            pins_density = pinsDensity
-        });
+        ResetFirstFrameAndArmWatchdog();
+        DispatchOpenDisplayCommand(targetPkg);
     }
 
     private void OpenNavigationShortcutsDialog()
@@ -1681,12 +1681,26 @@ public sealed class AndroidStreamWindow : Window
         _maxRestoreCaptionBtn.ToolTip = WindowState == WindowState.Maximized ? "向下还原" : "最大化";
     }
 
-    private void SendInitialOpenRequestIfNeeded()
+    private void ResetFirstFrameAndArmWatchdog()
     {
-        if (!_autoRequestOpenOnLoaded || _streamOpenSent) return;
-        _streamOpenSent = true;
+        _hasReceivedFirstFrame = false;
+        Interlocked.Exchange(ref _firstVideoPacketDismissed, 0);
+        _launchWatchdogStage = 0;
+        _launchWatchdogTimer.Stop();
+        _launchWatchdogTimer.Interval = TimeSpan.FromSeconds(3.5);
+        _launchWatchdogTimer.Start();
+    }
 
-        if (_isMeldVirtualApp && !string.IsNullOrEmpty(_packageName))
+    private void StopLaunchWatchdog()
+    {
+        _launchWatchdogTimer.Stop();
+        _launchWatchdogStage = 0;
+    }
+
+    private void DispatchOpenDisplayCommand(string? overridePkg = null)
+    {
+        string? targetPkg = overridePkg ?? _packageName;
+        if (_isMeldVirtualApp && !string.IsNullOrEmpty(targetPkg))
         {
             var vp = ComputeCurrentFusionViewport(out bool pinsDensity);
             _lastSentFusionViewport = (vp, pinsDensity);
@@ -1694,7 +1708,7 @@ public sealed class AndroidStreamWindow : Window
             MeldClientController.Instance.SendControl(_serial, new
             {
                 type = "open_meld_app_display",
-                package_name = _packageName,
+                package_name = targetPkg,
                 user_id = _userId,
                 width = vp.Width,
                 height = vp.Height,
@@ -1713,6 +1727,99 @@ public sealed class AndroidStreamWindow : Window
                 max_fps = 60
             });
         }
+    }
+
+    private void SendInitialOpenRequestIfNeeded() => SendInitialOpenRequest(forceRetry: false);
+
+    private void SendInitialOpenRequest(bool forceRetry)
+    {
+        if (!forceRetry && (!_autoRequestOpenOnLoaded || _streamOpenSent)) return;
+        _streamOpenSent = true;
+        _sessionDisconnectedNeedsReopen = false;
+        if (!_isMeldVirtualApp)
+        {
+            _displayOpenedAcked = false;
+        }
+
+        if (forceRetry)
+        {
+            _compatIssueBanner.Visibility = Visibility.Collapsed;
+            EnsureStageOverlay();
+            _stageOverlay?.HideRelaunchVeil();
+            _stageOverlay?.ShowLaunchingVeil(_friendlyAppLabel, _appIcon);
+            SyncOverlayPosition();
+        }
+
+        ResetFirstFrameAndArmWatchdog();
+        DispatchOpenDisplayCommand();
+    }
+
+    private void ReconnectAndReopenStream()
+    {
+        MeldClientController.Instance.ResetReconnectCooldown(_serial);
+        if (_isMeldVirtualApp && !string.IsNullOrEmpty(_packageName))
+        {
+            OpenOrRebindFusionVirtualDisplay(_packageName, showLaunchingVeil: true);
+        }
+        else
+        {
+            SendInitialOpenRequest(forceRetry: true);
+        }
+        _streamHost.FocusNativeSurface();
+    }
+
+    private void OnLaunchWatchdogTick(object? sender, EventArgs e)
+    {
+        if (_hasReceivedFirstFrame)
+        {
+            StopLaunchWatchdog();
+            return;
+        }
+
+        if (_launchWatchdogStage == 0)
+        {
+            // +3.5s one-shot recovery step; next tick is at +8.0s (+4.5s later).
+            _launchWatchdogStage = 1;
+            _launchWatchdogTimer.Interval = TimeSpan.FromSeconds(4.5);
+
+            if (_isMeldVirtualApp)
+            {
+                if (_displayId < 0)
+                {
+                    MeldClientController.Instance.Log($"画面看门狗 (+3.5s): 未收到 display_opened，自动重试打开 {_packageName} (User {_userId})");
+                    DispatchOpenDisplayCommand();
+                }
+                else
+                {
+                    MeldClientController.Instance.SendControl(_serial, new { type = "request_sync_frame", display_id = _displayId });
+                }
+            }
+            else
+            {
+                if (_displayId < 0 || !_displayOpenedAcked)
+                {
+                    MeldClientController.Instance.Log("画面看门狗 (+3.5s): 主屏尚未就绪，自动重试 open_main_display");
+                    DispatchOpenDisplayCommand();
+                }
+                else
+                {
+                    MeldClientController.Instance.SendControl(_serial, new { type = "request_sync_frame", display_id = _displayId });
+                }
+            }
+            return;
+        }
+
+        // +8.0s still no video frame -> stop watchdog (0 idle CPU!) and present interactive RelaunchVeil.
+        StopLaunchWatchdog();
+        EnsureStageOverlay();
+        _stageOverlay?.HideLaunchingVeil();
+        _stageOverlay?.ShowRelaunchVeil(
+            _friendlyAppLabel,
+            _appIcon,
+            ReconnectAndReopenStream,
+            $"{_friendlyAppLabel} 画面建立超时",
+            "重新连接并启动");
+        SyncOverlayPosition();
     }
 
     /// <summary>
@@ -1888,8 +1995,13 @@ public sealed class AndroidStreamWindow : Window
     {
         if (_displayId >= 0)
         {
+            if (_displayId != displayId)
+            {
+                MeldClientController.Instance.DisplayClaims.Release(_serial, _displayId, this);
+            }
             MeldClientController.Instance.UnregisterVideoSink(_serial, _displayId);
         }
+        MeldClientController.Instance.DisplayClaims.TryClaim(_serial, displayId, this);
         _frameAckTimer.Stop();
         Interlocked.Exchange(ref _frameAckArmed, 0);
         _displayId = displayId;
@@ -1929,6 +2041,24 @@ public sealed class AndroidStreamWindow : Window
             }
         }
         _streamHost.SubmitH264NalPtr(nalPtr, nalLen, ptsUs, width, height);
+
+        if (!isConfig
+            && Volatile.Read(ref _firstVideoPacketDismissed) == 0
+            && Interlocked.CompareExchange(ref _firstVideoPacketDismissed, 1, 0) == 0)
+        {
+            int pktW = width;
+            int pktH = height;
+            Dispatcher.BeginInvoke(() =>
+            {
+                _hasReceivedFirstFrame = true;
+                StopLaunchWatchdog();
+                if (pktW > 0 && pktH > 0)
+                {
+                    _resBadgeText.Text = $"{pktW}×{pktH}";
+                }
+                _stageOverlay?.HideLaunchingVeil();
+            });
+        }
     }
 
     private void FlushCoalescedFrameAck()
@@ -1965,6 +2095,24 @@ public sealed class AndroidStreamWindow : Window
         }
     }
 
+    private void ApplyReportedDisplayDimensions(int vw, int vh)
+    {
+        if (vw <= 0 || vh <= 0) return;
+        bool sizeChanged = vw != _remoteWidth || vh != _remoteHeight;
+        _remoteWidth = vw;
+        _remoteHeight = vh;
+        _landscape = vw > vh;
+        _aspect = (double)vw / vh;
+        _resBadgeText.Text = $"{vw}×{vh}";
+
+        if (!_isMeldVirtualApp && sizeChanged && !_isFullScreen && WindowState != WindowState.Maximized)
+        {
+            RebuildPhoneScreenLayout();
+            ResizePhoneScreenForVideo(keepCenter: true, animate: false);
+            UpdatePhoneRoundedStageMask();
+        }
+    }
+
     private void OnDecodedResolutionUpdated(int vw, int vh)
     {
         if (vw <= 0 || vh <= 0) return;
@@ -1978,6 +2126,8 @@ public sealed class AndroidStreamWindow : Window
         _landscape = newLandscape;
         _aspect = (double)vw / vh;
         _hasReceivedFirstFrame = true;
+        Interlocked.Exchange(ref _firstVideoPacketDismissed, 1);
+        StopLaunchWatchdog();
         _resBadgeText.Text = $"{vw}×{vh}";
         _stageOverlay?.HideLaunchingVeil();
 
@@ -2563,15 +2713,24 @@ public sealed class AndroidStreamWindow : Window
 
         if (type == "display_opened")
         {
-            string? openedPkg = node["package_name"]?.GetValue<string>();
-            int openedUserId = Math.Max(0, node["user_id"]?.GetValue<int>() ?? 0);
-            int id = node["display_id"]?.GetValue<int>() ?? 0;
-            int w = node["width"]?.GetValue<int>() ?? 0;
-            int h = node["height"]?.GetValue<int>() ?? 0;
-            int openedDpi = node["dpi"]?.GetValue<int>() ?? 0;
+            var match = StreamWindowEventMatcher.EvaluateDisplayOpened(
+                _serial,
+                _isMeldVirtualApp,
+                _displayId,
+                _packageName,
+                _userId,
+                this,
+                serial,
+                node,
+                MeldClientController.Instance.DisplayClaims);
 
-            if (_isMeldVirtualApp && _displayId < 0 && openedPkg == _packageName && openedUserId == _userId)
+            if (match.Kind == DisplayOpenedMatchKind.ClaimedNewVirtualDisplay)
             {
+                int id = match.DisplayId;
+                int w = match.Width;
+                int h = match.Height;
+                int openedDpi = match.Dpi;
+
                 BindDisplayId(id);
                 if (!string.IsNullOrEmpty(_packageName))
                 {
@@ -2579,13 +2738,21 @@ public sealed class AndroidStreamWindow : Window
                 }
                 Dispatcher.BeginInvoke(() =>
                 {
+                    _compatIssueBanner.Visibility = Visibility.Collapsed;
                     _stageOverlay?.HideRelaunchVeil();
                     if (w > 0 && h > 0)
                     {
                         int effDpi = openedDpi > 0 ? openedDpi : (_lastSentFusionViewport?.Viewport.DensityDpi ?? 192);
                         bool effPins = _lastSentFusionViewport?.PinsDensity ?? MeldPreferences.Instance.IsCompatibilityEnabledForApp(AppKey);
                         _lastSentFusionViewport = (new MirrorViewport(w, h, effDpi), effPins);
-                        OnDecodedResolutionUpdated(w, h);
+                        if (_hasReceivedFirstFrame)
+                        {
+                            OnDecodedResolutionUpdated(w, h);
+                        }
+                        else
+                        {
+                            ApplyReportedDisplayDimensions(w, h);
+                        }
                     }
                     MeldClientController.Instance.SendControl(_serial, new { type = "set_forwarded_insets", display_id = id, top_px = 0 });
                     MeldClientController.Instance.SendControl(_serial, new { type = "set_display_night_mode", display_id = id, dark_mode = _darkModeSyncEnabled });
@@ -2594,10 +2761,82 @@ public sealed class AndroidStreamWindow : Window
                     _streamHost.FocusNativeSurface();
                 });
             }
-            else if (id == _displayId && w > 0 && h > 0)
+            else if (match.Kind == DisplayOpenedMatchKind.UpdatedBoundDisplay)
             {
-                Dispatcher.BeginInvoke(() => OnDecodedResolutionUpdated(w, h));
+                if (!_isMeldVirtualApp)
+                {
+                    _displayOpenedAcked = true;
+                }
+                if (match.Width > 0 && match.Height > 0)
+                {
+                    int w = match.Width;
+                    int h = match.Height;
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        if (_hasReceivedFirstFrame)
+                        {
+                            OnDecodedResolutionUpdated(w, h);
+                        }
+                        else
+                        {
+                            ApplyReportedDisplayDimensions(w, h);
+                        }
+                    });
+                }
             }
+        }
+        else if (type == "display_open_failed")
+        {
+            var (matched, errText) = StreamWindowEventMatcher.EvaluateDisplayOpenFailed(
+                _serial,
+                _isMeldVirtualApp,
+                _displayId,
+                _hasReceivedFirstFrame,
+                _packageName,
+                _userId,
+                serial,
+                node);
+
+            if (matched)
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    StopLaunchWatchdog();
+                    _compatIssueText.Text = string.IsNullOrEmpty(errText)
+                        ? "画面启动失败，请点击下方按钮重新连接并启动。"
+                        : $"画面启动失败：{errText}";
+                    _compatIssueBanner.Visibility = Visibility.Visible;
+                    EnsureStageOverlay();
+                    _stageOverlay?.HideLaunchingVeil();
+                    _stageOverlay?.ShowRelaunchVeil(
+                        _friendlyAppLabel,
+                        _appIcon,
+                        ReconnectAndReopenStream,
+                        $"{_friendlyAppLabel} 启动失败",
+                        "重新连接并启动");
+                    SyncOverlayPosition();
+                });
+            }
+        }
+        else if (type == "session_disconnected")
+        {
+            _sessionDisconnectedNeedsReopen = true;
+            if (_isMeldVirtualApp && _displayId > 0)
+            {
+                int oldId = _displayId;
+                _displayId = -1;
+                MeldClientController.Instance.DisplayClaims.Release(_serial, oldId, this);
+                MeldClientController.Instance.UnregisterVideoSink(_serial, oldId);
+            }
+            else if (!_isMeldVirtualApp)
+            {
+                _displayOpenedAcked = false;
+            }
+            Dispatcher.BeginInvoke(() =>
+            {
+                _resBadgeText.Text = "重连中";
+                ResetFirstFrameAndArmWatchdog();
+            });
         }
         else if (type == "display_task_changed" && _isMeldVirtualApp && !string.IsNullOrEmpty(_packageName))
         {
@@ -2646,6 +2885,21 @@ public sealed class AndroidStreamWindow : Window
                 if (!_isMeldVirtualApp)
                 {
                     UpdatePhoneRoundedStageMask();
+                }
+                if (_sessionDisconnectedNeedsReopen)
+                {
+                    _sessionDisconnectedNeedsReopen = false;
+                    if (_isMeldVirtualApp && !string.IsNullOrEmpty(_packageName))
+                    {
+                        OpenOrRebindFusionVirtualDisplay(_packageName, showLaunchingVeil: !_hasReceivedFirstFrame);
+                    }
+                    else if (!_isMeldVirtualApp && _autoRequestOpenOnLoaded)
+                    {
+                        _streamOpenSent = true;
+                        _displayOpenedAcked = false;
+                        ResetFirstFrameAndArmWatchdog();
+                        DispatchOpenDisplayCommand();
+                    }
                 }
             });
         }
@@ -2851,6 +3105,7 @@ public sealed class AndroidStreamWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         ReleaseAllHeldGameInputs();
+        StopLaunchWatchdog();
         _resizeThrottleTimer.Stop();
         _zoomCommitTimer.Stop();
         _resizeBadgeSettleTimer.Stop();
@@ -2893,6 +3148,7 @@ public sealed class AndroidStreamWindow : Window
 
         if (_displayId >= 0)
         {
+            MeldClientController.Instance.DisplayClaims.Release(_serial, _displayId, this);
             MeldClientController.Instance.UnregisterVideoSink(_serial, _displayId);
             MeldClientController.Instance.SendControl(_serial, new { type = "close_display", display_id = _displayId });
         }

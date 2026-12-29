@@ -290,7 +290,7 @@ bool TryRegisterWinRtSyncRoot(
                     info.Path(folder);
                     info.DisplayNameResource(displayName);
                     info.IconResource(iconResource);
-                    info.Version(L"0.6.0");
+                    info.Version(L"0.6.1");
                     info.HydrationPolicy(StorageProviderHydrationPolicy::Full);
                     info.HydrationPolicyModifier(StorageProviderHydrationPolicyModifier::None);
                     info.PopulationPolicy(StorageProviderPopulationPolicy::Full);
@@ -1078,7 +1078,7 @@ OM_API void* om_cf_mount_device_v2(
             CF_SYNC_REGISTRATION reg{};
             reg.StructSize = sizeof(reg);
             reg.ProviderName = L"OpenMeld";
-            reg.ProviderVersion = L"0.6.0";
+            reg.ProviderVersion = L"0.6.1";
             reg.SyncRootIdentity = device_id;
             reg.SyncRootIdentityLength = static_cast<DWORD>((wcslen(device_id) + 1) * sizeof(wchar_t));
             reg.ProviderId = kOpenMeldProviderId;

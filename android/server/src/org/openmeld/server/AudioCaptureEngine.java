@@ -86,6 +86,7 @@ public final class AudioCaptureEngine {
     }
 
     public void setEnabled(boolean enable, final WireProtocol.Writer writer) {
+        JSONObject routeEv;
         synchronized (stateLock) {
             this.requestedEnabled = enable;
             if (writer != null) {
@@ -94,18 +95,21 @@ public final class AudioCaptureEngine {
             if (enable) {
                 ensureMonitorsStartedLocked();
             }
-            updateForwardingStateLocked(true);
+            routeEv = updateForwardingStateLocked(true);
             if (!enable) {
                 stopMonitorsLocked();
             }
         }
+        dispatchRouteEventUnlocked(routeEv);
     }
 
     public void setHeadphoneExceptionEnabled(boolean enabled) {
+        JSONObject routeEv;
         synchronized (stateLock) {
             this.headphoneExceptionEnabled = enabled;
-            updateForwardingStateLocked(true);
+            routeEv = updateForwardingStateLocked(true);
         }
+        dispatchRouteEventUnlocked(routeEv);
     }
 
     public void stop() {
@@ -168,12 +172,14 @@ public final class AudioCaptureEngine {
 
     private void refreshHeadphoneState() {
         boolean detected = detectExternalHeadphones();
+        JSONObject routeEv = null;
         synchronized (stateLock) {
             if (externalHeadphonesConnected != detected) {
                 externalHeadphonesConnected = detected;
-                updateForwardingStateLocked(true);
+                routeEv = updateForwardingStateLocked(true);
             }
         }
+        dispatchRouteEventUnlocked(routeEv);
     }
 
     private void stopMonitorsLocked() {
@@ -252,7 +258,7 @@ public final class AudioCaptureEngine {
         return false;
     }
 
-    private void updateForwardingStateLocked(boolean emitRouteEvent) {
+    private JSONObject updateForwardingStateLocked(boolean emitRouteEvent) {
         boolean pausedByHeadphone = requestedEnabled && headphoneExceptionEnabled && externalHeadphonesConnected;
         boolean shouldCapture = requestedEnabled && !pausedByHeadphone && activeWriter != null;
 
@@ -263,16 +269,25 @@ public final class AudioCaptureEngine {
         }
 
         if (emitRouteEvent) {
-            RouteEventSink sink = this.routeSink;
-            if (sink != null) {
-                try {
-                    JSONObject ev = new JSONObject();
-                    ev.put("type", "audio_route_changed");
-                    ev.put("external_headphones", externalHeadphonesConnected);
-                    ev.put("forwarding_paused", pausedByHeadphone);
-                    sink.onAudioRouteJson(ev);
-                } catch (Exception ignored) {
-                }
+            try {
+                JSONObject ev = new JSONObject();
+                ev.put("type", "audio_route_changed");
+                ev.put("external_headphones", externalHeadphonesConnected);
+                ev.put("forwarding_paused", pausedByHeadphone);
+                return ev;
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
+    private void dispatchRouteEventUnlocked(JSONObject ev) {
+        if (ev == null) return;
+        RouteEventSink sink = this.routeSink;
+        if (sink != null) {
+            try {
+                sink.onAudioRouteJson(ev);
+            } catch (Exception ignored) {
             }
         }
     }

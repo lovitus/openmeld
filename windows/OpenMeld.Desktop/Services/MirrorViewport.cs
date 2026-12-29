@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Text.Json.Nodes;
 using OpenMeld.Desktop.Interop;
 
 namespace OpenMeld.Desktop.Services;
@@ -339,5 +341,196 @@ public sealed class FusionLaunchRecovery
         if (_autoRelaunched == target) return false;
         _autoRelaunched = target;
         return true;
+    }
+}
+
+/// <summary>
+/// Thread-safe ownership registry ensuring each active Android displayId on a device is claimed by at most
+/// one stream window at a time (preventing multi-slot Fusion windows of the same package/userId from stealing
+/// each other's VirtualDisplay on concurrent open or live resize).
+/// </summary>
+public sealed class StreamDisplayClaimRegistry
+{
+    private readonly ConcurrentDictionary<(string Serial, int DisplayId), object> _claims = new();
+
+    public bool TryClaim(string serial, int displayId, object owner)
+    {
+        if (string.IsNullOrEmpty(serial) || displayId < 0 || owner == null) return false;
+        var key = (serial, displayId);
+        while (true)
+        {
+            if (_claims.TryGetValue(key, out var existing))
+            {
+                return ReferenceEquals(existing, owner);
+            }
+            if (_claims.TryAdd(key, owner))
+            {
+                return true;
+            }
+        }
+    }
+
+    public bool IsClaimedByOther(string serial, int displayId, object owner) =>
+        !string.IsNullOrEmpty(serial)
+        && displayId >= 0
+        && _claims.TryGetValue((serial, displayId), out var existing)
+        && !ReferenceEquals(existing, owner);
+
+    public object? GetOwner(string serial, int displayId) =>
+        !string.IsNullOrEmpty(serial) && displayId >= 0 && _claims.TryGetValue((serial, displayId), out var owner)
+            ? owner
+            : null;
+
+    public void Release(string serial, int displayId, object owner)
+    {
+        if (string.IsNullOrEmpty(serial) || displayId < 0 || owner == null) return;
+        _claims.TryRemove(new KeyValuePair<(string, int), object>((serial, displayId), owner));
+    }
+
+    public void ReleaseAllVirtualForDevice(string serial)
+    {
+        if (string.IsNullOrEmpty(serial)) return;
+        foreach (var kv in _claims.ToArray())
+        {
+            if (kv.Key.DisplayId > 0 && string.Equals(kv.Key.Serial, serial, StringComparison.Ordinal))
+            {
+                _claims.TryRemove(kv);
+            }
+        }
+    }
+}
+
+public enum DisplayOpenedMatchKind
+{
+    None = 0,
+    ClaimedNewVirtualDisplay = 1,
+    UpdatedBoundDisplay = 2
+}
+
+public readonly record struct DisplayOpenedMatch(
+    DisplayOpenedMatchKind Kind,
+    int DisplayId,
+    int Width,
+    int Height,
+    int Dpi);
+
+/// <summary>
+/// Pure, deterministic matcher for `display_opened` and `display_open_failed` control events across
+/// Personal, Work Profile, multi-instance Fusion slots, and Main Display windows.
+/// </summary>
+public static class StreamWindowEventMatcher
+{
+    public static DisplayOpenedMatch EvaluateDisplayOpened(
+        string windowSerial,
+        bool isMeldVirtualApp,
+        int currentDisplayId,
+        string? targetPackageName,
+        int targetUserId,
+        object windowOwner,
+        string eventSerial,
+        JsonNode node,
+        StreamDisplayClaimRegistry registry)
+    {
+        if (!string.Equals(windowSerial, eventSerial, StringComparison.Ordinal) || node == null || registry == null)
+        {
+            return default;
+        }
+
+        int id = node["display_id"]?.GetValue<int>() ?? -1;
+        int w = node["width"]?.GetValue<int>() ?? 0;
+        int h = node["height"]?.GetValue<int>() ?? 0;
+        int dpi = node["dpi"]?.GetValue<int>() ?? 0;
+        string openedPkg = (node["package_name"]?.GetValue<string>() ?? "").Trim();
+        int openedUserId = Math.Max(0, node["user_id"]?.GetValue<int>() ?? 0);
+        bool? isVirtualOpt = node["is_virtual"] != null ? node["is_virtual"]!.GetValue<bool>() : null;
+
+        if (isMeldVirtualApp)
+        {
+            string expectedPkg = (targetPackageName ?? "").Trim();
+            int expectedUid = Math.Max(0, targetUserId);
+
+            if (currentDisplayId < 0)
+            {
+                if (id <= 0
+                    || isVirtualOpt == false
+                    || string.IsNullOrEmpty(expectedPkg)
+                    || !string.Equals(openedPkg, expectedPkg, StringComparison.Ordinal)
+                    || openedUserId != expectedUid)
+                {
+                    return default;
+                }
+
+                if (!registry.TryClaim(windowSerial, id, windowOwner))
+                {
+                    return default;
+                }
+
+                return new DisplayOpenedMatch(DisplayOpenedMatchKind.ClaimedNewVirtualDisplay, id, w, h, dpi);
+            }
+
+            if (id > 0 && id == currentDisplayId)
+            {
+                return new DisplayOpenedMatch(DisplayOpenedMatchKind.UpdatedBoundDisplay, id, w, h, dpi);
+            }
+
+            return default;
+        }
+
+        if (id == 0 && isVirtualOpt != true && (currentDisplayId == 0 || currentDisplayId < 0))
+        {
+            registry.TryClaim(windowSerial, 0, windowOwner);
+            return new DisplayOpenedMatch(DisplayOpenedMatchKind.UpdatedBoundDisplay, 0, w, h, dpi);
+        }
+
+        return default;
+    }
+
+    public static (bool Matched, string ErrorMessage) EvaluateDisplayOpenFailed(
+        string windowSerial,
+        bool isMeldVirtualApp,
+        int currentDisplayId,
+        bool hasReceivedFirstFrame,
+        string? targetPackageName,
+        int targetUserId,
+        string eventSerial,
+        JsonNode node)
+    {
+        if (!string.Equals(windowSerial, eventSerial, StringComparison.Ordinal) || node == null)
+        {
+            return (false, "");
+        }
+
+        string failedPkg = (node["package_name"]?.GetValue<string>() ?? "").Trim();
+        int failedUserId = Math.Max(0, node["user_id"]?.GetValue<int>() ?? 0);
+        bool? isVirtualOpt = node["is_virtual"] != null ? node["is_virtual"]!.GetValue<bool>() : null;
+        string errText = (node["error"]?.GetValue<string>() ?? "").Trim();
+
+        if (isMeldVirtualApp)
+        {
+            // Never tear down an already-bound & actively streaming Fusion slot when a second slot fails to open.
+            if (currentDisplayId > 0 && hasReceivedFirstFrame)
+            {
+                return (false, "");
+            }
+
+            string expectedPkg = (targetPackageName ?? "").Trim();
+            int expectedUid = Math.Max(0, targetUserId);
+            if (isVirtualOpt == false
+                || string.IsNullOrEmpty(expectedPkg)
+                || !string.Equals(failedPkg, expectedPkg, StringComparison.Ordinal)
+                || failedUserId != expectedUid)
+            {
+                return (false, "");
+            }
+
+            return (true, errText);
+        }
+
+        if (isVirtualOpt == false || (isVirtualOpt == null && string.IsNullOrEmpty(failedPkg)))
+        {
+            return (true, errText);
+        }
+
+        return (false, "");
     }
 }

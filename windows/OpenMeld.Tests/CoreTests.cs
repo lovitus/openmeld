@@ -786,4 +786,133 @@ public class CoreTests
         Assert.NotNull(brandIcon);
         Assert.True(brandIcon.IsFrozen);
     }
+
+    [Fact]
+    public void StreamWindowEventMatcher_ConcurrentMultiSlotAndWorkProfileDisplayOpened_ClaimsAtomicallyWithoutTheft()
+    {
+        var registry = new StreamDisplayClaimRegistry();
+        const string serial = "R9TX405TZDP";
+
+        object coolApkWorkSlot1 = new();
+        object coolApkWorkSlot2 = new();
+        object coolApkPersonalWin = new();
+        object calendarPersonalWin = new();
+        object phoneScreenWin = new();
+
+        // 1. Two concurrent multi-instance slots of CoolApk (壶中界 user 10) + Personal CoolApk (user 0) + Calendar (user 0)
+        var openedCoolApkWorkId4 = JsonNode.Parse(
+            """{"type":"display_opened","display_id":4,"is_virtual":true,"package_name":"com.coolapk.market","user_id":10,"width":540,"height":1110,"dpi":192}""")!;
+
+        // Personal CoolApk (user 0), Calendar (user 0), and PhoneScreen (Main Display) must ALL ignore user 10's VirtualDisplay
+        Assert.Equal(
+            DisplayOpenedMatchKind.None,
+            StreamWindowEventMatcher.EvaluateDisplayOpened(serial, true, -1, "com.coolapk.market", 0, coolApkPersonalWin, serial, openedCoolApkWorkId4, registry).Kind);
+        Assert.Equal(
+            DisplayOpenedMatchKind.None,
+            StreamWindowEventMatcher.EvaluateDisplayOpened(serial, true, -1, "com.samsung.android.calendar", 0, calendarPersonalWin, serial, openedCoolApkWorkId4, registry).Kind);
+        Assert.Equal(
+            DisplayOpenedMatchKind.None,
+            StreamWindowEventMatcher.EvaluateDisplayOpened(serial, false, 0, null, 0, phoneScreenWin, serial, openedCoolApkWorkId4, registry).Kind);
+
+        // Slot 1 of (com.coolapk.market, user 10) claims display_id = 4
+        var matchSlot1 = StreamWindowEventMatcher.EvaluateDisplayOpened(
+            serial, true, -1, "com.coolapk.market", 10, coolApkWorkSlot1, serial, openedCoolApkWorkId4, registry);
+        Assert.Equal(DisplayOpenedMatchKind.ClaimedNewVirtualDisplay, matchSlot1.Kind);
+        Assert.Equal(4, matchSlot1.DisplayId);
+        Assert.Same(coolApkWorkSlot1, registry.GetOwner(serial, 4));
+
+        // Slot 2 of the SAME (com.coolapk.market, user 10) seeing the same display_opened(4) MUST NOT steal display_id = 4!
+        var matchSlot2On4 = StreamWindowEventMatcher.EvaluateDisplayOpened(
+            serial, true, -1, "com.coolapk.market", 10, coolApkWorkSlot2, serial, openedCoolApkWorkId4, registry);
+        Assert.Equal(DisplayOpenedMatchKind.None, matchSlot2On4.Kind);
+        Assert.Same(coolApkWorkSlot1, registry.GetOwner(serial, 4));
+
+        // Even if Slot 1 live-resizes (emitting another display_opened for display_id = 4), unbound Slot 2 still cannot steal 4,
+        // while bound Slot 1 (currentDisplayId = 4) receives UpdatedBoundDisplay.
+        var resizedId4 = JsonNode.Parse(
+            """{"type":"display_opened","display_id":4,"is_virtual":true,"package_name":"com.coolapk.market","user_id":10,"width":720,"height":1080,"dpi":192}""")!;
+        Assert.Equal(
+            DisplayOpenedMatchKind.None,
+            StreamWindowEventMatcher.EvaluateDisplayOpened(serial, true, -1, "com.coolapk.market", 10, coolApkWorkSlot2, serial, resizedId4, registry).Kind);
+        var resizeUpdateSlot1 = StreamWindowEventMatcher.EvaluateDisplayOpened(
+            serial, true, 4, "com.coolapk.market", 10, coolApkWorkSlot1, serial, resizedId4, registry);
+        Assert.Equal(DisplayOpenedMatchKind.UpdatedBoundDisplay, resizeUpdateSlot1.Kind);
+        Assert.Equal(720, resizeUpdateSlot1.Width);
+
+        // When Android opens the second VirtualDisplay (display_id = 5) for Slot 2, Slot 1 (bound to 4) ignores it and Slot 2 claims 5 cleanly!
+        var openedCoolApkWorkId5 = JsonNode.Parse(
+            """{"type":"display_opened","display_id":5,"is_virtual":true,"package_name":"com.coolapk.market","user_id":10,"width":540,"height":1110,"dpi":192}""")!;
+        Assert.Equal(
+            DisplayOpenedMatchKind.None,
+            StreamWindowEventMatcher.EvaluateDisplayOpened(serial, true, 4, "com.coolapk.market", 10, coolApkWorkSlot1, serial, openedCoolApkWorkId5, registry).Kind);
+        var matchSlot2On5 = StreamWindowEventMatcher.EvaluateDisplayOpened(
+            serial, true, -1, "com.coolapk.market", 10, coolApkWorkSlot2, serial, openedCoolApkWorkId5, registry);
+        Assert.Equal(DisplayOpenedMatchKind.ClaimedNewVirtualDisplay, matchSlot2On5.Kind);
+        Assert.Equal(5, matchSlot2On5.DisplayId);
+
+        // Back-to-back Calendar (user 0) and Main Display (id 0) bind independently
+        var openedCalendarId6 = JsonNode.Parse(
+            """{"type":"display_opened","display_id":6,"is_virtual":true,"package_name":"com.samsung.android.calendar","user_id":0,"width":600,"height":980,"dpi":192}""")!;
+        Assert.Equal(
+            DisplayOpenedMatchKind.ClaimedNewVirtualDisplay,
+            StreamWindowEventMatcher.EvaluateDisplayOpened(serial, true, -1, "com.samsung.android.calendar", 0, calendarPersonalWin, serial, openedCalendarId6, registry).Kind);
+
+        var openedMainDisplay0 = JsonNode.Parse(
+            """{"type":"display_opened","display_id":0,"is_virtual":false,"width":1200,"height":1920,"dpi":240}""")!;
+        Assert.Equal(
+            DisplayOpenedMatchKind.UpdatedBoundDisplay,
+            StreamWindowEventMatcher.EvaluateDisplayOpened(serial, false, 0, null, 0, phoneScreenWin, serial, openedMainDisplay0, registry).Kind);
+
+        // Session disconnect clears virtual display claims (>0) so recycled server displayIds never collide after reconnect
+        registry.ReleaseAllVirtualForDevice(serial);
+        Assert.Null(registry.GetOwner(serial, 4));
+        Assert.Null(registry.GetOwner(serial, 5));
+        Assert.Null(registry.GetOwner(serial, 6));
+        Assert.Same(phoneScreenWin, registry.GetOwner(serial, 0));
+    }
+
+    [Fact]
+    public void StreamWindowEventMatcher_DisplayOpenFailed_IsolatesWorkProfileMultiSlotsAndMainDisplay()
+    {
+        const string serial = "R9TX405TZDP";
+
+        // 1. Work Profile Fusion failure (com.coolapk.market, user 10)
+        var workFailedNode = JsonNode.Parse(
+            """{"type":"display_open_failed","package_name":"com.coolapk.market","user_id":10,"is_virtual":true,"error":"Work profile locked"}""")!;
+
+        // Matches launching Work Profile CoolApk window (user 10, unbound)
+        var (matchedWork, workErr) = StreamWindowEventMatcher.EvaluateDisplayOpenFailed(
+            serial, isMeldVirtualApp: true, currentDisplayId: -1, hasReceivedFirstFrame: false, "com.coolapk.market", 10, serial, workFailedNode);
+        Assert.True(matchedWork);
+        Assert.Equal("Work profile locked", workErr);
+
+        // Does NOT match Personal CoolApk (user 0), Calendar (user 0), PhoneScreen (!isMeldVirtualApp), different serial, or an already-streaming Slot 1
+        Assert.False(StreamWindowEventMatcher.EvaluateDisplayOpenFailed(
+            serial, true, -1, false, "com.coolapk.market", 0, serial, workFailedNode).Matched);
+        Assert.False(StreamWindowEventMatcher.EvaluateDisplayOpenFailed(
+            serial, true, -1, false, "com.samsung.android.calendar", 0, serial, workFailedNode).Matched);
+        Assert.False(StreamWindowEventMatcher.EvaluateDisplayOpenFailed(
+            serial, false, 0, false, null, 0, serial, workFailedNode).Matched);
+        Assert.False(StreamWindowEventMatcher.EvaluateDisplayOpenFailed(
+            "OTHER_DEV", true, -1, false, "com.coolapk.market", 10, serial, workFailedNode).Matched);
+        Assert.False(StreamWindowEventMatcher.EvaluateDisplayOpenFailed(
+            serial, true, currentDisplayId: 4, hasReceivedFirstFrame: true, "com.coolapk.market", 10, serial, workFailedNode).Matched);
+
+        // 2. Main Display failure (is_virtual = false) matches PhoneScreenWindow only
+        var mainFailedNode = JsonNode.Parse(
+            """{"type":"display_open_failed","package_name":"","user_id":0,"is_virtual":false,"error":"SurfaceControl unavailable"}""")!;
+        var (matchedMain, mainErr) = StreamWindowEventMatcher.EvaluateDisplayOpenFailed(
+            serial, isMeldVirtualApp: false, currentDisplayId: 0, hasReceivedFirstFrame: false, null, 0, serial, mainFailedNode);
+        Assert.True(matchedMain);
+        Assert.Equal("SurfaceControl unavailable", mainErr);
+        Assert.False(StreamWindowEventMatcher.EvaluateDisplayOpenFailed(
+            serial, isMeldVirtualApp: true, currentDisplayId: -1, hasReceivedFirstFrame: false, "com.coolapk.market", 0, serial, mainFailedNode).Matched);
+
+        // 3. Plausible serial validation for auto-reconnect guard
+        Assert.True(MeldClientController.IsPlausibleDeviceSerial("R9TX405TZDP"));
+        Assert.True(MeldClientController.IsPlausibleDeviceSerial("192.168.1.50:5555"));
+        Assert.True(MeldClientController.IsPlausibleDeviceSerial("adb-R9TX405TZDP._adb-tls-connect._tcp"));
+        Assert.False(MeldClientController.IsPlausibleDeviceSerial(""));
+        Assert.False(MeldClientController.IsPlausibleDeviceSerial("bad serial with spaces"));
+    }
 }

@@ -280,6 +280,8 @@ internal sealed class StreamStageOverlayWindow : Window
             Foreground = FluentTheme.TextPrimaryBrush,
             HorizontalAlignment = HorizontalAlignment.Center,
             TextAlignment = TextAlignment.Center,
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth = 280,
             Margin = new Thickness(0, 0, 0, 14)
         };
         _relaunchActionBtn = new Button
@@ -566,7 +568,12 @@ internal sealed class StreamStageOverlayWindow : Window
     }
 
     // ==================== Fusion Relaunch Veil ====================
-    public void ShowRelaunchVeil(string appLabel, ImageSource? appIcon, Action onRelaunch)
+    public void ShowRelaunchVeil(
+        string appLabel,
+        ImageSource? appIcon,
+        Action onRelaunch,
+        string? customTitle = null,
+        string? customButtonLabel = null)
     {
         _onRelaunchCallback = onRelaunch;
         _hasRelaunchVeil = true;
@@ -575,8 +582,9 @@ internal sealed class StreamStageOverlayWindow : Window
             ? new Image { Source = appIcon, Width = 64, Height = 64, Stretch = Stretch.UniformToFill }
             : FluentTheme.Icon(FluentIconKind.WindowFusion, 28.0, FluentTheme.AccentBrush);
 
-        _relaunchTitleText.Text = $"{appLabel} 已退出";
-        _relaunchActionBtn.Content = FluentTheme.IconLabel(FluentIconKind.Refresh, $"重新启动 {appLabel}", 13.0, Brushes.White, 6.0, 12.5);
+        _relaunchTitleText.Text = !string.IsNullOrWhiteSpace(customTitle) ? customTitle : $"{appLabel} 已退出";
+        string btnCaption = !string.IsNullOrWhiteSpace(customButtonLabel) ? customButtonLabel : $"重新启动 {appLabel}";
+        _relaunchActionBtn.Content = FluentTheme.IconLabel(FluentIconKind.Refresh, btnCaption, 13.0, Brushes.White, 6.0, 12.5);
         _relaunchVeilHost.Visibility = Visibility.Visible;
         ApplyWin32InteractivityFlags();
         RefreshVisibility();

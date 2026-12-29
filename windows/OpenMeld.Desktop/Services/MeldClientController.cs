@@ -83,10 +83,15 @@ public sealed class MeldClientController : IDisposable
     private float _currentAudioVolume = 0.02f; // Mandatory 2% safe default volume
 
     // Lock-free FIFO background control sender & zero-allocation UTF-8 serial cache
+    private const long AutoReconnectCooldownMs = 2000;
+    private const long AutoReconnectRecentSuccessMs = 800;
     private readonly Channel<(string Serial, object Payload)> _controlChannel =
         Channel.CreateUnbounded<(string, object)>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
     private Task? _controlWorkerTask;
     private readonly ConcurrentDictionary<string, byte[]> _serialUtf8Cache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _reconnectSemaphores = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, long> _lastReconnectFailTickMs = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, long> _lastReconnectOkTickMs = new(StringComparer.Ordinal);
     private JsonArray _lastKnownAdbDevices = new();
 
     // Rooted unmanaged callback delegates for 24/7 GC safety
@@ -119,6 +124,7 @@ public sealed class MeldClientController : IDisposable
     public BluetoothPhoneCallService CallAudio { get; } = new();
     public DirectPhoneCallService DirectCalls { get; }
     public ClipboardLedger ClipboardLedger { get; } = new();
+    public StreamDisplayClaimRegistry DisplayClaims { get; } = new();
 
     public event Action<string, JsonNode>? ControlMessageReceived;
     public event Action<string, string, string>? DesktopToastRequested;
@@ -215,6 +221,102 @@ public sealed class MeldClientController : IDisposable
         return z;
     }
 
+    public static bool IsPlausibleDeviceSerial(string? serial)
+    {
+        if (string.IsNullOrWhiteSpace(serial)) return false;
+        string s = serial.Trim();
+        if (s.Length < 3 || s.Length > 128 || s.Length != serial.Length) return false;
+        foreach (char c in s)
+        {
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('.' or ':' or '-' or '_'))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private bool CanAutoReconnectSerial(string serial)
+    {
+        if (string.IsNullOrWhiteSpace(serial)) return false;
+        if (_connectedDevices.ContainsKey(serial)) return true;
+        try
+        {
+            foreach (var d in _lastKnownAdbDevices)
+            {
+                if (string.Equals(d?["serial"]?.GetValue<string>(), serial, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+        catch { }
+        return IsPlausibleDeviceSerial(serial);
+    }
+
+    public void ResetReconnectCooldown(string serial)
+    {
+        if (string.IsNullOrEmpty(serial)) return;
+        _lastReconnectFailTickMs.TryRemove(serial, out _);
+    }
+
+    public async Task<bool> TryAutoReconnectDeviceAsync(string serial, bool bypassCooldown = false)
+    {
+        if (string.IsNullOrWhiteSpace(serial) || Volatile.Read(ref _engine) == IntPtr.Zero) return false;
+
+        var gate = _reconnectSemaphores.GetOrAdd(serial, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (Volatile.Read(ref _engine) == IntPtr.Zero) return false;
+            long now = Environment.TickCount64;
+
+            if (_lastReconnectOkTickMs.TryGetValue(serial, out long lastOk)
+                && now - lastOk >= 0
+                && now - lastOk < AutoReconnectRecentSuccessMs)
+            {
+                return true;
+            }
+
+            if (!bypassCooldown
+                && _lastReconnectFailTickMs.TryGetValue(serial, out long lastFail)
+                && now - lastFail >= 0
+                && now - lastFail < AutoReconnectCooldownMs)
+            {
+                return false;
+            }
+
+            _connectedDevices.TryGetValue(serial, out var devInfo);
+            bool useWifiP2p = string.Equals(devInfo?.TransportType, "wifi", StringComparison.OrdinalIgnoreCase)
+                && serial.Contains(':');
+
+            Log($"检测到设备会话已断开，正在后台自动重连 ({serial}, {(useWifiP2p ? "Wi-Fi/P2P" : "USB/ADB")})...");
+            JsonNode? res = await Task.Run(() =>
+                useWifiP2p ? ConnectWirelessOrP2p(serial, serial) : ConnectUsb(serial)).ConfigureAwait(false);
+
+            bool ok = res?["ok"]?.GetValue<bool>() == true;
+            long doneTick = Environment.TickCount64;
+            if (ok)
+            {
+                _lastReconnectOkTickMs[serial] = doneTick;
+                _lastReconnectFailTickMs.TryRemove(serial, out _);
+                return true;
+            }
+
+            _lastReconnectFailTickMs[serial] = doneTick;
+            return false;
+        }
+        catch
+        {
+            _lastReconnectFailTickMs[serial] = Environment.TickCount64;
+            return false;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
     private async Task RunControlDispatchLoopAsync()
     {
         try
@@ -226,7 +328,23 @@ public sealed class MeldClientController : IDisposable
                 try
                 {
                     byte[] jsonUtf8 = SerializePayloadToUtf8Z(payload);
-                    NativeMethods.PostControlJsonFast(eng, GetSerialUtf8(serial), jsonUtf8);
+                    byte[] serialUtf8 = GetSerialUtf8(serial);
+                    int rc = NativeMethods.PostControlJsonFast(eng, serialUtf8, jsonUtf8);
+                    if (rc < 0 && CanAutoReconnectSerial(serial))
+                    {
+                        if (await TryAutoReconnectDeviceAsync(serial).ConfigureAwait(false))
+                        {
+                            eng = Volatile.Read(ref _engine);
+                            if (eng != IntPtr.Zero)
+                            {
+                                int replayRc = NativeMethods.PostControlJsonFast(eng, serialUtf8, jsonUtf8);
+                                if (replayRc >= 0)
+                                {
+                                    Log($"自动重连成功，已无缝重放控制指令 ({serial})");
+                                }
+                            }
+                        }
+                    }
                 }
                 catch { }
             }
@@ -280,6 +398,10 @@ public sealed class MeldClientController : IDisposable
             OpenMirrorWindowsChanged?.Invoke();
         }
     }
+
+    public bool HasOpenStreamWindow(string serial) =>
+        !string.IsNullOrEmpty(serial)
+        && _openMirrorWindows.Any(kv => string.Equals(kv.Value.Serial, serial, StringComparison.Ordinal));
 
     public bool HasActiveOrVisibleMirrorWindow(string serial) =>
         _openMirrorWindows.Any(kv => string.Equals(kv.Value.Serial, serial, StringComparison.Ordinal) && kv.Key.IsVisible);
@@ -1541,6 +1663,18 @@ public sealed class MeldClientController : IDisposable
 
                 ConnectedDevicesChanged?.Invoke();
                 SendControl(serial, new { type = "set_audio_headphone_exception", enabled = MeldPreferences.Instance.AudioHeadphoneYield });
+            }
+            else if (type == "session_disconnected")
+            {
+                string reason = node["reason"]?.GetValue<string>() ?? "会话中断";
+                _lastReconnectOkTickMs.TryRemove(serial, out _);
+                DisplayClaims.ReleaseAllVirtualForDevice(serial);
+                Log($"设备会话连接已断开 ({serial}): {reason}");
+                ConnectedDevicesChanged?.Invoke();
+                if (HasOpenStreamWindow(serial))
+                {
+                    _ = Task.Run(() => TryAutoReconnectDeviceAsync(serial));
+                }
             }
             else if (type == "list_apps_response")
             {

@@ -13,6 +13,7 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.os.UserHandle;
+import android.util.Log;
 import android.view.KeyEvent;
 
 import org.json.JSONObject;
@@ -99,6 +100,7 @@ public final class OpenMeldServer {
     private final Map<Integer, PendingResizeRequest> pendingResizesByDisplay = new ConcurrentHashMap<>();
     private final List<WireProtocol.Writer> desktopClients = new CopyOnWriteArrayList<>();
     private final Object handoffWakeLock = new Object();
+    private final Object imeStateLock = new Object();
     private final Set<Integer> helperBoundImeDisplays = ConcurrentHashMap.newKeySet();
     private final Map<Integer, float[]> activeDragCatchersByDisplay = new ConcurrentHashMap<>();
     private volatile WireProtocol.Writer helperClient = null;
@@ -892,10 +894,37 @@ public final class OpenMeldServer {
     }
 
     private void invokeControlSafely(JSONObject msg, WireProtocol.Writer writer) {
+        final String type = (msg != null) ? msg.optString("type", "") : "";
         try {
             dispatchControlMessage(msg, writer);
         } catch (Throwable cmdErr) {
-            System.err.println("Error handling control msg " + msg.optString("type") + ": " + cmdErr);
+            boolean isVirtualDisplayOpen = "open_meld_app_display".equals(type)
+                    || ("launch_app".equals(type) && msg != null && msg.optBoolean("in_meld_window", false));
+            boolean isMainDisplayOpen = "open_main_display".equals(type);
+            if (isVirtualDisplayOpen || isMainDisplayOpen) {
+                Log.e("OpenMeld", "Display open failed (" + type + ")", cmdErr);
+                if (writer != null) {
+                    try {
+                        String pkg = (isVirtualDisplayOpen && msg != null) ? msg.optString("package_name", "") : "";
+                        int userId = (isVirtualDisplayOpen && msg != null) ? Math.max(0, msg.optInt("user_id", 0)) : 0;
+                        String rawMsg = cmdErr.getMessage();
+                        String errText = (rawMsg == null || rawMsg.trim().isEmpty())
+                                ? cmdErr.getClass().getSimpleName()
+                                : (cmdErr.getClass().getSimpleName() + ": " + rawMsg.trim());
+                        JSONObject failed = new JSONObject();
+                        failed.put("type", "display_open_failed");
+                        failed.put("package_name", pkg != null ? pkg : "");
+                        failed.put("user_id", userId);
+                        failed.put("is_virtual", isVirtualDisplayOpen);
+                        failed.put("error", errText);
+                        writer.sendJson(failed);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } else {
+                Log.e("OpenMeld", "Error handling control msg " + type, cmdErr);
+            }
+            System.err.println("Error handling control msg " + type + ": " + cmdErr);
             cmdErr.printStackTrace(System.err);
         }
     }
@@ -1362,32 +1391,37 @@ public final class OpenMeldServer {
                         + " >/dev/null 2>&1 || true");
     }
 
-    private synchronized void activateCollaborativeImeIfAvailable() {
-        new Thread(() -> {
-            try {
-                String current = WireProtocol.execShellCapture("settings get secure default_input_method").trim();
-                if (!current.isEmpty() && !MELD_IME_ID.equals(current) && !"null".equalsIgnoreCase(current)) {
-                    savedUserIme = current;
-                }
-                String checkPkg = WireProtocol.execShellCapture("pm path " + ShellAttributionContext.HELPER_PACKAGE);
-                if (checkPkg.contains("package:")) {
-                    if (savedUserIme != null && !savedUserIme.isEmpty()) {
-                        ImeWatchdogMain.acquireLeaseOnImeSwitch(savedUserIme);
+    private void activateCollaborativeImeIfAvailable() {
+        synchronized (imeStateLock) {
+            new Thread(() -> {
+                try {
+                    String current = WireProtocol.execShellCapture("settings get secure default_input_method").trim();
+                    if (!current.isEmpty() && !MELD_IME_ID.equals(current) && !"null".equalsIgnoreCase(current)) {
+                        savedUserIme = current;
                     }
-                    if (!MELD_IME_ID.equals(current)) {
-                        WireProtocol.execShellCapture(
-                                "ime enable " + MELD_IME_ID + " >/dev/null 2>&1; ime set " + MELD_IME_ID + " >/dev/null 2>&1");
+                    String checkPkg = WireProtocol.execShellCapture("pm path " + ShellAttributionContext.HELPER_PACKAGE);
+                    if (checkPkg.contains("package:")) {
+                        if (savedUserIme != null && !savedUserIme.isEmpty()) {
+                            ImeWatchdogMain.acquireLeaseOnImeSwitch(savedUserIme);
+                        }
+                        if (!MELD_IME_ID.equals(current)) {
+                            WireProtocol.execShellCapture(
+                                    "ime enable " + MELD_IME_ID + " >/dev/null 2>&1; ime set " + MELD_IME_ID + " >/dev/null 2>&1");
+                        }
                     }
+                } catch (Throwable ignored) {
                 }
-            } catch (Throwable ignored) {
-            }
-        }, "OpenMeld-ImeEnable").start();
+            }, "OpenMeld-ImeEnable").start();
+        }
     }
 
-    private synchronized void restoreUserIme() {
-        final String prev = savedUserIme;
-        helperBoundImeDisplays.clear();
-        helperImeAnyBound = false;
+    private void restoreUserIme() {
+        final String prev;
+        synchronized (imeStateLock) {
+            prev = savedUserIme;
+            helperBoundImeDisplays.clear();
+            helperImeAnyBound = false;
+        }
         new Thread(() -> {
             try {
                 ImeWatchdogMain.releaseLeaseAndRestore(prev);

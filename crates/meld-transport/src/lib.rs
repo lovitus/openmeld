@@ -31,7 +31,7 @@ pub const REMOTE_APK_SHA256_PATH: &str = "/data/local/tmp/openmeld-helper.apk.sh
 pub const LEGACY_REMOTE_LOG_PATH: &str = "/data/local/tmp/openmeld-server.log";
 pub const LEGACY_REMOTE_ICON_CACHE_PATH: &str = "/data/local/tmp/OpenMeldLock/app_icons_96_v1.dat";
 pub const SERVER_MAIN_CLASS: &str = "org.openmeld.server.OpenMeldServer";
-pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.6.0";
+pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.6.1";
 /// Bulk `FileChunk` slice cap (`32 KiB`) so an in-flight chunk yields to `InputFast` in `< 0.5 ms`.
 pub const FILE_CHUNK_SLICE_BYTES: usize = 32 * 1024;
 
@@ -722,15 +722,16 @@ impl AdbBridge {
         Ok(())
     }
 
-    /// Ensures `openmeld-server.dex` and `openmeld-helper.apk` (`versionName == 0.6.0`) are up to date
+    /// Ensures `openmeld-server.dex` and `openmeld-helper.apk` (`versionName == 0.6.1`) are up to date
     /// and `@openmeld` abstract Unix socket is listening.
     ///
     /// Fast warm path (`< 50 ms`): performs a single combined SHA-256 + `versionName` + `/proc/net/unix`
-    /// readiness probe over `shell,v2,raw:`. When DEX SHA-256, APK SHA-256 + `versionName=0.6.0`, and
+    /// readiness probe over `shell,v2,raw:`. When DEX SHA-256, APK SHA-256 + `versionName=0.6.1`, and
     /// `@openmeld` all match and `!force_restart`, returns immediately without re-pushing DEX or restarting
     /// `OpenMeldServer`. Whenever `openmeld-server.dex` changed (or `force_restart` is true), cleanly
-    /// terminates the older server + any legacy `openmeld_ime_watchdog` processes, deletes stale flash logs,
-    /// and launches the updated DEX with `>/dev/null 2>&1` (`0` Android flash disk writes).
+    /// terminates the older server (`pkill -f` + `pkill -9 -f`) + any legacy `openmeld_ime_watchdog`
+    /// processes, waits for the old `@openmeld` socket to vanish, pushes the updated DEX + `.sha256`,
+    /// installs the `0.6.1` helper APK, and launches the updated DEX with `>/dev/null 2>&1` (`0` Android flash disk writes).
     pub async fn ensure_device_server_ready(
         &self,
         serial: &str,
@@ -786,7 +787,46 @@ impl AdbBridge {
             return Ok(());
         }
 
-        let mut need_server_restart = force_restart || !sock_ok;
+        // Mandatory restart whenever openmeld-server.dex SHA-256 changed, @openmeld is down, or force_restart is requested!
+        let need_server_restart = force_restart || !dex_ok || !sock_ok;
+
+        if need_server_restart {
+            // 1) Kill any previous OpenMeldServer PID (`pkill -f` SIGTERM -> `pkill -9 -f` SIGKILL)
+            //    BEFORE overwriting openmeld-server.dex or re-binding `@openmeld`, wipe any leftover legacy
+            //    `openmeld_ime_watchdog` / `ImeWatchdogMain` processes, and wait until `@openmeld` completely
+            //    vanishes from `/proc/net/unix` so the new server never hits `Address already in use`
+            //    (`[o]...` prevents `pkill -f` matching `sh -c` itself).
+            let pre_dex_unlink = if !dex_ok {
+                format!(
+                    "rm -f {REMOTE_DEX_PATH} {REMOTE_DEX_SHA256_PATH} >/dev/null 2>&1 || true; "
+                )
+            } else {
+                String::new()
+            };
+            let cleanup_cmd = format!(
+                "pkill -f '[o]rg.openmeld.server.OpenMeldServer' >/dev/null 2>&1 || true; \
+                 (sleep 0.05 2>/dev/null || sleep 0.1); \
+                 pkill -9 -f '[o]rg.openmeld.server.OpenMeldServer' >/dev/null 2>&1 || true; \
+                 pkill -f '[o]penmeld_ime_watchdog' >/dev/null 2>&1 || true; \
+                 pkill -9 -f '[o]penmeld_ime_watchdog' >/dev/null 2>&1 || true; \
+                 pkill -9 -f '[I]meWatchdogMain' >/dev/null 2>&1 || true; \
+                 j=0; while [ $j -lt 50 ]; do \
+                     grep -q ' @openmeld$' /proc/net/unix 2>/dev/null || break; \
+                     pkill -9 -f '[o]rg.openmeld.server.OpenMeldServer' >/dev/null 2>&1 || true; \
+                     (sleep 0.03 2>/dev/null || sleep 0.1); \
+                     j=$((j+1)); \
+                 done; \
+                 {pre_dex_unlink}\
+                 rm -f {LEGACY_REMOTE_LOG_PATH} {LEGACY_REMOTE_ICON_CACHE_PATH} {LEGACY_REMOTE_ICON_CACHE_PATH}.tmp >/dev/null 2>&1 || true"
+            );
+            if self
+                .smart_shell_v2(serial, &cleanup_cmd, &[], Duration::from_secs(6))
+                .await
+                .is_err()
+            {
+                let _ = self.run_adb(Some(serial), &["shell", &cleanup_cmd]).await;
+            }
+        }
 
         if !dex_ok {
             let mtime_sec = SystemTime::now()
@@ -811,20 +851,21 @@ impl AdbBridge {
                 self.run_adb(Some(serial), &["push", dex_str, REMOTE_DEX_PATH])
                     .await?;
             }
-            let _ = self
-                .smart_shell_v2(
-                    serial,
-                    &format!("printf '%s' '{dex_sha256}' > {REMOTE_DEX_SHA256_PATH}"),
-                    &[],
-                    Duration::from_secs(3),
-                )
-                .await;
-            // Mandatory restart whenever openmeld-server.dex binary changed!
-            need_server_restart = true;
+            let write_dex_sha_cmd =
+                format!("printf '%s' '{dex_sha256}' > {REMOTE_DEX_SHA256_PATH}");
+            if self
+                .smart_shell_v2(serial, &write_dex_sha_cmd, &[], Duration::from_secs(3))
+                .await
+                .is_err()
+            {
+                let _ = self
+                    .run_adb(Some(serial), &["shell", &write_dex_sha_cmd])
+                    .await;
+            }
         }
 
         if !apk_ok {
-            if let Some((_, ref apk_bytes, ref apk_sha)) = apk_bundle {
+            if let Some((apk_path, ref apk_bytes, ref apk_sha)) = apk_bundle {
                 let apk_len = apk_bytes.len() as u64;
                 let mut apk_cursor = std::io::Cursor::new(apk_bytes.as_slice());
                 let mut installed_ok = self
@@ -847,41 +888,35 @@ impl AdbBridge {
                         .await
                         .is_ok();
                 }
+                if !installed_ok {
+                    if let Some(apk_str) = apk_path.to_str() {
+                        installed_ok = self
+                            .run_adb(Some(serial), &["install", "-r", "-t", "-g", apk_str])
+                            .await
+                            .is_ok();
+                    }
+                }
                 if installed_ok {
-                    let _ = self
-                        .smart_shell_v2(
-                            serial,
-                            &format!(
-                                "printf '%s' '{apk_sha}' > {REMOTE_APK_SHA256_PATH}; \
-                                 am startservice -n org.openmeld.helper/.MeldBridgeService >/dev/null 2>&1 || true"
-                            ),
-                            &[],
-                            Duration::from_secs(4),
-                        )
-                        .await;
+                    let post_apk_cmd = format!(
+                        "printf '%s' '{apk_sha}' > {REMOTE_APK_SHA256_PATH}; \
+                         am startservice -n org.openmeld.helper/.MeldBridgeService >/dev/null 2>&1 || true"
+                    );
+                    if self
+                        .smart_shell_v2(serial, &post_apk_cmd, &[], Duration::from_secs(4))
+                        .await
+                        .is_err()
+                    {
+                        let _ = self.run_adb(Some(serial), &["shell", &post_apk_cmd]).await;
+                    }
                 }
             }
         }
 
         if need_server_restart {
-            // 1) Terminate any previous OpenMeldServer instance, wipe any leftover legacy
-            //    `openmeld_ime_watchdog` / `ImeWatchdogMain` zombie processes, and delete stale
-            //    `/data/local/tmp/openmeld-server.log` + `/data/local/tmp/OpenMeldLock/app_icons_96_v1.dat`
-            //    in an isolated shell call (`[o]...` prevents `pkill -f` matching `sh -c` itself).
-            let cleanup_cmd = format!(
-                "pkill -f '[o]rg.openmeld.server.OpenMeldServer' >/dev/null 2>&1 || true; \
-                 pkill -f '[o]penmeld_ime_watchdog' >/dev/null 2>&1 || true; \
-                 pkill -9 -f '[o]penmeld_ime_watchdog' >/dev/null 2>&1 || true; \
-                 pkill -9 -f '[I]meWatchdogMain' >/dev/null 2>&1 || true; \
-                 rm -f {LEGACY_REMOTE_LOG_PATH} {LEGACY_REMOTE_ICON_CACHE_PATH} {LEGACY_REMOTE_ICON_CACHE_PATH}.tmp >/dev/null 2>&1 || true"
-            );
-            let _ = self
-                .smart_shell_v2(serial, &cleanup_cmd, &[], Duration::from_secs(5))
-                .await;
-
             // 2) Launch OpenMeldServer in its own detached session (`setsid` with `nohup` fallback)
             //    redirected to `>/dev/null 2>&1` (ZERO Android flash storage writes!),
-            //    kick companion MeldBridgeService, and poll `/proc/net/unix` at 30ms cadence until `@openmeld` binds.
+            //    kick companion MeldBridgeService, and poll `/proc/net/unix` at 30ms cadence until
+            //    the fresh `@openmeld` abstract socket binds before connecting.
             let launch_script = format!(
                 "if command -v setsid >/dev/null 2>&1; then \
                      CLASSPATH={REMOTE_DEX_PATH} setsid app_process / {SERVER_MAIN_CLASS} --port {lan_listen_port} >/dev/null 2>&1 </dev/null & \
@@ -889,16 +924,29 @@ impl AdbBridge {
                      (CLASSPATH={REMOTE_DEX_PATH} nohup app_process / {SERVER_MAIN_CLASS} --port {lan_listen_port} >/dev/null 2>&1 </dev/null &); \
                  fi; \
                  am startservice -n org.openmeld.helper/.MeldBridgeService >/dev/null 2>&1 || true; \
-                 i=0; while [ $i -lt 150 ]; do grep -q ' @openmeld$' /proc/net/unix 2>/dev/null && exit 0; (sleep 0.03 2>/dev/null || sleep 0.1); i=$((i+1)); done; exit 0"
+                 i=0; while [ $i -lt 160 ]; do \
+                     if grep -q ' @openmeld$' /proc/net/unix 2>/dev/null; then printf 'OPENMELD_READY\\n'; exit 0; fi; \
+                     (sleep 0.03 2>/dev/null || sleep 0.1); \
+                     i=$((i+1)); \
+                 done; \
+                 exit 1"
             );
-            self.smart_shell_v2(serial, &launch_script, &[], Duration::from_secs(12))
+            let (launch_out, launch_err, launch_rc) = self
+                .smart_shell_v2(serial, &launch_script, &[], Duration::from_secs(12))
                 .await?;
+            if launch_rc != 0 || !launch_out.contains("OPENMELD_READY") {
+                return Err(anyhow!(
+                    "OpenMeldServer failed to bind @openmeld socket (rc={launch_rc}): {} {}",
+                    launch_out.trim(),
+                    launch_err.trim()
+                ));
+            }
         }
 
         Ok(())
     }
 
-    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.6.0`)
+    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.6.1`)
     /// entirely over native ADB TCP smart-sockets, starts the UID 2000 server if needed, and forwards
     /// a local TCP port to `localabstract:openmeld`.
     pub async fn bootstrap_device_server(
@@ -2047,6 +2095,8 @@ pub struct MeldSession {
     coordinator: Arc<MirrorSessionCoordinator>,
     tx_bulk_chunks: mpsc::Sender<WireFrame>,
     event_bus: broadcast::Sender<SessionEvent>,
+    control_bus: broadcast::Sender<SessionEvent>,
+    disconnect_reason: Arc<RwLock<Option<String>>>,
     next_req_id: AtomicU64,
     mcp_step_seq: AtomicU64,
     mcp_paused: AtomicBool,
@@ -2163,7 +2213,11 @@ impl MeldSession {
 
         let coordinator = Arc::new(MirrorSessionCoordinator::new());
         let (tx_bulk_chunks, mut rx_bulk_chunks) = mpsc::channel::<WireFrame>(128);
-        let (event_bus, _) = broadcast::channel::<SessionEvent>(256);
+        let (event_bus, _) = broadcast::channel::<SessionEvent>(512);
+        // Dedicated control-only broadcast channel (1024 slots, isolated from high-rate VideoH264/AudioPcm frames)
+        // so DisplayOpened / DisplayOpenFailed / DisplayClosed / Disconnected can NEVER lag or drop!
+        let (control_bus, _) = broadcast::channel::<SessionEvent>(1024);
+        let disconnect_reason: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
         let pending_control: Arc<Mutex<HashMap<u64, oneshot::Sender<ControlMessage>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_chunks: Arc<Mutex<HashMap<u64, mpsc::Sender<Bytes>>>> =
@@ -2184,6 +2238,8 @@ impl MeldSession {
             coordinator: coordinator.clone(),
             tx_bulk_chunks,
             event_bus: event_bus.clone(),
+            control_bus: control_bus.clone(),
+            disconnect_reason: disconnect_reason.clone(),
             next_req_id: AtomicU64::new(1),
             mcp_step_seq: AtomicU64::new(1),
             mcp_paused: AtomicBool::new(false),
@@ -2204,13 +2260,20 @@ impl MeldSession {
         // 3) Sends at most ONE 32 KiB `FileChunk` (`< 0.5 ms`) before re-checking real-time queues!
         let connected_w = connected.clone();
         let coord_w = coordinator.clone();
+        let pending_control_w = pending_control.clone();
+        let pending_chunks_w = pending_chunks.clone();
+        let event_bus_w = event_bus.clone();
+        let control_bus_w = control_bus.clone();
+        let disconnect_reason_w = disconnect_reason.clone();
         let writer_join = tokio::spawn(async move {
             let mut write_buf = BytesMut::with_capacity(16 * 1024);
+            let mut write_err: Option<String> = None;
             'writer_loop: loop {
                 loop {
                     write_buf.clear();
                     if coord_w.drain_high_into(&mut write_buf) > 0 {
-                        if writer.write_all(&write_buf).await.is_err() {
+                        if let Err(e) = writer.write_all(&write_buf).await {
+                            write_err = Some(e.to_string());
                             break 'writer_loop;
                         }
                         continue;
@@ -2218,7 +2281,8 @@ impl MeldSession {
 
                     write_buf.clear();
                     if coord_w.pop_next_control_into(&mut write_buf) {
-                        if writer.write_all(&write_buf).await.is_err() {
+                        if let Err(e) = writer.write_all(&write_buf).await {
+                            write_err = Some(e.to_string());
                             break 'writer_loop;
                         }
                         continue;
@@ -2239,7 +2303,8 @@ impl MeldSession {
                             Some(bulk_frame) => {
                                 write_buf.clear();
                                 bulk_frame.encode_into(&mut write_buf);
-                                if writer.write_all(&write_buf).await.is_err() {
+                                if let Err(e) = writer.write_all(&write_buf).await {
+                                    write_err = Some(e.to_string());
                                     break 'writer_loop;
                                 }
                             }
@@ -2252,7 +2317,23 @@ impl MeldSession {
                     }
                 }
             }
-            connected_w.store(false, Ordering::SeqCst);
+            if let Some(reason) = write_err {
+                {
+                    let mut dr = disconnect_reason_w.write();
+                    if dr.is_none() {
+                        *dr = Some(reason.clone());
+                    }
+                }
+                let was_connected = connected_w.swap(false, Ordering::SeqCst);
+                pending_control_w.lock().clear();
+                pending_chunks_w.lock().clear();
+                if was_connected {
+                    let _ = control_bus_w.send(SessionEvent::Disconnected(reason.clone()));
+                    let _ = event_bus_w.send(SessionEvent::Disconnected(reason));
+                }
+            } else {
+                connected_w.store(false, Ordering::SeqCst);
+            }
         });
         session.task_aborts.lock().push(writer_join.abort_handle());
 
@@ -2364,6 +2445,9 @@ impl MeldSession {
                                             continue;
                                         }
                                     }
+                                    let _ = session_r
+                                        .control_bus
+                                        .send(SessionEvent::Control(msg.clone()));
                                     let _ = session_r.event_bus.send(SessionEvent::Control(msg));
                                 }
                                 Err(_) => {
@@ -2376,6 +2460,9 @@ impl MeldSession {
                                                 String::from_utf8_lossy(&frame.payload)
                                                     .into_owned();
                                             let _ = session_r
+                                                .control_bus
+                                                .send(SessionEvent::RawControlJson(raw_str.clone()));
+                                            let _ = session_r
                                                 .event_bus
                                                 .send(SessionEvent::RawControlJson(raw_str));
                                         }
@@ -2386,12 +2473,24 @@ impl MeldSession {
                         FrameType::InputFast => {}
                     },
                     Err(e) => {
-                        session_r.connected.store(false, Ordering::SeqCst);
+                        let reason = e.to_string();
+                        {
+                            let mut dr = session_r.disconnect_reason.write();
+                            if dr.is_none() {
+                                *dr = Some(reason.clone());
+                            }
+                        }
+                        let was_connected = session_r.connected.swap(false, Ordering::SeqCst);
                         session_r.pending_control.lock().clear();
                         session_r.pending_chunks.lock().clear();
-                        let _ = session_r
-                            .event_bus
-                            .send(SessionEvent::Disconnected(e.to_string()));
+                        if was_connected {
+                            let _ = session_r
+                                .control_bus
+                                .send(SessionEvent::Disconnected(reason.clone()));
+                            let _ = session_r
+                                .event_bus
+                                .send(SessionEvent::Disconnected(reason));
+                        }
                         break;
                     }
                 }
@@ -2414,6 +2513,10 @@ impl MeldSession {
 
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
+    }
+
+    pub fn disconnect_reason(&self) -> Option<String> {
+        self.disconnect_reason.read().clone()
     }
 
     pub fn set_mcp_paused(&self, paused: bool) {
@@ -2483,6 +2586,7 @@ impl MeldSession {
             timestamp_ms: now_unix_ms(),
             paused: self.is_mcp_paused(),
         };
+        let _ = self.control_bus.send(SessionEvent::Control(msg.clone()));
         let _ = self.event_bus.send(SessionEvent::Control(msg));
     }
 
@@ -2521,6 +2625,12 @@ impl MeldSession {
 
     pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
         self.event_bus.subscribe()
+    }
+
+    /// Subscribes to the dedicated lossless control-only broadcast channel (`Control`, `RawControlJson`,
+    /// and `Disconnected`), completely isolated from high-rate `VideoH264` and `AudioPcm` media traffic.
+    pub fn subscribe_control(&self) -> broadcast::Receiver<SessionEvent> {
+        self.control_bus.subscribe()
     }
 
     pub fn next_id(&self) -> u64 {
@@ -2772,7 +2882,7 @@ impl MeldSession {
     }
 
     pub async fn fetch_apps_catalog(&self) -> Result<Vec<AppEntry>> {
-        let mut rx = self.subscribe();
+        let mut rx = self.subscribe_control();
         self.send_control(&ControlMessage::ListAppsRequest {
             include_icons: false,
         })
@@ -4509,7 +4619,7 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
 
     #[test]
     fn mandatory_volume_safety_and_helper_version_constants() {
-        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.6.0");
+        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.6.1");
         assert_eq!(FILE_CHUNK_SLICE_BYTES, 32 * 1024);
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 3 --set 1"));
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 0 --set 1"));
@@ -4818,5 +4928,93 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
         let received = server_task.await.unwrap();
         assert_eq!((received.kind, received.action, received.x1, received.y1), (0, 0, 512.0, 768.0));
         sess.shutdown();
+    }
+
+    #[tokio::test]
+    async fn control_bus_delivers_display_events_and_disconnect_without_dropping_under_video_flood() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _hello = WireFrame::read_from(&mut sock).await.unwrap();
+
+            // Flood 700 VideoH264 frames (> 512 media ring capacity) interleaved with DisplayOpened & DisplayOpenFailed
+            let mut fake_video = BytesMut::with_capacity(32);
+            fake_video.put_i32(0);
+            fake_video.put_i64(1000);
+            fake_video.put_u8(0);
+            fake_video.put_u16(720);
+            fake_video.put_u16(1280);
+            fake_video.extend_from_slice(&[0u8; 8]);
+            let video_frame = WireFrame {
+                frame_type: FrameType::VideoH264,
+                payload: fake_video.freeze(),
+            };
+
+            let opened = WireFrame::control(&ControlMessage::DisplayOpened {
+                display_id: 7,
+                package_name: Some("com.coolapk.market".into()),
+                width: 960,
+                height: 1280,
+                dpi: 240,
+                is_virtual: true,
+                user_id: 10,
+            })
+            .unwrap();
+            opened.write_to(&mut sock).await.unwrap();
+
+            for _ in 0..700 {
+                video_frame.write_to(&mut sock).await.unwrap();
+            }
+
+            let failed = WireFrame::control(&ControlMessage::DisplayOpenFailed {
+                package_name: "com.android.calendar".into(),
+                user_id: 0,
+                is_virtual: true,
+                error: "test failure".into(),
+            })
+            .unwrap();
+            failed.write_to(&mut sock).await.unwrap();
+            drop(sock);
+        });
+
+        let client_stream = connect_tcp_stream_nodelay(&addr.to_string()).await.unwrap();
+        let sess = MeldSession::from_stream("FLOOD_DEV".into(), client_stream, "windows")
+            .await
+            .unwrap();
+        let mut rx_ctrl = sess.subscribe_control();
+
+        server_task.await.unwrap();
+        // Wait briefly so reader_join finishes draining all 700 video frames + control events + EOF
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut saw_opened = false;
+        let mut saw_failed = false;
+        let mut saw_disconnected = false;
+        while let Ok(ev) = tokio::time::timeout(Duration::from_secs(2), rx_ctrl.recv()).await {
+            match ev.unwrap() {
+                SessionEvent::Control(ControlMessage::DisplayOpened {
+                    display_id: 7,
+                    user_id: 10,
+                    ..
+                }) => saw_opened = true,
+                SessionEvent::Control(ControlMessage::DisplayOpenFailed {
+                    package_name,
+                    error,
+                    ..
+                }) if package_name == "com.android.calendar" && error == "test failure" => {
+                    saw_failed = true;
+                }
+                SessionEvent::Disconnected(_) => {
+                    saw_disconnected = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_opened, "DisplayOpened must never drop under video flood");
+        assert!(saw_failed, "DisplayOpenFailed must never drop under video flood");
+        assert!(saw_disconnected, "Disconnected must be delivered cleanly");
     }
 }

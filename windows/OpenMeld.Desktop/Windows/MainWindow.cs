@@ -2586,7 +2586,7 @@ public sealed class MainWindow : Window
             {
                 new TextBlock
                 {
-                    Text = "OpenMeld v0.6.0",
+                    Text = "OpenMeld v0.6.1",
                     FontSize = 14,
                     FontWeight = FontWeights.Bold,
                     Foreground = TextPrimary
@@ -3091,6 +3091,17 @@ public sealed class MainWindow : Window
                     PopulateDeviceComboFromSnapshot(MeldClientController.Instance.GetCachedAdbDevices());
                     RenderDeviceCardsFromCache();
                     _ = MeldClientController.Instance.MountDeviceInExplorerAsync(serial, nick);
+                    break;
+                }
+                case "session_disconnected":
+                {
+                    if (string.Equals(serial, SelectedSerial, StringComparison.Ordinal))
+                    {
+                        bool autoReconnecting = MeldClientController.Instance.HasOpenStreamWindow(serial);
+                        _statusDotText.Foreground = autoReconnecting ? AccentBlue : Brushes.Salmon;
+                        _statusDotText.Text = autoReconnecting ? "● 连接闪断，重连中..." : "● 连接已断开";
+                    }
+                    RenderDeviceCardsFromCache();
                     break;
                 }
                 case "list_apps_response":
