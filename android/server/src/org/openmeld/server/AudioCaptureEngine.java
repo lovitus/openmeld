@@ -278,6 +278,7 @@ public final class AudioCaptureEngine {
     }
 
     private void startCaptureLocked(final WireProtocol.Writer writer) {
+        clampSafeMediaVolume();
         try {
             AudioFormat format = new AudioFormat.Builder()
                     .setSampleRate(SAMPLE_RATE)
@@ -460,6 +461,26 @@ public final class AudioCaptureEngine {
             unregisterPolicyQuietly(audioPolicyClass, registeredAudioPolicy);
             registeredAudioPolicy = null;
             audioPolicyClass = null;
+        }
+    }
+
+    /**
+     * Mandatory OpenMeld Audio Safety Rule:
+     * Keep Android `STREAM_MUSIC` (3) and `STREAM_VOICE_CALL` (0) clamped `<= 1/15` of max volume.
+     */
+    private void clampSafeMediaVolume() {
+        if (audioManager == null) return;
+        int[] streams = new int[]{AudioManager.STREAM_MUSIC, AudioManager.STREAM_VOICE_CALL};
+        for (int stream : streams) {
+            try {
+                int max = audioManager.getStreamMaxVolume(stream);
+                int safeCap = Math.max(1, max / 15);
+                int cur = audioManager.getStreamVolume(stream);
+                if (cur > safeCap) {
+                    audioManager.setStreamVolume(stream, safeCap, 0);
+                }
+            } catch (Throwable ignored) {
+            }
         }
     }
 

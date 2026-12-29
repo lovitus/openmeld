@@ -260,10 +260,23 @@ fn read_so_prefix_for_elf_headers<R: Read>(entry: &mut R) -> Result<Vec<u8>> {
     }
     buf.truncate(filled);
 
-    if buf.len() >= 64 && &buf[0..4] == b"\x7FELF" && buf[4] == 2 && buf[5] == 1 {
-        let phoff = u64::from_le_bytes(buf[32..40].try_into().unwrap_or([0; 8])) as usize;
-        let phentsize = u16::from_le_bytes([buf[54], buf[55]]) as usize;
-        let phnum = u16::from_le_bytes([buf[56], buf[57]]) as usize;
+    if buf.len() >= 64 && &buf[0..4] == b"\x7FELF" && buf[4] == 2 && matches!(buf[5], 1 | 2) {
+        let is_le = buf[5] == 1;
+        let phoff = if is_le {
+            u64::from_le_bytes(buf[32..40].try_into().unwrap_or([0; 8])) as usize
+        } else {
+            u64::from_be_bytes(buf[32..40].try_into().unwrap_or([0; 8])) as usize
+        };
+        let phentsize = if is_le {
+            u16::from_le_bytes([buf[54], buf[55]]) as usize
+        } else {
+            u16::from_be_bytes([buf[54], buf[55]]) as usize
+        };
+        let phnum = if is_le {
+            u16::from_le_bytes([buf[56], buf[57]]) as usize
+        } else {
+            u16::from_be_bytes([buf[56], buf[57]]) as usize
+        };
         if let Some(needed) = phnum
             .checked_mul(phentsize)
             .and_then(|sz| phoff.checked_add(sz))
@@ -386,23 +399,31 @@ fn inspect_bundle_archive<R: Read + Seek>(
     apk_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let split_apk_names: Vec<String> = apk_entries.iter().map(|(_, n, _)| n.clone()).collect();
 
-    let mut base_meta: Option<PackageMetadata> = None;
+    let mut parsed_splits: Vec<(bool, PackageMetadata)> = Vec::new();
     let mut saw_any_so = false;
     let mut all_splits_16kb_ok = true;
     let mut split_icons_archive_fallback: Option<Vec<u8>> = None;
 
     for (_, _, apk_bytes) in apk_entries {
-        if base_meta.is_none() {
-            if let Ok(meta) = inspect_single_apk(Cursor::new(&apk_bytes), format_label) {
-                if let Some(opt) = meta.supports_16kb_pages {
-                    saw_any_so = true;
-                    if !opt {
-                        all_splits_16kb_ok = false;
-                    }
+        if let Ok((is_base_split, split_meta)) =
+            inspect_single_apk_detailed(Cursor::new(&apk_bytes), format_label)
+        {
+            if let Some(opt) = split_meta.supports_16kb_pages {
+                saw_any_so = true;
+                if !opt {
+                    all_splits_16kb_ok = false;
                 }
-                base_meta = Some(meta);
-                continue;
             }
+            for a in &split_meta.supported_abis {
+                abis.insert(a.clone());
+            }
+            if split_icons_archive_fallback.is_none() && split_meta.icon_png_b64.is_none() {
+                if let Ok(mut z) = ZipArchive::new(Cursor::new(&apk_bytes)) {
+                    split_icons_archive_fallback = find_best_fallback_png_in_zip(&mut z);
+                }
+            }
+            parsed_splits.push((is_base_split, split_meta));
+            continue;
         }
         if let Ok((split_saw_so, split_ok)) =
             inspect_split_apk_native_libs(Cursor::new(&apk_bytes), &mut abis)
@@ -421,7 +442,60 @@ fn inspect_bundle_archive<R: Read + Seek>(
         }
     }
 
-    let mut meta = base_meta.ok_or_else(|| anyhow!("failed to parse base APK inside bundle"))?;
+    if parsed_splits.is_empty() {
+        return Err(anyhow!("failed to parse base APK inside bundle"));
+    }
+
+    // Prefer the true base APK (`<manifest>` without `split="..."`), matching `PackageArchive.cs`
+    let base_idx = parsed_splits
+        .iter()
+        .position(|(is_base, _)| *is_base)
+        .unwrap_or(0);
+    let mut meta = parsed_splits[base_idx].1.clone();
+    let primary_pkg = meta.package_name.clone();
+
+    let mut seen_perms: HashSet<String> = meta.permissions.iter().map(|p| p.name.clone()).collect();
+    let mut seen_signers: HashSet<String> = meta
+        .signers
+        .iter()
+        .map(|s| s.sha256_fingerprint.clone())
+        .collect();
+
+    for (idx, (_, split_m)) in parsed_splits.into_iter().enumerate() {
+        if idx == base_idx {
+            continue;
+        }
+        if !primary_pkg.is_empty()
+            && !split_m.package_name.is_empty()
+            && split_m.package_name != primary_pkg
+        {
+            continue;
+        }
+        if meta.icon_png_b64.is_none() && split_m.icon_png_b64.is_some() {
+            meta.icon_png_b64 = split_m.icon_png_b64;
+        }
+        for p in split_m.permissions {
+            if seen_perms.insert(p.name.clone()) {
+                meta.permissions.push(p);
+            }
+        }
+        for s in split_m.signers {
+            if seen_signers.insert(s.sha256_fingerprint.clone()) {
+                meta.signers.push(s);
+            }
+        }
+    }
+    meta.permissions.sort_by(|a, b| a.name.cmp(&b.name));
+    if meta.sha256_fingerprint.is_none() {
+        if let Some(first_sig) = meta.signers.first() {
+            meta.sha256_fingerprint = Some(first_sig.sha256_fingerprint.clone());
+            meta.signature_sha256 = Some(first_sig.sha256_fingerprint.clone());
+            meta.md5_fingerprint = Some(first_sig.md5_fingerprint.clone());
+            meta.signer_subject = Some(first_sig.subject_summary.clone());
+            meta.signature_scheme = Some(first_sig.scheme.clone());
+        }
+    }
+
     meta.split_apk_names = split_apk_names;
     meta.obb_files = obb_files;
     meta.total_uncompressed_bytes = total_bytes;
@@ -769,56 +843,67 @@ pub fn parse_x509_subject_summary(cert_der: &[u8]) -> String {
                 continue;
             }
             let rdn_set = &subject_bytes[set_start..set_start + set_len];
-            let Some((ava_tag, ava_start, ava_len, _)) = asn1_read_tlv(rdn_set, 0) else {
-                continue;
-            };
-            if ava_tag != 0x30 {
-                continue;
-            }
-            let ava = &rdn_set[ava_start..ava_start + ava_len];
-            let Some((oid_tag, oid_start, oid_len, val_pos)) = asn1_read_tlv(ava, 0) else {
-                continue;
-            };
-            if oid_tag != 0x06 {
-                continue;
-            }
-            let oid = &ava[oid_start..oid_start + oid_len];
-            let Some((val_tag, val_start, val_len, _)) = asn1_read_tlv(ava, val_pos) else {
-                continue;
-            };
-            let raw_val = &ava[val_start..val_start + val_len];
-            let val_str = if val_tag == 0x1E {
-                // BMPString (UTF-16BE)
-                let u16s: Vec<u16> = raw_val
-                    .chunks_exact(2)
-                    .map(|b| u16::from_be_bytes([b[0], b[1]]))
-                    .collect();
-                String::from_utf16_lossy(&u16s)
-            } else {
-                String::from_utf8_lossy(raw_val).into_owned()
-            };
-            let val_trimmed = val_str.trim();
-            if val_trimmed.is_empty() {
-                continue;
-            }
-
-            // Standard X.520 attribute OIDs: 2.5.4.x -> [0x55, 0x04, x]
-            let attr_label = match oid {
-                [0x55, 0x04, 0x03] => {
-                    if cn_only.is_none() {
-                        cn_only = Some(val_trimmed.to_string());
-                    }
-                    Some("CN")
+            let mut ava_pos = 0usize;
+            while ava_pos < rdn_set.len() {
+                let Some((ava_tag, ava_start, ava_len, next_ava)) = asn1_read_tlv(rdn_set, ava_pos)
+                else {
+                    break;
+                };
+                ava_pos = next_ava;
+                if ava_tag != 0x30 {
+                    continue;
                 }
-                [0x55, 0x04, 0x0B] => Some("OU"),
-                [0x55, 0x04, 0x0A] => Some("O"),
-                [0x55, 0x04, 0x07] => Some("L"),
-                [0x55, 0x04, 0x08] => Some("ST"),
-                [0x55, 0x04, 0x06] => Some("C"),
-                _ => None,
-            };
-            if let Some(lbl) = attr_label {
-                parts.push(format!("{lbl}={val_trimmed}"));
+                let ava = &rdn_set[ava_start..ava_start + ava_len];
+                let Some((oid_tag, oid_start, oid_len, val_pos)) = asn1_read_tlv(ava, 0) else {
+                    continue;
+                };
+                if oid_tag != 0x06 {
+                    continue;
+                }
+                let oid = &ava[oid_start..oid_start + oid_len];
+                let Some((val_tag, val_start, val_len, _)) = asn1_read_tlv(ava, val_pos) else {
+                    continue;
+                };
+                let raw_val = &ava[val_start..val_start + val_len];
+                let val_str = if val_tag == 0x1E {
+                    // BMPString (UTF-16BE)
+                    let u16s: Vec<u16> = raw_val
+                        .chunks_exact(2)
+                        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+                        .collect();
+                    String::from_utf16_lossy(&u16s)
+                } else if val_tag == 0x1C {
+                    // UniversalString (UTF-32BE)
+                    raw_val
+                        .chunks_exact(4)
+                        .filter_map(|b| char::from_u32(u32::from_be_bytes([b[0], b[1], b[2], b[3]])))
+                        .collect()
+                } else {
+                    String::from_utf8_lossy(raw_val).into_owned()
+                };
+                let val_trimmed = val_str.trim();
+                if val_trimmed.is_empty() {
+                    continue;
+                }
+
+                // Standard X.520 attribute OIDs: 2.5.4.x -> [0x55, 0x04, x]
+                let attr_label = match oid {
+                    [0x55, 0x04, 0x03] => {
+                        if cn_only.is_none() {
+                            cn_only = Some(val_trimmed.to_string());
+                        }
+                        Some("CN")
+                    }
+                    [0x55, 0x04, 0x0B] => Some("OU"),
+                    [0x55, 0x04, 0x0A] => Some("O"),
+                    [0x55, 0x04, 0x07] => Some("L"),
+                    [0x55, 0x04, 0x08] => Some("ST"),
+                    [0x55, 0x04, 0x06] => Some("C"),
+                    _ => None,
+                };
+                if let Some(lbl) = attr_label {
+                    parts.push(format!("{lbl}={val_trimmed}"));
+                }
             }
         }
 
@@ -1000,9 +1085,47 @@ fn png_crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+/// Validates PNG signature, `IHDR` header, per-chunk CRC-32 integrity, non-empty `IDAT`, and `IEND`
+/// (matching decompiled `PackageIcon.Png` 1:1).
 fn validate_png_bytes(bytes: &[u8]) -> bool {
     const PNG_SIG: &[u8; 8] = &[137, 80, 78, 71, 13, 10, 26, 10];
-    bytes.len() >= 33 && &bytes[0..8] == PNG_SIG && &bytes[12..16] == b"IHDR"
+    if bytes.len() < 33 || &bytes[0..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+        return false;
+    }
+    let mut saw_idat = false;
+    let mut pos = 8usize;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let Some(chunk_data_end) = pos.checked_add(8).and_then(|p| p.checked_add(len)) else {
+            return false;
+        };
+        let Some(chunk_end) = chunk_data_end.checked_add(4) else {
+            return false;
+        };
+        if chunk_end > bytes.len() {
+            return false;
+        }
+        let type_and_data = &bytes[pos + 4..chunk_data_end];
+        let expected_crc = u32::from_be_bytes([
+            bytes[chunk_data_end],
+            bytes[chunk_data_end + 1],
+            bytes[chunk_data_end + 2],
+            bytes[chunk_data_end + 3],
+        ]);
+        if png_crc32(type_and_data) != expected_crc {
+            return false;
+        }
+        let ctype = &type_and_data[0..4];
+        if ctype == b"IDAT" && len > 0 {
+            saw_idat = true;
+        }
+        if ctype == b"IEND" {
+            return saw_idat && len == 0;
+        }
+        pos = chunk_end;
+    }
+    false
 }
 
 fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
@@ -1073,20 +1196,551 @@ fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-fn render_solid_color_icon_png(argb: u32) -> Vec<u8> {
-    const DIM: usize = 64;
+const ICON_RASTER_DIM: usize = 128;
+
+fn render_solid_color_rgba(argb: u32) -> Vec<u8> {
     let a = ((argb >> 24) & 0xFF) as u8;
     let r = ((argb >> 16) & 0xFF) as u8;
     let g = ((argb >> 8) & 0xFF) as u8;
     let b = (argb & 0xFF) as u8;
-    let mut pixels = vec![0u8; DIM * DIM * 4];
+    let eff_a = if a == 0 && argb != 0 { 0xFF } else { a };
+    let mut pixels = vec![0u8; ICON_RASTER_DIM * ICON_RASTER_DIM * 4];
     for px in pixels.chunks_exact_mut(4) {
         px[0] = r;
         px[1] = g;
         px[2] = b;
-        px[3] = if a == 0 { 0xFF } else { a };
+        px[3] = eff_a;
     }
-    encode_rgba_png(DIM as u32, DIM as u32, &pixels)
+    pixels
+}
+
+fn render_solid_color_icon_png(argb: u32) -> Vec<u8> {
+    let pixels = render_solid_color_rgba(argb);
+    encode_rgba_png(ICON_RASTER_DIM as u32, ICON_RASTER_DIM as u32, &pixels)
+}
+
+#[inline]
+fn blend_argb_over_rgba(dst: &mut [u8], offset: usize, argb: u32) {
+    let sa = ((argb >> 24) & 0xFF) as u32;
+    if sa == 0 {
+        return;
+    }
+    let sr = ((argb >> 16) & 0xFF) as u32;
+    let sg = ((argb >> 8) & 0xFF) as u32;
+    let sb = (argb & 0xFF) as u32;
+    if sa == 255 {
+        dst[offset] = sr as u8;
+        dst[offset + 1] = sg as u8;
+        dst[offset + 2] = sb as u8;
+        dst[offset + 3] = 255;
+        return;
+    }
+    let da = dst[offset + 3] as u32;
+    let out_a = sa + da * (255 - sa) / 255;
+    if out_a != 0 {
+        dst[offset] = ((sr * sa + (dst[offset] as u32) * da * (255 - sa) / 255) / out_a) as u8;
+        dst[offset + 1] =
+            ((sg * sa + (dst[offset + 1] as u32) * da * (255 - sa) / 255) / out_a) as u8;
+        dst[offset + 2] =
+            ((sb * sa + (dst[offset + 2] as u32) * da * (255 - sa) / 255) / out_a) as u8;
+        dst[offset + 3] = out_a as u8;
+    }
+}
+
+fn composite_rgba_over(dst_bg: &mut [u8], src_fg: &[u8]) {
+    let n = dst_bg.len().min(src_fg.len()) & !3usize;
+    for off in (0..n).step_by(4) {
+        let a = src_fg[off + 3] as u32;
+        if a == 0 {
+            continue;
+        }
+        let argb = (a << 24)
+            | ((src_fg[off] as u32) << 16)
+            | ((src_fg[off + 1] as u32) << 8)
+            | (src_fg[off + 2] as u32);
+        blend_argb_over_rgba(dst_bg, off, argb);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SvgToken {
+    Cmd(char),
+    Num(f32),
+}
+
+/// Tokenizes SVG/Android `<vector>` `pathData` strings matching decompiled `PackageIcon.Tokens()`
+/// (`[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?`).
+fn tokenize_svg_path(path: &str) -> Vec<SvgToken> {
+    let bytes = path.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() {
+            out.push(SvgToken::Cmd(b as char));
+            i += 1;
+            continue;
+        }
+        if b == b'+' || b == b'-' || b == b'.' || b.is_ascii_digit() {
+            let start = i;
+            if b == b'+' || b == b'-' {
+                i += 1;
+            }
+            let mut saw_digit = false;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                saw_digit = true;
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    saw_digit = true;
+                    i += 1;
+                }
+            }
+            if !saw_digit {
+                i = start + 1;
+                continue;
+            }
+            if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                let exp_pos = i;
+                i += 1;
+                if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                    i += 1;
+                }
+                let exp_digits_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == exp_digits_start {
+                    i = exp_pos;
+                }
+            }
+            if let Ok(val) = path[start..i].parse::<f32>() {
+                if val.is_finite() {
+                    out.push(SvgToken::Num(val));
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tessellate_svg_arc(
+    pts: &mut Vec<(f32, f32)>,
+    x0: f32,
+    y0: f32,
+    mut rx: f32,
+    mut ry: f32,
+    x_axis_rot_deg: f32,
+    large_arc: bool,
+    sweep: bool,
+    x: f32,
+    y: f32,
+) {
+    rx = rx.abs();
+    ry = ry.abs();
+    if rx < 1e-5 || ry < 1e-5 || ((x - x0).abs() < 1e-5 && (y - y0).abs() < 1e-5) {
+        pts.push((x, y));
+        return;
+    }
+    let phi = x_axis_rot_deg.to_radians();
+    let (sin_phi, cos_phi) = phi.sin_cos();
+    let dx2 = (x0 - x) * 0.5;
+    let dy2 = (y0 - y) * 0.5;
+    let x1p = cos_phi * dx2 + sin_phi * dy2;
+    let y1p = -sin_phi * dx2 + cos_phi * dy2;
+
+    let rx_sq = rx * rx;
+    let ry_sq = ry * ry;
+    let x1p_sq = x1p * x1p;
+    let y1p_sq = y1p * y1p;
+    let lambda = x1p_sq / rx_sq + y1p_sq / ry_sq;
+    if lambda > 1.0 {
+        let s = lambda.sqrt();
+        rx *= s;
+        ry *= s;
+    }
+    let rx_sq = rx * rx;
+    let ry_sq = ry * ry;
+    let num = (rx_sq * ry_sq - rx_sq * y1p_sq - ry_sq * x1p_sq).max(0.0);
+    let den = (rx_sq * y1p_sq + ry_sq * x1p_sq).max(1e-12);
+    let sign = if large_arc == sweep { -1.0 } else { 1.0 };
+    let coef = sign * (num / den).sqrt();
+    let cxp = coef * (rx * y1p / ry);
+    let cyp = coef * (-ry * x1p / rx);
+
+    let cx = cos_phi * cxp - sin_phi * cyp + (x0 + x) * 0.5;
+    let cy = sin_phi * cxp + cos_phi * cyp + (y0 + y) * 0.5;
+
+    let vec_angle = |ux: f32, uy: f32, vx: f32, vy: f32| -> f32 {
+        let dot = ux * vx + uy * vy;
+        let det = ux * vy - uy * vx;
+        det.atan2(dot)
+    };
+    let ux = (x1p - cxp) / rx;
+    let uy = (y1p - cyp) / ry;
+    let vx = (-x1p - cxp) / rx;
+    let vy = (-y1p - cyp) / ry;
+    let theta1 = vec_angle(1.0, 0.0, ux, uy);
+    let mut dtheta = vec_angle(ux, uy, vx, vy);
+    if !sweep && dtheta > 0.0 {
+        dtheta -= std::f32::consts::TAU;
+    } else if sweep && dtheta < 0.0 {
+        dtheta += std::f32::consts::TAU;
+    }
+
+    let steps = 20usize;
+    for step in 1..=steps {
+        let angle = theta1 + dtheta * (step as f32 / steps as f32);
+        let (sa, ca) = angle.sin_cos();
+        let px = cos_phi * rx * ca - sin_phi * ry * sa + cx;
+        let py = sin_phi * rx * ca + cos_phi * ry * sa + cy;
+        if px.is_finite() && py.is_finite() {
+            pts.push((px, py));
+        }
+    }
+}
+
+fn parse_svg_subpaths(path: &str) -> Vec<Vec<(f32, f32)>> {
+    let tokens = tokenize_svg_path(path);
+    let mut subpaths: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut cur_pts: Vec<(f32, f32)> = Vec::new();
+    let (mut cx, mut cy) = (0.0f32, 0.0f32);
+    let (mut sx, mut sy) = (0.0f32, 0.0f32);
+    let mut prev_cubic_ctrl: Option<(f32, f32)> = None;
+    let mut prev_quad_ctrl: Option<(f32, f32)> = None;
+    let mut cmd = ' ';
+    let mut idx = 0usize;
+
+    let next_num = |idx: &mut usize| -> Option<f32> {
+        match tokens.get(*idx) {
+            Some(SvgToken::Num(v)) => {
+                *idx += 1;
+                Some(*v)
+            }
+            _ => None,
+        }
+    };
+
+    while idx < tokens.len() {
+        if let SvgToken::Cmd(c) = tokens[idx] {
+            cmd = c;
+            idx += 1;
+        }
+        let rel = cmd.is_ascii_lowercase();
+        let upper = cmd.to_ascii_uppercase();
+        if upper == 'Z' {
+            if !cur_pts.is_empty() {
+                cur_pts.push((sx, sy));
+            }
+            cx = sx;
+            cy = sy;
+            cmd = ' ';
+            prev_cubic_ctrl = None;
+            prev_quad_ctrl = None;
+            continue;
+        }
+
+        let ox = if rel { cx } else { 0.0 };
+        let oy = if rel { cy } else { 0.0 };
+
+        match upper {
+            'M' => {
+                let (Some(x), Some(y)) = (next_num(&mut idx), next_num(&mut idx)) else {
+                    break;
+                };
+                if !cur_pts.is_empty() {
+                    subpaths.push(std::mem::take(&mut cur_pts));
+                }
+                cx = ox + x;
+                cy = oy + y;
+                sx = cx;
+                sy = cy;
+                cur_pts.push((cx, cy));
+                cmd = if rel { 'l' } else { 'L' };
+                prev_cubic_ctrl = None;
+                prev_quad_ctrl = None;
+            }
+            'L' => {
+                let (Some(x), Some(y)) = (next_num(&mut idx), next_num(&mut idx)) else {
+                    break;
+                };
+                cx = ox + x;
+                cy = oy + y;
+                cur_pts.push((cx, cy));
+                prev_cubic_ctrl = None;
+                prev_quad_ctrl = None;
+            }
+            'H' => {
+                let Some(x) = next_num(&mut idx) else {
+                    break;
+                };
+                cx = ox + x;
+                cur_pts.push((cx, cy));
+                prev_cubic_ctrl = None;
+                prev_quad_ctrl = None;
+            }
+            'V' => {
+                let Some(y) = next_num(&mut idx) else {
+                    break;
+                };
+                cy = oy + y;
+                cur_pts.push((cx, cy));
+                prev_cubic_ctrl = None;
+                prev_quad_ctrl = None;
+            }
+            'C' | 'S' => {
+                let (c1x, c1y) = if upper == 'C' {
+                    let (Some(x1), Some(y1)) = (next_num(&mut idx), next_num(&mut idx)) else {
+                        break;
+                    };
+                    (ox + x1, oy + y1)
+                } else if let Some((px, py)) = prev_cubic_ctrl {
+                    (2.0 * cx - px, 2.0 * cy - py)
+                } else {
+                    (cx, cy)
+                };
+                let (Some(x2), Some(y2), Some(x), Some(y)) = (
+                    next_num(&mut idx),
+                    next_num(&mut idx),
+                    next_num(&mut idx),
+                    next_num(&mut idx),
+                ) else {
+                    break;
+                };
+                let (c2x, c2y) = (ox + x2, oy + y2);
+                let (ex, ey) = (ox + x, oy + y);
+                let (p0x, p0y) = (cx, cy);
+                for s in 1..=24 {
+                    let t = s as f32 / 24.0;
+                    let mt = 1.0 - t;
+                    let bx = mt * mt * mt * p0x
+                        + 3.0 * mt * mt * t * c1x
+                        + 3.0 * mt * t * t * c2x
+                        + t * t * t * ex;
+                    let by = mt * mt * mt * p0y
+                        + 3.0 * mt * mt * t * c1y
+                        + 3.0 * mt * t * t * c2y
+                        + t * t * t * ey;
+                    cur_pts.push((bx, by));
+                }
+                cx = ex;
+                cy = ey;
+                prev_cubic_ctrl = Some((c2x, c2y));
+                prev_quad_ctrl = None;
+            }
+            'Q' | 'T' => {
+                let (qx, qy) = if upper == 'Q' {
+                    let (Some(x1), Some(y1)) = (next_num(&mut idx), next_num(&mut idx)) else {
+                        break;
+                    };
+                    (ox + x1, oy + y1)
+                } else if let Some((px, py)) = prev_quad_ctrl {
+                    (2.0 * cx - px, 2.0 * cy - py)
+                } else {
+                    (cx, cy)
+                };
+                let (Some(x), Some(y)) = (next_num(&mut idx), next_num(&mut idx)) else {
+                    break;
+                };
+                let (ex, ey) = (ox + x, oy + y);
+                let (p0x, p0y) = (cx, cy);
+                for s in 1..=24 {
+                    let t = s as f32 / 24.0;
+                    let mt = 1.0 - t;
+                    let bx = mt * mt * p0x + 2.0 * mt * t * qx + t * t * ex;
+                    let by = mt * mt * p0y + 2.0 * mt * t * qy + t * t * ey;
+                    cur_pts.push((bx, by));
+                }
+                cx = ex;
+                cy = ey;
+                prev_quad_ctrl = Some((qx, qy));
+                prev_cubic_ctrl = None;
+            }
+            'A' => {
+                let (
+                    Some(rx),
+                    Some(ry),
+                    Some(rot),
+                    Some(large_f),
+                    Some(sweep_f),
+                    Some(x),
+                    Some(y),
+                ) = (
+                    next_num(&mut idx),
+                    next_num(&mut idx),
+                    next_num(&mut idx),
+                    next_num(&mut idx),
+                    next_num(&mut idx),
+                    next_num(&mut idx),
+                    next_num(&mut idx),
+                )
+                else {
+                    break;
+                };
+                let (ex, ey) = (ox + x, oy + y);
+                tessellate_svg_arc(
+                    &mut cur_pts,
+                    cx,
+                    cy,
+                    rx,
+                    ry,
+                    rot,
+                    large_f != 0.0,
+                    sweep_f != 0.0,
+                    ex,
+                    ey,
+                );
+                cx = ex;
+                cy = ey;
+                prev_cubic_ctrl = None;
+                prev_quad_ctrl = None;
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+    if !cur_pts.is_empty() {
+        subpaths.push(cur_pts);
+    }
+    subpaths
+}
+
+/// Rasterizes an Android `<vector>` drawable (`<path android:pathData="..." android:fillColor="..."/>`)
+/// onto a `128x128` RGBA buffer using non-zero winding / even-odd scanline fill (matching `PackageIcon.Vector`).
+fn rasterize_vector_drawable_rgba(
+    nodes: &[AndroidXmlNode],
+    resources: Option<&AndroidResourceTable>,
+) -> Option<Vec<u8>> {
+    let vector_node = nodes.iter().find(|n| n.name == "vector")?;
+    let resolve = |v: &AndroidAttrValue| -> AndroidAttrValue {
+        resources.map(|r| r.resolve(v)).unwrap_or_else(|| v.clone())
+    };
+    let vw = vector_node
+        .attrs
+        .get("viewportWidth")
+        .and_then(|v| resolve(v).as_f32())
+        .unwrap_or(0.0);
+    let vh = vector_node
+        .attrs
+        .get("viewportHeight")
+        .and_then(|v| resolve(v).as_f32())
+        .unwrap_or(0.0);
+    if !(vw > 0.0) || !(vh > 0.0) || !(vw + vh).is_finite() {
+        return None;
+    }
+
+    let dim_f = ICON_RASTER_DIM as f32;
+    let scale = dim_f / vw.max(vh);
+    let orig_x = (dim_f - vw * scale) * 0.5;
+    let orig_y = (dim_f - vh * scale) * 0.5;
+    let mut pixels = vec![0u8; ICON_RASTER_DIM * ICON_RASTER_DIM * 4];
+    let mut drew_any = false;
+
+    for node in nodes.iter().filter(|n| n.name == "path") {
+        let Some(pd_attr) = node.attrs.get("pathData") else {
+            continue;
+        };
+        let pd_resolved = resolve(pd_attr);
+        let Some(path_str) = pd_resolved.text.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+
+        let mut argb: u32 = match node.attrs.get("fillColor").map(&resolve) {
+            Some(fc) if (0x1C..=0x1F).contains(&fc.data_type) => fc.data,
+            Some(_) => continue,
+            None => {
+                if node.attrs.contains_key("strokeColor") {
+                    continue;
+                }
+                0xFF00_0000
+            }
+        };
+        if let Some(fa) = node
+            .attrs
+            .get("fillAlpha")
+            .and_then(|v| resolve(v).as_f32())
+        {
+            let cur_a = ((argb >> 24) & 0xFF) as f32;
+            let new_a = (cur_a * fa.clamp(0.0, 1.0)).round() as u32;
+            argb = (argb & 0x00FF_FFFF) | ((new_a & 0xFF) << 24);
+        }
+        if (argb >> 24) == 0 {
+            continue;
+        }
+
+        let even_odd = node
+            .attrs
+            .get("fillType")
+            .and_then(|v| resolve(v).as_u32())
+            .unwrap_or(0)
+            == 1;
+
+        let subpaths = parse_svg_subpaths(path_str);
+        let mut edges: Vec<(f32, f32, f32, f32)> = Vec::new();
+        for sp in subpaths {
+            if sp.len() < 2 {
+                continue;
+            }
+            for i in 0..sp.len() {
+                let p0 = sp[i];
+                let p1 = sp[(i + 1) % sp.len()];
+                let x0 = p0.0 * scale + orig_x;
+                let y0 = p0.1 * scale + orig_y;
+                let x1 = p1.0 * scale + orig_x;
+                let y1 = p1.1 * scale + orig_y;
+                if (y1 - y0).abs() > 1e-5 {
+                    edges.push((x0, y0, x1, y1));
+                }
+            }
+        }
+        if edges.is_empty() {
+            continue;
+        }
+
+        drew_any = true;
+        let mut crossings: Vec<(f32, i32)> = Vec::with_capacity(16);
+        for row in 0..ICON_RASTER_DIM {
+            let y_scan = row as f32 + 0.5;
+            crossings.clear();
+            for &(x0, y0, x1, y1) in &edges {
+                if (y0 <= y_scan && y1 > y_scan) || (y1 <= y_scan && y0 > y_scan) {
+                    let x_int = x0 + (y_scan - y0) * (x1 - x0) / (y1 - y0);
+                    let winding = if y1 > y0 { 1 } else { -1 };
+                    crossings.push((x_int, winding));
+                }
+            }
+            if crossings.len() < 2 {
+                continue;
+            }
+            crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let mut acc = 0i32;
+            for i in 0..crossings.len() - 1 {
+                acc += crossings[i].1;
+                let inside = if even_odd { (acc & 1) != 0 } else { acc != 0 };
+                if inside {
+                    let x_start = ((crossings[i].0 - 0.5).ceil() as isize)
+                        .clamp(0, ICON_RASTER_DIM as isize) as usize;
+                    let x_end = ((crossings[i + 1].0 - 0.5).ceil() as isize)
+                        .clamp(0, ICON_RASTER_DIM as isize) as usize;
+                    for col in x_start..x_end {
+                        blend_argb_over_rgba(&mut pixels, (row * ICON_RASTER_DIM + col) * 4, argb);
+                    }
+                }
+            }
+        }
+    }
+
+    if drew_any {
+        Some(pixels)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1117,6 +1771,32 @@ impl AndroidAttrValue {
             0x10..=0x12 => Some(self.data),
             0x03 => self.text.as_deref()?.parse::<u32>().ok(),
             _ => Some(self.data),
+        }
+    }
+
+    pub fn as_f32(&self) -> Option<f32> {
+        match self.data_type {
+            0x04 => Some(f32::from_bits(self.data)),
+            0x05 | 0x06 => {
+                // Android complex dimension / fraction encoding
+                let radix = (self.data >> 4) & 0x3;
+                let mantissa = ((self.data as i32) >> 8) as f32;
+                let mult = match radix {
+                    0 => 1.0,
+                    1 => 1.0 / 128.0,
+                    2 => 1.0 / 32768.0,
+                    _ => 1.0 / 8_388_608.0,
+                };
+                Some(mantissa * mult)
+            }
+            0x10..=0x11 => Some((self.data as i32) as f32),
+            0x03 => self
+                .text
+                .as_deref()?
+                .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+                .parse::<f32>()
+                .ok(),
+            _ => self.display_string()?.parse::<f32>().ok(),
         }
     }
 }
@@ -1387,6 +2067,59 @@ fn compute_arsc_locale_score(bytes: &[u8], config_pos: usize, config_size: usize
     }
 }
 
+enum ResolvedDrawableLayer {
+    PngBytes(Vec<u8>),
+    Rgba128(Vec<u8>),
+}
+
+impl ResolvedDrawableLayer {
+    fn into_png(self) -> Option<Vec<u8>> {
+        match self {
+            Self::PngBytes(png) => Some(png),
+            Self::Rgba128(rgba) => {
+                let png = encode_rgba_png(ICON_RASTER_DIM as u32, ICON_RASTER_DIM as u32, &rgba);
+                if png.is_empty() {
+                    None
+                } else {
+                    Some(png)
+                }
+            }
+        }
+    }
+}
+
+fn read_zip_entry_case_insensitive<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    target_path: &str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    if let Ok(mut exact) = zip.by_name(target_path) {
+        if exact.size() > max_bytes {
+            return None;
+        }
+        let mut out = Vec::with_capacity(exact.size() as usize);
+        exact.read_to_end(&mut out).ok()?;
+        return Some(out);
+    }
+    let norm = target_path.replace('\\', "/");
+    let mut found_idx = None;
+    for i in 0..zip.len() {
+        if let Ok(entry) = zip.by_index_raw(i) {
+            if entry.name().replace('\\', "/").eq_ignore_ascii_case(&norm) {
+                if entry.size() > max_bytes {
+                    return None;
+                }
+                found_idx = Some(i);
+                break;
+            }
+        }
+    }
+    let mut entry = zip.by_index(found_idx?).ok()?;
+    let mut out = Vec::with_capacity(entry.size() as usize);
+    entry.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
 fn resolve_package_icon_png<R: Read + Seek>(
     icon_attr: Option<&AndroidAttrValue>,
     round_icon_attr: Option<&AndroidAttrValue>,
@@ -1395,82 +2128,90 @@ fn resolve_package_icon_png<R: Read + Seek>(
 ) -> Option<Vec<u8>> {
     for candidate in [icon_attr, round_icon_attr].into_iter().flatten() {
         let mut visited = HashSet::new();
-        if let Some(png) = resolve_drawable_value_to_png(candidate, zip, resources, &mut visited) {
-            return Some(png);
+        if let Some(layer) = resolve_drawable_layer(candidate, zip, resources, &mut visited) {
+            if let Some(png) = layer.into_png() {
+                return Some(png);
+            }
         }
     }
     find_best_fallback_png_in_zip(zip)
 }
 
-fn resolve_drawable_value_to_png<R: Read + Seek>(
+fn resolve_drawable_layer<R: Read + Seek>(
     val: &AndroidAttrValue,
     zip: &mut ZipArchive<R>,
     resources: Option<&AndroidResourceTable>,
     visited: &mut HashSet<String>,
-) -> Option<Vec<u8>> {
+) -> Option<ResolvedDrawableLayer> {
     let resolved = match resources {
         Some(res) => res.resolve(val),
         None => val.clone(),
     };
 
     if (0x1C..=0x1F).contains(&resolved.data_type) {
-        let png = render_solid_color_icon_png(resolved.data);
-        return if png.is_empty() { None } else { Some(png) };
+        return Some(ResolvedDrawableLayer::Rgba128(render_solid_color_rgba(
+            resolved.data,
+        )));
     }
 
     let path = resolved.text.as_deref()?;
-    if path.is_empty() || visited.len() >= 24 || !visited.insert(path.to_string()) {
+    if path.is_empty() || visited.len() >= 32 || !visited.insert(path.to_string()) {
         return None;
     }
 
-    let mut file_bytes = Vec::new();
-    {
-        let mut entry = zip.by_name(path).ok()?;
-        if entry.size() > 4 * 1024 * 1024 {
-            return None;
-        }
-        entry.read_to_end(&mut file_bytes).ok()?;
-    }
+    let file_bytes = read_zip_entry_case_insensitive(zip, path, 4 * 1024 * 1024)?;
 
     if !path.to_ascii_lowercase().ends_with(".xml") {
         if validate_png_bytes(&file_bytes) {
-            return Some(file_bytes);
+            return Some(ResolvedDrawableLayer::PngBytes(file_bytes));
         }
         return None;
     }
 
-    // Parse binary AXML drawable (<adaptive-icon>, <layer-list>, <selector>, or <vector>)
+    // Parse binary AXML drawable (<vector>, <adaptive-icon>, <layer-list>, or <selector>)
     let nodes = parse_axml_nodes(&file_bytes).ok()?;
-    let is_adaptive = nodes.iter().any(|n| n.name == "adaptive-icon");
-    let tag_order: &[&str] = if is_adaptive {
-        &["foreground", "background", "monochrome"]
-    } else {
-        &["item"]
-    };
-
-    for &tag in tag_order {
-        for node in nodes.iter().filter(|n| n.name == tag) {
-            if let Some(drawable_attr) = node.attrs.get("drawable") {
-                if let Some(png) =
-                    resolve_drawable_value_to_png(drawable_attr, zip, resources, visited)
-                {
-                    return Some(png);
-                }
-            }
+    if nodes.iter().any(|n| n.name == "vector") {
+        if let Some(rgba) = rasterize_vector_drawable_rgba(&nodes, resources) {
+            return Some(ResolvedDrawableLayer::Rgba128(rgba));
         }
     }
 
-    // Vector drawable fallback: extract first <path fillColor="#..."> color swatch icon
-    if nodes.iter().any(|n| n.name == "vector") {
-        for node in nodes.iter().filter(|n| n.name == "path") {
-            if let Some(fc) = node.attrs.get("fillColor") {
-                let fc_res = resources.map(|r| r.resolve(fc)).unwrap_or_else(|| fc.clone());
-                if (0x1C..=0x1F).contains(&fc_res.data_type) && (fc_res.data >> 24) != 0 {
-                    let png = render_solid_color_icon_png(fc_res.data);
-                    if !png.is_empty() {
-                        return Some(png);
+    if nodes.iter().any(|n| n.name == "adaptive-icon") {
+        let bg_layer = nodes
+            .iter()
+            .filter(|n| n.name == "background")
+            .find_map(|n| n.attrs.get("drawable"))
+            .and_then(|attr| resolve_drawable_layer(attr, zip, resources, visited));
+        let fg_layer = nodes
+            .iter()
+            .filter(|n| n.name == "foreground")
+            .find_map(|n| n.attrs.get("drawable"))
+            .and_then(|attr| resolve_drawable_layer(attr, zip, resources, visited));
+
+        match (bg_layer, fg_layer) {
+            (Some(ResolvedDrawableLayer::Rgba128(mut bg)), Some(ResolvedDrawableLayer::Rgba128(fg))) => {
+                composite_rgba_over(&mut bg, &fg);
+                return Some(ResolvedDrawableLayer::Rgba128(bg));
+            }
+            (_, Some(fg)) => return Some(fg),
+            (Some(bg), None) => return Some(bg),
+            (None, None) => {
+                for node in nodes.iter().filter(|n| n.name == "monochrome") {
+                    if let Some(attr) = node.attrs.get("drawable") {
+                        if let Some(mono) = resolve_drawable_layer(attr, zip, resources, visited) {
+                            return Some(mono);
+                        }
                     }
                 }
+            }
+        }
+        return None;
+    }
+
+    for node in nodes.iter().filter(|n| n.name == "item") {
+        if let Some(drawable_attr) = node.attrs.get("drawable") {
+            if let Some(layer) = resolve_drawable_layer(drawable_attr, zip, resources, visited) {
+                return Some(layer);
             }
         }
     }
@@ -1505,9 +2246,16 @@ fn find_best_fallback_png_in_zip<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Opt
 }
 
 pub fn inspect_single_apk<R: Read + Seek>(
-    mut reader: R,
+    reader: R,
     format_label: &str,
 ) -> Result<PackageMetadata> {
+    Ok(inspect_single_apk_detailed(reader, format_label)?.1)
+}
+
+fn inspect_single_apk_detailed<R: Read + Seek>(
+    mut reader: R,
+    format_label: &str,
+) -> Result<(bool, PackageMetadata)> {
     let mut signers = extract_v2_v3_signers(&mut reader);
     reader.seek(SeekFrom::Start(0))?;
 
@@ -1524,11 +2272,11 @@ pub fn inspect_single_apk<R: Read + Seek>(
         let mut entry = zip.by_index(i)?;
         total_bytes += entry.size();
         let name = entry.name().replace('\\', "/");
-        if name == "AndroidManifest.xml" {
+        if name.eq_ignore_ascii_case("AndroidManifest.xml") {
             let mut buf = Vec::with_capacity(entry.size() as usize);
             entry.read_to_end(&mut buf)?;
             manifest_bytes = Some(buf);
-        } else if name == "resources.arsc" && entry.size() <= 64 * 1024 * 1024 {
+        } else if name.eq_ignore_ascii_case("resources.arsc") && entry.size() <= 64 * 1024 * 1024 {
             let mut buf = Vec::with_capacity(entry.size() as usize);
             if entry.read_to_end(&mut buf).is_ok() {
                 arsc_bytes = Some(buf);
@@ -1586,6 +2334,7 @@ pub fn inspect_single_apk<R: Read + Seek>(
 
     let manifest = manifest_bytes.ok_or_else(|| anyhow!("AndroidManifest.xml missing in APK"))?;
     let parsed = parse_binary_axml_with_resources(&manifest, resources.as_ref())?;
+    let is_base_split = parsed.split_name.is_none();
 
     let icon_png = resolve_package_icon_png(
         parsed.icon_attr.as_ref(),
@@ -1609,36 +2358,39 @@ pub fn inspect_single_apk<R: Read + Seek>(
         None
     };
 
-    Ok(PackageMetadata {
-        container_format: format_label.to_string(),
-        package_name: parsed.package_name,
-        app_label: parsed.app_label,
-        version_name: parsed.version_name,
-        version_code: parsed.version_code,
-        min_sdk: parsed.min_sdk,
-        target_sdk: parsed.target_sdk,
-        supported_abis: sorted_abis,
-        supports_16kb_pages,
-        permissions: parsed
-            .permissions
-            .into_iter()
-            .map(classify_permission)
-            .collect(),
-        split_apk_names: vec![parsed
-            .split_name
-            .map(|s| format!("split_{s}.apk"))
-            .unwrap_or_else(|| "base.apk".to_string())],
-        obb_files: Vec::new(),
-        sha256_fingerprint: sig_sha256.clone(),
-        signature_sha256: sig_sha256,
-        md5_fingerprint: sig_md5,
-        signer_subject: sig_subj,
-        signature_scheme: sig_scheme,
-        signers,
-        icon_png_b64: icon_png
-            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
-        total_uncompressed_bytes: total_bytes,
-    })
+    Ok((
+        is_base_split,
+        PackageMetadata {
+            container_format: format_label.to_string(),
+            package_name: parsed.package_name,
+            app_label: parsed.app_label,
+            version_name: parsed.version_name,
+            version_code: parsed.version_code,
+            min_sdk: parsed.min_sdk,
+            target_sdk: parsed.target_sdk,
+            supported_abis: sorted_abis,
+            supports_16kb_pages,
+            permissions: parsed
+                .permissions
+                .into_iter()
+                .map(classify_permission)
+                .collect(),
+            split_apk_names: vec![parsed
+                .split_name
+                .map(|s| format!("split_{s}.apk"))
+                .unwrap_or_else(|| "base.apk".to_string())],
+            obb_files: Vec::new(),
+            sha256_fingerprint: sig_sha256.clone(),
+            signature_sha256: sig_sha256,
+            md5_fingerprint: sig_md5,
+            signer_subject: sig_subj,
+            signature_scheme: sig_scheme,
+            signers,
+            icon_png_b64: icon_png
+                .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
+            total_uncompressed_bytes: total_bytes,
+        },
+    ))
 }
 
 #[derive(Default)]
@@ -1680,7 +2432,9 @@ fn framework_attr_name(res_id: u32) -> Option<&'static str> {
         0x0101_0403 => Some("viewportHeight"),
         0x0101_0404 => Some("fillColor"),
         0x0101_0405 => Some("pathData"),
+        0x0101_0406 => Some("strokeColor"),
         0x0101_04CC => Some("fillAlpha"),
+        0x0101_051E => Some("fillType"),
         _ => None,
     }
 }
@@ -1689,11 +2443,18 @@ fn parse_res_string_pool(chunk: &[u8]) -> Vec<String> {
     let chunk_header_size = read_u16_le(chunk, 2).unwrap_or(8) as usize;
     let chunk_size = chunk.len();
     let string_count = read_u32_le(chunk, 8).unwrap_or(0) as usize;
+    let style_count = read_u32_le(chunk, 12).unwrap_or(0) as usize;
     let flags = read_u32_le(chunk, 16).unwrap_or(0);
     let strings_start = read_u32_le(chunk, 20).unwrap_or(0) as usize;
+    let styles_start = read_u32_le(chunk, 24).unwrap_or(0) as usize;
     let is_utf8 = (flags & (1 << 8)) != 0;
     let offsets_base = chunk_header_size;
     let pool_base = strings_start;
+    let pool_end = if style_count > 0 && styles_start > strings_start && styles_start <= chunk_size {
+        styles_start
+    } else {
+        chunk_size
+    };
 
     let max_count = chunk_size.saturating_sub(offsets_base) / 4;
     let count = string_count.min(max_count);
@@ -1707,14 +2468,14 @@ fn parse_res_string_pool(chunk: &[u8]) -> Vec<String> {
             strings.push(String::new());
             continue;
         };
-        if str_pos >= chunk_size {
+        if str_pos >= pool_end {
             strings.push(String::new());
             continue;
         }
         let s = if is_utf8 {
-            decode_axml_utf8(&chunk[str_pos..chunk_size])
+            decode_axml_utf8(&chunk[str_pos..pool_end])
         } else {
-            decode_axml_utf16(&chunk[str_pos..chunk_size])
+            decode_axml_utf16(&chunk[str_pos..pool_end])
         };
         strings.push(s);
     }
@@ -1898,6 +2659,63 @@ pub fn parse_binary_axml_with_resources(
     Ok(out)
 }
 
+fn decode_cesu8_or_mutf8(bytes: &[u8]) -> String {
+    if let Ok(valid) = std::str::from_utf8(bytes) {
+        return valid.to_string();
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // MUTF-8 encoded U+0000 (`0xC0 0x80`)
+        if i + 1 < bytes.len() && bytes[i] == 0xC0 && bytes[i + 1] == 0x80 {
+            out.push('\0');
+            i += 2;
+            continue;
+        }
+        // CESU-8 6-byte surrogate pair (`0xED 0xA0..=0xAF 0x80..=0xBF` + `0xED 0xB0..=0xBF 0x80..=0xBF`)
+        if i + 5 < bytes.len()
+            && bytes[i] == 0xED
+            && (0xA0..=0xAF).contains(&bytes[i + 1])
+            && (0x80..=0xBF).contains(&bytes[i + 2])
+            && bytes[i + 3] == 0xED
+            && (0xB0..=0xBF).contains(&bytes[i + 4])
+            && (0x80..=0xBF).contains(&bytes[i + 5])
+        {
+            let hi = 0xD800u32
+                | (((bytes[i + 1] & 0x0F) as u32) << 6)
+                | ((bytes[i + 2] & 0x3F) as u32);
+            let lo = 0xDC00u32
+                | (((bytes[i + 4] & 0x0F) as u32) << 6)
+                | ((bytes[i + 5] & 0x3F) as u32);
+            let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+            if let Some(ch) = char::from_u32(cp) {
+                out.push(ch);
+                i += 6;
+                continue;
+            }
+        }
+        match std::str::from_utf8(&bytes[i..]) {
+            Ok(tail) => {
+                out.push_str(tail);
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(prefix) = std::str::from_utf8(&bytes[i..i + valid_up_to]) {
+                        out.push_str(prefix);
+                    }
+                    i += valid_up_to;
+                } else {
+                    out.push('\u{FFFD}');
+                    i += err.error_len().unwrap_or(1).max(1);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn decode_axml_utf8(slice: &[u8]) -> String {
     if slice.is_empty() {
         return String::new();
@@ -1905,14 +2723,17 @@ fn decode_axml_utf8(slice: &[u8]) -> String {
     let (_, rest) = read_varint_u8(slice);
     let (byte_len, rest) = read_varint_u8(rest);
     let end = byte_len.min(rest.len());
-    String::from_utf8_lossy(&rest[..end]).into_owned()
+    decode_cesu8_or_mutf8(&rest[..end])
 }
 
 fn read_varint_u8(slice: &[u8]) -> (usize, &[u8]) {
     if slice.is_empty() {
         return (0, slice);
     }
-    if (slice[0] & 0x80) != 0 && slice.len() >= 2 {
+    if (slice[0] & 0x80) != 0 {
+        if slice.len() < 2 {
+            return (0, &[]);
+        }
         let len = (((slice[0] & 0x7F) as usize) << 8) | (slice[1] as usize);
         (len, &slice[2..])
     } else {
@@ -2341,5 +3162,73 @@ mod tests {
 
         let elf_64kb = build_synthetic_elf64_with_p_align(0x10000);
         assert!(check_elf64_16kb_page_alignment(&elf_64kb));
+    }
+
+    #[test]
+    fn vector_drawable_svg_bezier_rasterizer_and_cesu8_string_pool_parity() {
+        // 1) CESU-8 surrogate pair for U+1F680 (Rocket: D83D DE80 -> ED A0 BD ED B2 80? Wait:
+        //    D83D = 110110_0000111101 -> 0xED 0xA0 0xBD; DE80 = 110111_1010000000 -> 0xED 0xBA 0x80)
+        let cesu8_rocket = [0xED, 0xA0, 0xBD, 0xED, 0xBA, 0x80];
+        let mut axml_utf8_entry = vec![2u8, 6u8];
+        axml_utf8_entry.extend_from_slice(&cesu8_rocket);
+        axml_utf8_entry.push(0);
+        assert_eq!(decode_axml_utf8(&axml_utf8_entry), "\u{1F680}");
+
+        // 2) Vector drawable rasterizer renders filled centered glyph + passes full PNG CRC validation
+        let mut vec_attrs = HashMap::new();
+        vec_attrs.insert(
+            "viewportWidth".into(),
+            AndroidAttrValue {
+                data_type: 0x04,
+                data: 24.0f32.to_bits(),
+                text: None,
+            },
+        );
+        vec_attrs.insert(
+            "viewportHeight".into(),
+            AndroidAttrValue {
+                data_type: 0x04,
+                data: 24.0f32.to_bits(),
+                text: None,
+            },
+        );
+        let mut path_attrs = HashMap::new();
+        path_attrs.insert(
+            "pathData".into(),
+            AndroidAttrValue {
+                data_type: 0x03,
+                data: 0,
+                text: Some("M4,4 L20,4 C21,4 21,20 20,20 L4,20 Z".into()),
+            },
+        );
+        path_attrs.insert(
+            "fillColor".into(),
+            AndroidAttrValue {
+                data_type: 0x1D,
+                data: 0xFF3B_82F6,
+                text: None,
+            },
+        );
+        let nodes = vec![
+            AndroidXmlNode {
+                name: "vector".into(),
+                attrs: vec_attrs,
+            },
+            AndroidXmlNode {
+                name: "path".into(),
+                attrs: path_attrs,
+            },
+        ];
+        let rgba = rasterize_vector_drawable_rgba(&nodes, None).expect("vector must rasterize");
+        assert_eq!(rgba.len(), ICON_RASTER_DIM * ICON_RASTER_DIM * 4);
+        // Corner (0,0) must remain transparent, center (64,64) must be filled (#3B82F6)!
+        assert_eq!(rgba[3], 0);
+        let center_off = (64 * ICON_RASTER_DIM + 64) * 4;
+        assert_eq!(
+            &rgba[center_off..center_off + 4],
+            &[0x3B, 0x82, 0xF6, 0xFF]
+        );
+        let png = encode_rgba_png(ICON_RASTER_DIM as u32, ICON_RASTER_DIM as u32, &rgba);
+        assert!(validate_png_bytes(&png));
     }
 }

@@ -502,4 +502,94 @@ public class CoreTests
             if (File.Exists(tempPref)) File.Delete(tempPref);
         }
     }
+
+    [Fact]
+    public void AppSearchMatcher_MatchesInitialsCompactLatinDiacriticsPackageAndCjk()
+    {
+        Assert.True(AppSearchMatcher.Matches("Samsung Notes", "com.samsung.android.app.notes", "sn"));
+        Assert.True(AppSearchMatcher.Matches("Clash Meta for Android", "com.github.metacubex.clash.meta", "cmfa"));
+        Assert.True(AppSearchMatcher.Matches("Clash Meta", "com.github.metacubex.clash.meta", "clashmeta"));
+        Assert.True(AppSearchMatcher.Matches("Café Reader", "org.openmeld.cafe", "cafe"));
+        Assert.True(AppSearchMatcher.Matches("计算器", "com.sec.android.app.popupcalculator", "calculator"));
+        Assert.True(AppSearchMatcher.Matches("微信", "com.tencent.mm", "微"));
+        Assert.False(AppSearchMatcher.Matches("Calculator", "com.android.calculator2", "zzz_nonexistent"));
+
+        // If Windows icu.dll Any-Latin transliteration is active (Win10 1903+ / Win11), verify Pinyin & initials too
+        string translit = AppSearchMatcher.TransliterateToLatin("微信");
+        if (!string.Equals(translit, "微信", StringComparison.Ordinal))
+        {
+            Assert.True(AppSearchMatcher.Matches("微信", "com.tencent.mm", "weixin"));
+            Assert.True(AppSearchMatcher.Matches("微信", "com.tencent.mm", "wx"));
+        }
+    }
+
+    [Fact]
+    public void PngIconConverter_BuildIcoFromPng_ProducesValid32BppPngEmbeddedIco()
+    {
+        byte[] bgra64 = new byte[64 * 64 * 4];
+        Array.Fill(bgra64, (byte)200);
+        var bmp64 = BitmapSource.Create(64, 64, 96, 96, PixelFormats.Bgra32, null, bgra64, 64 * 4);
+        byte[] png64;
+        using (var ms = new MemoryStream())
+        {
+            var enc = new PngBitmapEncoder();
+            enc.Frames.Add(BitmapFrame.Create(bmp64));
+            enc.Save(ms);
+            png64 = ms.ToArray();
+        }
+
+        byte[]? ico64 = PngIconConverter.BuildIcoFromPng(png64);
+        Assert.NotNull(ico64);
+        Assert.Equal(22 + png64.Length, ico64!.Length);
+        Assert.Equal(0, BinaryPrimitives.ReadUInt16LittleEndian(ico64.AsSpan(0, 2)));
+        Assert.Equal(1, BinaryPrimitives.ReadUInt16LittleEndian(ico64.AsSpan(2, 2)));
+        Assert.Equal(1, BinaryPrimitives.ReadUInt16LittleEndian(ico64.AsSpan(4, 2)));
+        Assert.Equal(64, ico64[6]);
+        Assert.Equal(64, ico64[7]);
+        Assert.Equal(32, BinaryPrimitives.ReadUInt16LittleEndian(ico64.AsSpan(12, 2)));
+        Assert.Equal(png64.Length, BinaryPrimitives.ReadInt32LittleEndian(ico64.AsSpan(14, 4)));
+        Assert.Equal(22, BinaryPrimitives.ReadInt32LittleEndian(ico64.AsSpan(18, 4)));
+        Assert.Equal(png64, ico64.Skip(22).ToArray());
+
+        // 256x256 PNG maps width/height bytes to 0 per Windows ICO specification
+        byte[] bgra256 = new byte[256 * 256 * 4];
+        var bmp256 = BitmapSource.Create(256, 256, 96, 96, PixelFormats.Bgra32, null, bgra256, 256 * 4);
+        byte[] png256;
+        using (var ms = new MemoryStream())
+        {
+            var enc = new PngBitmapEncoder();
+            enc.Frames.Add(BitmapFrame.Create(bmp256));
+            enc.Save(ms);
+            png256 = ms.ToArray();
+        }
+        byte[]? ico256 = PngIconConverter.BuildIcoFromPng(png256);
+        Assert.NotNull(ico256);
+        Assert.Equal(0, ico256![6]);
+        Assert.Equal(0, ico256[7]);
+
+        // Rejects invalid/truncated payloads
+        Assert.Null(PngIconConverter.BuildIcoFromPng(new byte[] { 1, 2, 3, 4 }));
+    }
+
+    [Fact]
+    public void RelativeTimeFormatter_And_Fusion1440Supersampling_BehaveDeterministically()
+    {
+        var now = new DateTimeOffset(2026, 12, 29, 14, 30, 0, TimeSpan.FromHours(8));
+        Assert.Equal("刚刚", RelativeTimeFormatter.FormatZh(now.AddSeconds(-15), now));
+        Assert.Equal("12 分钟前", RelativeTimeFormatter.FormatZh(now.AddMinutes(-12), now));
+        Assert.Equal("3 小时前", RelativeTimeFormatter.FormatZh(now.AddHours(-3), now));
+        Assert.StartsWith("昨天 ", RelativeTimeFormatter.FormatZh(now.AddDays(-1), now));
+
+        // 1.5x supersampled Fusion window (360 x 740 DIP @ 100% scale -> 540 x 1110 @ 1.5 effective scale) stays crisp <= 1440
+        var vpNormal = MirrorViewport.ForWindow(540, 1110, rasterizationScale: 1.5, zoom: 1.0, sessionMaxSize: 1440);
+        Assert.Equal(540, vpNormal.Width);
+        Assert.Equal(1110, vpNormal.Height);
+        Assert.Equal(192, vpNormal.DensityDpi); // 160 * 1.5 * 0.8 = 192 -> 540 / (192/160) = 450dp
+
+        // Maximized 1920 x 1040 @ 1.5x supersampling (2880 x 1560) caps cleanly to 1440 while scaling DensityDpi by 0.5
+        var vpMax = MirrorViewport.ForWindow(2880, 1560, rasterizationScale: 1.5, zoom: 1.0, sessionMaxSize: 1440);
+        Assert.Equal(1440, vpMax.Width);
+        Assert.Equal(780, vpMax.Height);
+        Assert.Equal(96, vpMax.DensityDpi); // 192 * (1440 / 2880) = 96 -> 1440 / (96/160) = 2400dp preserved!
+    }
 }

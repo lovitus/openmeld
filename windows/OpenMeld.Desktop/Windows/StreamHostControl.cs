@@ -18,6 +18,8 @@ public sealed class StreamHostControl : HwndHost
     private IntPtr _surfaceHandle = IntPtr.Zero;
     private IntPtr _hwnd = IntPtr.Zero;
     private NativeMethods.OmSurfaceEventCallback? _pinnedEventCb;
+    private int _lastStreamWidth;
+    private int _lastStreamHeight;
 
     public event Action<byte, byte, byte, float, float, float, float, float, float, int, int, uint>? FastInputGenerated;
     public event Action<string>? ImeComposingChanged;
@@ -29,6 +31,8 @@ public sealed class StreamHostControl : HwndHost
 
     protected override HandleRef BuildWindowCore(HandleRef hwndParent)
     {
+        _lastStreamWidth = 0;
+        _lastStreamHeight = 0;
         _pinnedEventCb = OnNativeSurfaceEvent;
         _surfaceHandle = NativeMethods.om_surface_create(hwndParent.Handle, 640, 960, _pinnedEventCb);
         _hwnd = NativeMethods.om_surface_get_hwnd(_surfaceHandle);
@@ -47,6 +51,8 @@ public sealed class StreamHostControl : HwndHost
         }
         _hwnd = IntPtr.Zero;
         _pinnedEventCb = null;
+        _lastStreamWidth = 0;
+        _lastStreamHeight = 0;
     }
 
     protected override bool TabIntoCore(TraversalRequest request)
@@ -173,16 +179,28 @@ public sealed class StreamHostControl : HwndHost
         return ((int)Math.Round(Math.Max(0.0, ActualWidth) * sx), (int)Math.Round(Math.Max(0.0, ActualHeight) * sy));
     }
 
+    /// <summary>
+    /// Zero-copy H.264 NAL submission directly from unmanaged transport buffer without byte[] heap allocation or Marshal.Copy.
+    /// </summary>
+    public void SubmitH264NalPtr(IntPtr nalPtr, int nalLen, long ptsUs, int streamWidth = 0, int streamHeight = 0)
+    {
+        IntPtr surf = _surfaceHandle;
+        if (surf == IntPtr.Zero || nalPtr == IntPtr.Zero || nalLen <= 0) return;
+        if (streamWidth > 0 && streamHeight > 0 && (streamWidth != _lastStreamWidth || streamHeight != _lastStreamHeight))
+        {
+            _lastStreamWidth = streamWidth;
+            _lastStreamHeight = streamHeight;
+            try { NativeMethods.om_surface_set_stream_size(surf, streamWidth, streamHeight); } catch { }
+        }
+        NativeMethods.om_surface_submit_h264(surf, nalPtr, (uint)nalLen, ptsUs);
+    }
+
     public unsafe void SubmitH264Nal(byte[] nalBytes, long ptsUs, int streamWidth = 0, int streamHeight = 0)
     {
         if (_surfaceHandle == IntPtr.Zero || nalBytes.Length == 0) return;
-        if (streamWidth > 0 && streamHeight > 0)
-        {
-            try { NativeMethods.om_surface_set_stream_size(_surfaceHandle, streamWidth, streamHeight); } catch { }
-        }
         fixed (byte* ptr = nalBytes)
         {
-            NativeMethods.om_surface_submit_h264(_surfaceHandle, (IntPtr)ptr, (uint)nalBytes.Length, ptsUs);
+            SubmitH264NalPtr((IntPtr)ptr, nalBytes.Length, ptsUs, streamWidth, streamHeight);
         }
     }
 

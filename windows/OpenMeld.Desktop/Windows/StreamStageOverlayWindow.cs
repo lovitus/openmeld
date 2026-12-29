@@ -43,6 +43,13 @@ internal sealed class StreamStageOverlayWindow : Window
     private readonly Canvas _mcpHighlightCanvas = new() { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
     private readonly DispatcherTimer _mcpHighlightTimer;
 
+    // Instant Non-Blocking Launching Veil & Drag-Drop Outline
+    private readonly Border _launchingVeilHost;
+    private readonly Border _launchingIconHost;
+    private readonly TextBlock _launchingTitleText;
+    private readonly Border _dropHintBorder;
+    private readonly TextBlock _dropHintText;
+
     // Fusion Relaunch Veil
     private readonly Border _relaunchVeilHost;
     private readonly Border _relaunchIconHost;
@@ -65,6 +72,8 @@ internal sealed class StreamStageOverlayWindow : Window
     private readonly DispatcherTimer _rotationFrostTimer;
     private readonly DispatcherTimer _hudTimer;
 
+    private bool _hasLaunching;
+    private bool _hasDropHint;
     private bool _hasIme;
     private bool _hasFrost;
     private bool _hasResize;
@@ -73,6 +82,11 @@ internal sealed class StreamStageOverlayWindow : Window
     private bool _hasMcpHighlight;
     private bool _hasRelaunchVeil;
     private bool _hasGameOverlay;
+
+    public bool HasActiveLayers =>
+        _hasLaunching || _hasDropHint || _hasIme || _hasFrost || _hasResize || _hasSecure || _hasHud || _hasMcpHighlight || _hasRelaunchVeil || _hasGameOverlay;
+
+    public bool IsGameEditMode => _hasGameOverlay && _gameEditMode;
 
     public StreamStageOverlayWindow()
     {
@@ -96,6 +110,86 @@ internal sealed class StreamStageOverlayWindow : Window
 
         // 2. MCP [ref] Step Highlight Layer
         _rootGrid.Children.Add(_mcpHighlightCanvas);
+
+        // 2.5. Instant Click-Through Launching Veil (dismissed automatically on first decoded H.264 frame)
+        _launchingIconHost = new Border
+        {
+            Width = 54,
+            Height = 54,
+            CornerRadius = new CornerRadius(14),
+            ClipToBounds = true,
+            Background = FluentTheme.SurfaceBrush,
+            BorderBrush = FluentTheme.BorderBrushSubtle,
+            BorderThickness = new Thickness(1),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 0, 0, 10)
+        };
+        _launchingTitleText = new TextBlock
+        {
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = FluentTheme.TextPrimaryBrush,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            TextAlignment = TextAlignment.Center
+        };
+        _launchingVeilHost = new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(245, 12, 16, 24)),
+            Visibility = Visibility.Collapsed,
+            IsHitTestVisible = false,
+            Child = new StackPanel
+            {
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false,
+                Children =
+                {
+                    _launchingIconHost,
+                    _launchingTitleText,
+                    new TextBlock
+                    {
+                        Text = "正在建立超低延迟画面...",
+                        FontSize = 11.5,
+                        Foreground = FluentTheme.TextSecondaryBrush,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        Margin = new Thickness(0, 4, 0, 0)
+                    }
+                }
+            }
+        };
+        _rootGrid.Children.Add(_launchingVeilHost);
+
+        // 2.6. Drag-and-Drop Visual Outline Layer
+        _dropHintText = new TextBlock
+        {
+            Text = "松开鼠标将文件发送至手机 Download/OpenMeld",
+            FontSize = 13,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = Brushes.White,
+            HorizontalAlignment = HorizontalAlignment.Center
+        };
+        _dropHintBorder = new Border
+        {
+            Margin = new Thickness(8),
+            CornerRadius = new CornerRadius(12),
+            Background = new SolidColorBrush(Color.FromArgb(196, 13, 18, 30)),
+            BorderBrush = FluentTheme.AccentBrush,
+            BorderThickness = new Thickness(2.2),
+            Visibility = Visibility.Collapsed,
+            IsHitTestVisible = false,
+            Child = new StackPanel
+            {
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Children =
+                {
+                    FluentTheme.Icon(FluentIconKind.Send, 28.0, FluentTheme.AccentBrush),
+                    new Border { Height = 8 },
+                    _dropHintText
+                }
+            }
+        };
+        _rootGrid.Children.Add(_dropHintBorder);
 
         // 3. 520ms RotationFrost veil (pure vector icon)
         var frostRow = FluentTheme.IconLabel(FluentIconKind.Rotate, "正在旋转画面...", 13.5, Brushes.White, 6.0, 12.5);
@@ -343,16 +437,24 @@ internal sealed class StreamStageOverlayWindow : Window
         _rootGrid.IsHitTestVisible = interactive;
 
         long ex = NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE).ToInt64();
-        ex |= NativeMethods.WS_EX_TOOLWINDOW;
+        long desired = ex | NativeMethods.WS_EX_TOOLWINDOW;
         if (interactive)
         {
-            ex &= ~(NativeMethods.WS_EX_TRANSPARENT | NativeMethods.WS_EX_NOACTIVATE);
+            desired &= ~(NativeMethods.WS_EX_TRANSPARENT | NativeMethods.WS_EX_NOACTIVATE);
         }
         else
         {
-            ex |= NativeMethods.WS_EX_TRANSPARENT | NativeMethods.WS_EX_NOACTIVATE;
+            desired |= NativeMethods.WS_EX_TRANSPARENT | NativeMethods.WS_EX_NOACTIVATE;
         }
-        NativeMethods.SetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE, new IntPtr(ex));
+        if (desired != ex)
+        {
+            NativeMethods.SetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE, new IntPtr(desired));
+            NativeMethods.SetWindowPos(
+                hwnd,
+                IntPtr.Zero,
+                0, 0, 0, 0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_FRAMECHANGED);
+        }
     }
 
     public void SyncBoundsToHost(Window ownerWindow, FrameworkElement streamHost, Rect? videoRectDip = null)
@@ -360,6 +462,12 @@ internal sealed class StreamStageOverlayWindow : Window
         if (videoRectDip.HasValue && videoRectDip.Value.Width > 8 && videoRectDip.Value.Height > 8)
         {
             _lastVideoRectDip = videoRectDip.Value;
+        }
+
+        if (!HasActiveLayers)
+        {
+            if (IsVisible) Hide();
+            return;
         }
 
         if (!ownerWindow.IsVisible || ownerWindow.WindowState == WindowState.Minimized || !streamHost.IsVisible || streamHost.ActualWidth < 16 || streamHost.ActualHeight < 16)
@@ -383,6 +491,36 @@ internal sealed class StreamStageOverlayWindow : Window
             RefreshVisibility(ownerWindow);
         }
         catch { }
+    }
+
+    public void ShowLaunchingVeil(string appLabel, ImageSource? appIcon)
+    {
+        _hasLaunching = true;
+        _launchingIconHost.Child = appIcon != null
+            ? new Image { Source = appIcon, Width = 54, Height = 54, Stretch = Stretch.UniformToFill }
+            : FluentTheme.Icon(FluentIconKind.WindowFusion, 24.0, FluentTheme.AccentBrush);
+        _launchingTitleText.Text = appLabel;
+        _launchingVeilHost.Visibility = Visibility.Visible;
+        ApplyWin32InteractivityFlags();
+        RefreshVisibility();
+    }
+
+    public void HideLaunchingVeil()
+    {
+        if (!_hasLaunching) return;
+        _hasLaunching = false;
+        _launchingVeilHost.Visibility = Visibility.Collapsed;
+        RefreshVisibility();
+    }
+
+    public void SetDropTargetHighlight(bool active, string? caption = null)
+    {
+        if (_hasDropHint == active && (caption == null || _dropHintText.Text == caption)) return;
+        _hasDropHint = active;
+        if (!string.IsNullOrEmpty(caption)) _dropHintText.Text = caption;
+        _dropHintBorder.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+        ApplyWin32InteractivityFlags();
+        RefreshVisibility();
     }
 
     public void TriggerRotationFrost520Ms()
@@ -937,11 +1075,15 @@ internal sealed class StreamStageOverlayWindow : Window
 
     private void RefreshVisibility(Window? explicitOwner = null)
     {
-        bool any = _hasIme || _hasFrost || _hasResize || _hasSecure || _hasHud || _hasMcpHighlight || _hasRelaunchVeil || _hasGameOverlay;
+        bool any = HasActiveLayers;
         Window? owner = explicitOwner ?? Owner;
         if (any && owner != null && owner.IsVisible && owner.WindowState != WindowState.Minimized)
         {
-            if (!IsVisible) Show();
+            if (!IsVisible)
+            {
+                Show();
+                ApplyWin32InteractivityFlags();
+            }
         }
         else if (IsVisible)
         {

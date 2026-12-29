@@ -357,6 +357,24 @@ public final class PstnCallEngine {
                 }
             }
             String pkg = primaryDialerPackage;
+            if (shellContext != null) {
+                try {
+                    PackageManager pm = shellContext.getPackageManager();
+                    if (pm != null && pkg != null && !pkg.isEmpty()) {
+                        Intent launch = pm.getLaunchIntentForPackage(pkg);
+                        if (launch != null) {
+                            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            shellContext.startActivity(launch);
+                            return;
+                        }
+                    }
+                    Intent dial = new Intent(Intent.ACTION_DIAL);
+                    dial.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    shellContext.startActivity(dial);
+                    return;
+                } catch (Throwable ignored) {
+                }
+            }
             if (pkg != null && !pkg.isEmpty()) {
                 WireProtocol.execShellCapture(
                         "monkey --pct-syskeys 0 -p " + pkg + " -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || "
@@ -485,14 +503,17 @@ public final class PstnCallEngine {
      */
     private void clampSafeVoiceVolume() {
         if (audioManager == null) return;
-        try {
-            int max = audioManager.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL);
-            int safeCap = Math.max(1, max / 15);
-            int cur = audioManager.getStreamVolume(AudioManager.STREAM_VOICE_CALL);
-            if (cur > safeCap) {
-                audioManager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, safeCap, 0);
+        int[] streams = new int[]{AudioManager.STREAM_VOICE_CALL, AudioManager.STREAM_MUSIC};
+        for (int stream : streams) {
+            try {
+                int max = audioManager.getStreamMaxVolume(stream);
+                int safeCap = Math.max(1, max / 15);
+                int cur = audioManager.getStreamVolume(stream);
+                if (cur > safeCap) {
+                    audioManager.setStreamVolume(stream, safeCap, 0);
+                }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
     }
 

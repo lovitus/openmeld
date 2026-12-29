@@ -1,5 +1,8 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -707,4 +710,214 @@ public static class DragOutFileNames
 
     public static string SanitizeSingle(string? rawDisplayName) =>
         SanitizeBatch(new[] { rawDisplayName ?? "" })[0];
+}
+
+// ==================== 7. AppSearchMatcher (ICU Any-Latin Pinyin / Acronym + Managed Fallback) ====================
+public static class AppSearchMatcher
+{
+    private const CompareOptions LooseOptions =
+        CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace | CompareOptions.IgnoreKanaType | CompareOptions.IgnoreWidth;
+
+    private const string TranslitRuleId = "Any-Latin; NFD; [:Nonspacing Mark:] Remove; NFC; Lower";
+    private static readonly ConcurrentDictionary<string, (string Folded, string Compact, string Initials)> Cache = new(StringComparer.Ordinal);
+    private static volatile bool _icuAvailable = true;
+
+    [DllImport("icu.dll", EntryPoint = "utrans_openU", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern IntPtr utrans_openU(
+        string id,
+        int idLength,
+        int direction,
+        string? rules,
+        int rulesLength,
+        IntPtr parseError,
+        ref int status);
+
+    [DllImport("icu.dll", EntryPoint = "utrans_transUChars", ExactSpelling = true)]
+    private static extern unsafe void utrans_transUChars(
+        IntPtr trans,
+        char* text,
+        ref int textLength,
+        int textCapacity,
+        int start,
+        ref int limit,
+        ref int status);
+
+    [DllImport("icu.dll", EntryPoint = "utrans_close", ExactSpelling = true)]
+    private static extern void utrans_close(IntPtr trans);
+
+    public static bool Matches(string? displayName, string? packageName, string? rawQuery)
+    {
+        string query = (rawQuery ?? "").Trim();
+        if (query.Length == 0) return true;
+
+        string name = displayName ?? "";
+        if (name.Length > 0 && CultureInfo.CurrentCulture.CompareInfo.IndexOf(name, query, LooseOptions) >= 0)
+        {
+            return true;
+        }
+        if (!string.IsNullOrEmpty(packageName) && packageName.Contains(query, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string queryCompact = FoldToLatinKeys(TransliterateToLatin(query)).Compact;
+        if (queryCompact.Length == 0) return false;
+
+        if (name.Length > 0)
+        {
+            var keys = Cache.GetOrAdd(name, static n => FoldToLatinKeys(TransliterateToLatin(n)));
+            if (keys.Compact.Contains(queryCompact, StringComparison.Ordinal)
+                || keys.Initials.Contains(queryCompact, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static (string Folded, string Compact, string Initials) FoldToLatinKeys(string latin)
+    {
+        if (string.IsNullOrEmpty(latin)) return ("", "", "");
+        var foldedSb = new StringBuilder(latin.Length);
+        foreach (Rune rune in latin.Normalize(NormalizationForm.FormKD).EnumerateRunes())
+        {
+            if (Rune.GetUnicodeCategory(rune) != UnicodeCategory.NonSpacingMark)
+            {
+                foldedSb.Append(rune.ToString());
+            }
+        }
+        string folded = foldedSb.ToString().ToLowerInvariant().Normalize();
+
+        var compactSb = new StringBuilder(folded.Length);
+        var initialsSb = new StringBuilder(16);
+        bool wordBoundary = true;
+        foreach (Rune rune in folded.EnumerateRunes())
+        {
+            if (Rune.IsLetterOrDigit(rune))
+            {
+                string s = rune.ToString();
+                compactSb.Append(s);
+                if (wordBoundary)
+                {
+                    initialsSb.Append(s);
+                }
+                wordBoundary = false;
+            }
+            else
+            {
+                wordBoundary = true;
+            }
+        }
+        return (folded, compactSb.ToString(), initialsSb.ToString());
+    }
+
+    public static unsafe string TransliterateToLatin(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return "";
+        if (!_icuAvailable) return value;
+
+        // Fast path for pure ASCII strings: skip ICU P/Invoke completely
+        bool allAscii = true;
+        for (int i = 0; i < value.Length; i++)
+        {
+            if (value[i] > 0x7F) { allAscii = false; break; }
+        }
+        if (allAscii) return value;
+
+        try
+        {
+            int err = 0;
+            IntPtr handle = utrans_openU(TranslitRuleId, TranslitRuleId.Length, 0, null, 0, IntPtr.Zero, ref err);
+            if (err > 0 || handle == IntPtr.Zero) return value;
+            try
+            {
+                int cap = Math.Max(128, value.Length * 8);
+                while (cap <= 16384)
+                {
+                    char[] buf = new char[cap];
+                    value.CopyTo(0, buf, 0, value.Length);
+                    int textLen = value.Length;
+                    int limit = textLen;
+                    err = 0;
+                    fixed (char* ptr = buf)
+                    {
+                        utrans_transUChars(handle, ptr, ref textLen, cap, 0, ref limit, ref err);
+                    }
+                    if (err == 15) // U_BUFFER_OVERFLOW_ERROR
+                    {
+                        cap = Math.Max(cap * 2, textLen + 4);
+                        continue;
+                    }
+                    if (err > 0 || textLen < 0 || textLen > buf.Length) return value;
+                    return new string(buf, 0, textLen);
+                }
+            }
+            finally
+            {
+                utrans_close(handle);
+            }
+        }
+        catch
+        {
+            _icuAvailable = false;
+        }
+        return value;
+    }
+}
+
+// ==================== 8. PNG-Embedded Windows .ICO Writer & Notification Relative Time ====================
+public static class PngIconConverter
+{
+    private static ReadOnlySpan<byte> PngSignature => new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+
+    /// <summary>
+    /// Wraps a PNG image buffer in a standards-compliant 32-bpp Windows .ICO container
+    /// (matching AppShortcutFiles.Ico) so Desktop and Start Menu shortcuts render crisp app icons.
+    /// </summary>
+    public static byte[]? BuildIcoFromPng(ReadOnlySpan<byte> png)
+    {
+        if (png.Length < 24 || !png[..8].SequenceEqual(PngSignature)) return null;
+
+        int width = BinaryPrimitives.ReadInt32BigEndian(png.Slice(16, 4));
+        int height = BinaryPrimitives.ReadInt32BigEndian(png.Slice(20, 4));
+        if (width <= 0 || height <= 0) return null;
+
+        byte icoW = width >= 256 ? (byte)0 : (byte)width;
+        byte icoH = height >= 256 ? (byte)0 : (byte)height;
+
+        byte[] outBytes = new byte[22 + png.Length];
+        Span<byte> span = outBytes;
+        BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(0, 2), 0); // Reserved
+        BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(2, 2), 1); // Type = 1 (ICON)
+        BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(4, 2), 1); // Count = 1
+        span[6] = icoW;
+        span[7] = icoH;
+        span[8] = 0; // Palette count
+        span[9] = 0; // Reserved
+        BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(10, 2), 1);  // Color planes
+        BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(12, 2), 32); // Bits per pixel
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(14, 4), png.Length);
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(18, 4), 22);  // Offset to PNG data
+        png.CopyTo(span.Slice(22));
+        return outBytes;
+    }
+}
+
+public static class RelativeTimeFormatter
+{
+    public static string FormatZh(DateTimeOffset timestamp, DateTimeOffset now)
+    {
+        TimeSpan diff = now - timestamp;
+        if (diff.TotalSeconds < 45) return "刚刚";
+        if (diff.TotalMinutes < 60) return $"{Math.Max(1, (int)Math.Floor(diff.TotalMinutes))} 分钟前";
+        if (diff.TotalHours < 24 && timestamp.LocalDateTime.Date == now.LocalDateTime.Date)
+        {
+            return $"{Math.Max(1, (int)Math.Floor(diff.TotalHours))} 小时前";
+        }
+        if (timestamp.LocalDateTime.Date == now.LocalDateTime.Date.AddDays(-1))
+        {
+            return $"昨天 {timestamp.ToLocalTime():HH:mm}";
+        }
+        return timestamp.ToLocalTime().ToString("MM-dd HH:mm", CultureInfo.InvariantCulture);
+    }
 }

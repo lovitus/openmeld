@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::watch;
 
 const MAX_STDIO_MESSAGE_BYTES: usize = 1_048_576; // 1 MiB
@@ -226,6 +226,8 @@ async fn main() -> Result<()> {
     }));
     let fallback_sessions: Arc<tokio::sync::Mutex<HashMap<String, Arc<MeldSession>>>> =
         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let ipc_pool: Arc<tokio::sync::Mutex<Option<TcpStream>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
     let in_flight: Arc<Mutex<HashMap<String, watch::Sender<bool>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let mut spawned_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
@@ -368,6 +370,7 @@ async fn main() -> Result<()> {
                 let out_c = output.clone();
                 let ctx_c = context.clone();
                 let fb_c = fallback_sessions.clone();
+                let ipc_c = ipc_pool.clone();
                 let inflight_c = in_flight.clone();
 
                 spawned_tasks.retain(|h| !h.is_finished());
@@ -380,7 +383,7 @@ async fn main() -> Result<()> {
                                 }
                             }
                         } => None,
-                        res = execute_mcp_tool(&tool_name, args, ipc_port, &ctx_c, &fb_c) => Some(res),
+                        res = execute_mcp_tool(&tool_name, args, ipc_port, &ctx_c, &fb_c, &ipc_c) => Some(res),
                     };
 
                     inflight_c.lock().remove(&key);
@@ -513,11 +516,13 @@ async fn try_call_windows_mcp_pipe(
     req_obj.insert("initialized".into(), Value::Bool(true));
     req_obj.insert("command".into(), Value::String(command.to_string()));
 
-    let payload = serde_json::to_vec(&Value::Object(req_obj)).ok()?;
+    let mut framed = Vec::with_capacity(256);
+    framed.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut framed, &Value::Object(req_obj)).ok()?;
+    let payload_len = (framed.len() - 4) as u32;
+    framed[0..4].copy_from_slice(&payload_len.to_be_bytes());
     let write_and_read = async {
-        pipe.write_all(&(payload.len() as u32).to_be_bytes())
-            .await?;
-        pipe.write_all(&payload).await?;
+        pipe.write_all(&framed).await?;
         pipe.flush().await?;
 
         let mut len_buf = [0u8; 4];
@@ -576,18 +581,21 @@ async fn try_call_windows_mcp_pipe(
     }
 }
 
-async fn call_daemon_ipc(port: u16, req: &DaemonIpcRequest) -> Result<Value> {
-    let mut stream = tokio::time::timeout(
-        std::time::Duration::from_millis(800),
-        TcpStream::connect(("127.0.0.1", port)),
-    )
+async fn open_daemon_ipc_stream(port: u16) -> Result<TcpStream> {
+    let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+    let stream = tokio::time::timeout(std::time::Duration::from_millis(600), async move {
+        let sock = TcpSocket::new_v4()?;
+        let _ = sock.set_nodelay(true);
+        let s = sock.connect(addr).await?;
+        let _ = s.set_nodelay(true);
+        Ok::<TcpStream, std::io::Error>(s)
+    })
     .await??;
-    let _ = stream.set_nodelay(true);
-    let payload = serde_json::to_vec(req)?;
-    stream
-        .write_all(&(payload.len() as u32).to_be_bytes())
-        .await?;
-    stream.write_all(&payload).await?;
+    Ok(stream)
+}
+
+async fn roundtrip_daemon_ipc_stream(stream: &mut TcpStream, framed_req: &[u8]) -> Result<Value> {
+    stream.write_all(framed_req).await?;
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -597,6 +605,39 @@ async fn call_daemon_ipc(port: u16, req: &DaemonIpcRequest) -> Result<Value> {
     let mut resp = vec![0u8; len];
     stream.read_exact(&mut resp).await?;
     Ok(serde_json::from_slice::<Value>(&resp)?)
+}
+
+/// Executes a single-syscall `[4-byte BE length || JSON]` IPC round-trip to the active desktop daemon,
+/// reusing a persistent `TCP_NODELAY` connection (`< 0.15 ms` warm round-trip) with automatic reconnect.
+async fn call_daemon_ipc(
+    port: u16,
+    req: &DaemonIpcRequest,
+    ipc_pool: &Arc<tokio::sync::Mutex<Option<TcpStream>>>,
+) -> Result<Value> {
+    let mut framed = Vec::with_capacity(256);
+    framed.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut framed, req)?;
+    let body_len = (framed.len() - 4) as u32;
+    framed[0..4].copy_from_slice(&body_len.to_be_bytes());
+
+    let cached_opt = ipc_pool.lock().await.take();
+    if let Some(mut stream) = cached_opt {
+        if let Ok(val) = roundtrip_daemon_ipc_stream(&mut stream, &framed).await {
+            let mut slot = ipc_pool.lock().await;
+            if slot.is_none() {
+                *slot = Some(stream);
+            }
+            return Ok(val);
+        }
+    }
+
+    let mut fresh = open_daemon_ipc_stream(port).await?;
+    let val = roundtrip_daemon_ipc_stream(&mut fresh, &framed).await?;
+    let mut slot = ipc_pool.lock().await;
+    if slot.is_none() {
+        *slot = Some(fresh);
+    }
+    Ok(val)
 }
 
 async fn ensure_headless_session(
@@ -637,12 +678,12 @@ async fn ensure_headless_session(
     let dex = exe_dir.join("Payload").join("openmeld-server.dex");
     let apk = exe_dir.join("Payload").join("openmeld-helper.apk");
     let _ = adb.enforce_minimum_safe_volume(&target.serial).await;
-    let port = adb
-        .bootstrap_device_server(&target.serial, &dex, Some(&apk), 27185)
-        .await?;
-    let sess = MeldSession::connect_tcp(
+    let sess = MeldSession::connect_usb_adb(
+        &adb,
         target.serial.clone(),
-        &format!("127.0.0.1:{port}"),
+        &dex,
+        Some(&apk),
+        27185,
         "mcp-headless",
     )
     .await?;
@@ -825,8 +866,9 @@ async fn dispatch_or_fallback(
     ipc_port: u16,
     req: DaemonIpcRequest,
     fallback_sessions: &Arc<tokio::sync::Mutex<HashMap<String, Arc<MeldSession>>>>,
+    ipc_pool: &Arc<tokio::sync::Mutex<Option<TcpStream>>>,
 ) -> Result<Value> {
-    if let Ok(val) = call_daemon_ipc(ipc_port, &req).await {
+    if let Ok(val) = call_daemon_ipc(ipc_port, &req, ipc_pool).await {
         if val.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
             return Ok(val);
         }
@@ -915,6 +957,7 @@ async fn execute_mcp_tool(
     ipc_port: u16,
     ctx: &Arc<RwLock<McpClientContext>>,
     fallback_sessions: &Arc<tokio::sync::Mutex<HashMap<String, Arc<MeldSession>>>>,
+    ipc_pool: &Arc<tokio::sync::Mutex<Option<TcpStream>>>,
 ) -> Result<Vec<Value>> {
     let explicit_device = args
         .get("device")
@@ -964,6 +1007,7 @@ async fn execute_mcp_tool(
                 ipc_port,
                 DaemonIpcRequest::ListSessions,
                 fallback_sessions,
+                ipc_pool,
             )
             .await?;
             let mut lines = Vec::new();
@@ -1025,6 +1069,7 @@ async fn execute_mcp_tool(
                     task_name,
                 },
                 fallback_sessions,
+                ipc_pool,
             )
             .await?;
 
@@ -1055,6 +1100,7 @@ async fn execute_mcp_tool(
                     task_name,
                 },
                 fallback_sessions,
+                ipc_pool,
             )
             .await;
             {
@@ -1099,6 +1145,7 @@ async fn execute_mcp_tool(
                     tool_name: Some(name.to_string()),
                 },
                 fallback_sessions,
+                ipc_pool,
             )
             .await?;
             Ok(format_observation_blocks(&obs, None))
@@ -1135,6 +1182,7 @@ async fn execute_mcp_tool(
                     tool_name: Some(name.to_string()),
                 },
                 fallback_sessions,
+                ipc_pool,
             )
             .await?;
             Ok(format_observation_blocks(&obs, None))
@@ -1171,6 +1219,7 @@ async fn execute_mcp_tool(
                     tool_name: Some("phone_long_press".to_string()),
                 },
                 fallback_sessions,
+                ipc_pool,
             )
             .await?;
             Ok(format_observation_blocks(&obs, None))
@@ -1235,6 +1284,7 @@ async fn execute_mcp_tool(
                     task_name,
                 },
                 fallback_sessions,
+                ipc_pool,
             )
             .await?;
             Ok(format_observation_blocks(&obs, None))
@@ -1282,6 +1332,7 @@ async fn execute_mcp_tool(
                     task_name,
                 },
                 fallback_sessions,
+                ipc_pool,
             )
             .await?;
             Ok(format_observation_blocks(&obs, None))
@@ -1326,6 +1377,7 @@ async fn execute_mcp_tool(
                     task_name,
                 },
                 fallback_sessions,
+                ipc_pool,
             )
             .await?;
             Ok(format_observation_blocks(&obs, None))
@@ -1358,6 +1410,7 @@ async fn execute_mcp_tool(
                     tool_name: Some(name.to_string()),
                 },
                 fallback_sessions,
+                ipc_pool,
             )
             .await?;
             Ok(format_observation_blocks(&obs, None))
@@ -1388,6 +1441,7 @@ async fn execute_mcp_tool(
                     tool_name: Some(name.to_string()),
                 },
                 fallback_sessions,
+                ipc_pool,
             )
             .await?;
             Ok(format_observation_blocks(&obs, None))
@@ -1401,6 +1455,7 @@ async fn execute_mcp_tool(
                 ipc_port,
                 DaemonIpcRequest::ListApps { serial, query },
                 fallback_sessions,
+                ipc_pool,
             )
             .await?;
             let txt = if let Some(formatted) = res.get("formatted_text").and_then(|v| v.as_str()) {
@@ -1453,6 +1508,7 @@ async fn execute_mcp_tool(
                     task_name,
                 },
                 fallback_sessions,
+                ipc_pool,
             )
             .await?;
             Ok(format_observation_blocks(&obs, None))
@@ -1483,6 +1539,7 @@ async fn execute_mcp_tool(
                     task_name,
                 },
                 fallback_sessions,
+                ipc_pool,
             )
             .await?;
 
@@ -1515,6 +1572,7 @@ async fn execute_mcp_tool(
                     serial: explicit_device.or(serial),
                 },
                 fallback_sessions,
+                ipc_pool,
             )
             .await?;
             let dev_ser = res

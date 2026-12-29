@@ -308,7 +308,7 @@ public sealed class MainWindow : Window
 
         _deviceCombo.SelectionChanged += (_, _) =>
         {
-            RenderDeviceCards();
+            RenderDeviceCardsFromCache();
             if (!string.IsNullOrEmpty(SelectedSerial) && _cachedApps.Count == 0)
             {
                 RequestInstalledApps();
@@ -407,7 +407,8 @@ public sealed class MainWindow : Window
             });
         };
         MeldClientController.Instance.ControlMessageReceived += OnDeviceControlMessage;
-        MeldClientController.Instance.ConnectedDevicesChanged += () => Dispatcher.BeginInvoke(RenderDeviceCards);
+        MeldClientController.Instance.ConnectedDevicesChanged += () => Dispatcher.BeginInvoke(RenderDeviceCardsFromCache);
+        MeldClientController.Instance.OpenMirrorWindowsChanged += () => Dispatcher.BeginInvoke(RenderAppsGrid);
         MeldClientController.Instance.UnboundWidgetFrameReceived += (ser, wid, w, h, png) =>
         {
             Dispatcher.BeginInvoke(() => new DesktopWidgetWindow(ser, wid, $"Widget #{wid}", png, w, h).Show());
@@ -428,8 +429,8 @@ public sealed class MainWindow : Window
         Loaded += (_, _) =>
         {
             PopulateMcpConfigSnippet();
-            RefreshWirelessQrAndConnectCode();
-            RefreshDevices(autoConnectFirstOnline: true);
+            _ = RefreshWirelessQrAndConnectCodeAsync();
+            _ = RefreshDevicesAsync(autoConnectFirstOnline: true);
         };
     }
 
@@ -590,7 +591,7 @@ public sealed class MainWindow : Window
         UpdateSwitcherAccessory();
         if (_activeTabIndex == 3)
         {
-            RenderDeviceCards();
+            RenderDeviceCardsFromCache();
         }
     }
 
@@ -643,9 +644,10 @@ public sealed class MainWindow : Window
 
         _appSearchBox.Foreground = TextPrimary;
         _appSearchBox.CaretBrush = Brushes.White;
-        _appSearchBox.ToolTip = "搜索应用，或直接输入网址、手机号、文字一键发送到手机";
+        _appSearchBox.ToolTip = "搜索应用（支持中文拼音与首字母），或直接输入网址、手机号、文字一键发送到手机（回车直达）";
         _appSearchBox.TextChanged += (_, _) => RenderAppsGrid();
-        var searchContainer = FluentTheme.CreateSearchInputBox(_appSearchBox, "搜索应用、网址或手机号...");
+        _appSearchBox.KeyDown += OnAppSearchBoxKeyDown;
+        var searchContainer = FluentTheme.CreateSearchInputBox(_appSearchBox, "搜索应用(支持拼音)、网址或手机号...");
         Grid.SetColumn(searchContainer, 0);
         searchGrid.Children.Add(searchContainer);
 
@@ -736,6 +738,45 @@ public sealed class MainWindow : Window
         };
     }
 
+    private void OnAppSearchBoxKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter) return;
+        string query = _appSearchBox.Text.Trim();
+        if (string.IsNullOrEmpty(query) || string.IsNullOrEmpty(SelectedSerial)) return;
+
+        foreach (var app in _cachedApps)
+        {
+            string pkg = app?["package_name"]?.GetValue<string>() ?? "";
+            string label = app?["label"]?.GetValue<string>() ?? pkg;
+            if (string.IsNullOrEmpty(pkg)) continue;
+            if (AppSearchMatcher.Matches(label, pkg, query))
+            {
+                string? b64 = app?["icon_png_b64"]?.GetValue<string>();
+                var bmp = MeldClientController.Instance.GetOrDecodeAppIcon(pkg, b64);
+                OpenAppInMeldWindow(pkg, label, bmp);
+                e.Handled = true;
+                return;
+            }
+        }
+
+        var planned = OpenContent.Plan(query);
+        if (planned != null)
+        {
+            if (planned.Kind == OpenContentKind.PhoneNumber)
+            {
+                string dialDigits = planned.Uri.StartsWith("tel:", StringComparison.OrdinalIgnoreCase)
+                    ? planned.Uri["tel:".Length..]
+                    : query;
+                DialNumberFromDesktop(dialDigits);
+            }
+            else
+            {
+                OpenSmartUriOnPhone(planned);
+            }
+            e.Handled = true;
+        }
+    }
+
     private void RenderAppsGrid()
     {
         _smartOpenContentPanel.Children.Clear();
@@ -745,6 +786,7 @@ public sealed class MainWindow : Window
         string query = _appSearchBox.Text.Trim();
         bool showSys = _showSystemAppsCheck.IsChecked == true;
         var pinnedSet = MeldPreferences.Instance.PinnedApps.ToHashSet(StringComparer.Ordinal);
+        var seenPackages = new HashSet<string>(StringComparer.Ordinal);
 
         var sorted = _cachedApps
             .Where(a => a != null)
@@ -758,7 +800,7 @@ public sealed class MainWindow : Window
             bool isSys = app?["is_system"]?.GetValue<bool>() ?? false;
             string pkg = app?["package_name"]?.GetValue<string>() ?? "";
             string label = app?["label"]?.GetValue<string>() ?? pkg;
-            if (string.IsNullOrEmpty(pkg)) continue;
+            if (string.IsNullOrEmpty(pkg) || !seenPackages.Add(pkg)) continue;
 
             if (!showSys && isSys
                 && !pkg.Contains("settings", StringComparison.OrdinalIgnoreCase)
@@ -775,9 +817,7 @@ public sealed class MainWindow : Window
                 _pinnedAppsGrid.Children.Add(CreateAppTile74Dip(app!, pkg, label, isPinned: true));
             }
 
-            if (!string.IsNullOrEmpty(query)
-                && !label.Contains(query, StringComparison.OrdinalIgnoreCase)
-                && !pkg.Contains(query, StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrEmpty(query) && !AppSearchMatcher.Matches(label, pkg, query))
             {
                 continue;
             }
@@ -885,6 +925,9 @@ public sealed class MainWindow : Window
     {
         string? iconB64 = app["icon_png_b64"]?.GetValue<string>();
         var bmpIcon = MeldClientController.Instance.GetOrDecodeAppIcon(pkg, iconB64);
+        string activeSerial = SelectedSerial;
+        bool isRunningFusion = !string.IsNullOrEmpty(activeSerial)
+            && MeldClientController.Instance.IsAppOpenInFusion(activeSerial, pkg);
 
         FrameworkElement iconElem = bmpIcon != null
             ? new Border
@@ -924,25 +967,54 @@ public sealed class MainWindow : Window
         {
             Text = label,
             FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
             Foreground = TextPrimary,
             TextAlignment = TextAlignment.Center,
+            TextWrapping = TextWrapping.Wrap,
             TextTrimming = TextTrimming.CharacterEllipsis,
+            LineHeight = 13.5,
+            LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+            MaxHeight = 27.5,
             MaxWidth = 72,
-            Margin = new Thickness(0, 4, 0, 0)
+            Margin = new Thickness(0, 5, 0, 0)
         });
+
+        var tileRoot = new Grid { Width = 74 };
+        tileRoot.Children.Add(tileStack);
+        if (isRunningFusion)
+        {
+            tileRoot.Children.Add(new Border
+            {
+                Width = 7,
+                Height = 7,
+                CornerRadius = new CornerRadius(3.5),
+                Background = SuccessGreen,
+                BorderBrush = BgCanvas,
+                BorderThickness = new Thickness(1),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 1, 3, 0),
+                ToolTip = "正在独立融合窗口运行（点击立即聚焦）"
+            });
+        }
 
         var tileBtn = new Button
         {
             Style = FluentTheme.TryGetStyle("FluentTileButton"),
-            Height = 76,
+            Height = 86,
             Margin = new Thickness(2.5),
-            ToolTip = $"{label}\n{pkg}",
-            Content = tileStack
+            ToolTip = isRunningFusion ? $"{label} (融合窗口运行中)\n{pkg}" : $"{label}\n{pkg}",
+            Content = tileRoot
         };
+        if (isRunningFusion)
+        {
+            tileBtn.BorderBrush = new SolidColorBrush(Color.FromArgb(125, 59, 130, 246));
+            tileBtn.Background = new SolidColorBrush(Color.FromArgb(245, 25, 35, 55));
+        }
 
         tileBtn.Click += (_, _) =>
         {
-            if (MeldPreferences.Instance.FusionModeEnabled)
+            if (MeldPreferences.Instance.FusionModeEnabled || isRunningFusion)
             {
                 OpenAppInMeldWindow(pkg, label, bmpIcon);
             }
@@ -962,7 +1034,10 @@ public sealed class MainWindow : Window
         };
 
         var ctx = new ContextMenu();
-        var mFusion = new MenuItem { Header = "在独立融合窗口打开 (Fusion)" };
+        var mFusion = new MenuItem
+        {
+            Header = isRunningFusion ? "切换到已打开的融合窗口" : "在独立融合窗口打开 (Fusion)"
+        };
         mFusion.Click += (_, _) => OpenAppInMeldWindow(pkg, label, bmpIcon);
 
         var mNewSlot = new MenuItem { Header = "新建多开融合窗口槽位" };
@@ -978,16 +1053,64 @@ public sealed class MainWindow : Window
             }
         };
 
+        string appKey = $"{SelectedSerial}/{pkg}";
+        bool compatOn = MeldPreferences.Instance.IsCompatibilityEnabledForApp(appKey);
+        var mCompat = new MenuItem
+        {
+            Header = "兼容分辨率 (锁定手机原生 DPI)",
+            IsCheckable = true,
+            IsChecked = compatOn
+        };
+        mCompat.Click += (_, _) =>
+        {
+            MeldPreferences.Instance.SetAppCompatibilityChoice(
+                $"{SelectedSerial}/{pkg}",
+                compatOn ? CompatibilityScope.Off : CompatibilityScope.CurrentApp);
+        };
+
         var mPin = new MenuItem { Header = isPinned ? "取消顶部固定" : "固定到顶部常用栏" };
         mPin.Click += (_, _) => MeldPreferences.Instance.TogglePinned(pkg);
 
-        var mStartMenu = new MenuItem { Header = "同步应用快捷方式至 Windows 开始菜单" };
+        var mDesktopLnk = new MenuItem { Header = "创建桌面快捷方式 (.lnk)" };
+        mDesktopLnk.Click += (_, _) =>
+        {
+            string ser = SelectedSerial;
+            _ = Task.Run(() => MeldClientController.Instance.CreateDesktopAppShortcut(ser, pkg, label));
+        };
+
+        var mStartMenu = new MenuItem { Header = "同步全部快捷方式至开始菜单" };
         mStartMenu.Click += (_, _) =>
         {
-            if (!string.IsNullOrEmpty(SelectedSerial) && _cachedApps.Count > 0)
+            string ser = SelectedSerial;
+            var snapshot = _cachedApps;
+            if (!string.IsNullOrEmpty(ser) && snapshot.Count > 0)
             {
-                int n = MeldClientController.Instance.SyncStartMenuShortcuts(SelectedSerial, _cachedApps);
-                MeldClientController.Instance.Log($"已同步 {n} 个开始菜单快捷方式");
+                _ = Task.Run(() => MeldClientController.Instance.SyncStartMenuShortcuts(ser, snapshot));
+            }
+        };
+
+        var mUninstall = new MenuItem
+        {
+            Header = "卸载应用...",
+            Foreground = new SolidColorBrush(Color.FromRgb(252, 165, 165))
+        };
+        mUninstall.Click += (_, _) =>
+        {
+            string ser = SelectedSerial;
+            if (string.IsNullOrEmpty(ser)) return;
+            var confirm = MessageBox.Show(
+                this,
+                $"确定要请求手机卸载「{label}」({pkg}) 吗？",
+                "卸载 Android 应用",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning);
+            if (confirm == MessageBoxResult.Yes)
+            {
+                MeldClientController.Instance.SendControl(ser, new
+                {
+                    type = "uninstall_package_request",
+                    package_name = pkg
+                });
             }
         };
 
@@ -995,8 +1118,12 @@ public sealed class MainWindow : Window
         ctx.Items.Add(mNewSlot);
         ctx.Items.Add(mMain);
         ctx.Items.Add(new Separator());
+        ctx.Items.Add(mCompat);
         ctx.Items.Add(mPin);
+        ctx.Items.Add(mDesktopLnk);
         ctx.Items.Add(mStartMenu);
+        ctx.Items.Add(new Separator());
+        ctx.Items.Add(mUninstall);
         tileBtn.ContextMenu = ctx;
 
         return tileBtn;
@@ -1268,9 +1395,15 @@ public sealed class MainWindow : Window
             headerDock.Children.Add(img);
         }
 
+        long tsMs = node["timestamp_ms"]?.GetValue<long>() ?? 0;
+        DateTimeOffset postedAt = tsMs > 1_000_000_000_000L
+            ? DateTimeOffset.FromUnixTimeMilliseconds(tsMs)
+            : DateTimeOffset.Now;
+        string relativeTime = RelativeTimeFormatter.FormatZh(postedAt, DateTimeOffset.Now);
+
         headerDock.Children.Add(new TextBlock
         {
-            Text = $"{appName} · {DateTime.Now:HH:mm}",
+            Text = $"{appName} · {relativeTime}",
             FontSize = 11,
             Foreground = TextSecondary,
             TextTrimming = TextTrimming.CharacterEllipsis,
@@ -1303,9 +1436,15 @@ public sealed class MainWindow : Window
         }
 
         var actionsWrap = new WrapPanel();
-        if (!string.IsNullOrEmpty(otp))
+        var codesToRender = new List<string>();
+        if (!string.IsNullOrEmpty(otp)) codesToRender.Add(otp);
+        foreach (string c in allCodes)
         {
-            string capturedOtp = otp;
+            if (!codesToRender.Contains(c, StringComparer.Ordinal)) codesToRender.Add(c);
+        }
+        foreach (string codeItem in codesToRender.Take(2))
+        {
+            string capturedOtp = codeItem;
             var otpBtn = MakePrimaryButton($"复制验证码 {capturedOtp}", () => VerificationCodeFeedbackWindow.ShowCopied(capturedOtp));
             otpBtn.FontSize = 11.5;
             otpBtn.Padding = new Thickness(10, 4, 10, 4);
@@ -1959,7 +2098,7 @@ public sealed class MainWindow : Window
         var stack = new StackPanel();
 
         var headerRow = new DockPanel { Margin = new Thickness(2, 0, 2, 6) };
-        var refreshBtn = MakeMiniTagButton("扫描设备", "扫描 ADB 已连接的设备", () => RefreshDevices(false));
+        var refreshBtn = MakeMiniTagButton("扫描设备", "在后台扫描 ADB 已连接的设备", () => _ = RefreshDevicesAsync(false));
         DockPanel.SetDock(refreshBtn, Dock.Right);
         headerRow.Children.Add(refreshBtn);
         headerRow.Children.Add(IconSectionTitle(FluentIconKind.Phone, "已发现与已连接设备"));
@@ -1997,7 +2136,7 @@ public sealed class MainWindow : Window
 
         var qrInfoStack = new StackPanel { Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
         qrInfoStack.Children.Add(_wifiQrPayloadLabel);
-        var regenQrBtn = MakeSubtleButton("刷新配对二维码", RefreshWirelessQrAndConnectCode);
+        var regenQrBtn = MakeSubtleButton("刷新配对二维码", () => _ = RefreshWirelessQrAndConnectCodeAsync());
         regenQrBtn.Margin = new Thickness(0, 6, 0, 0);
         qrInfoStack.Children.Add(regenQrBtn);
         Grid.SetColumn(qrInfoStack, 1);
@@ -2017,12 +2156,27 @@ public sealed class MainWindow : Window
         pairGrid.Children.Add(pairCodeBox);
         wifiStack.Children.Add(pairGrid);
 
-        wifiStack.Children.Add(MakePrimaryButton("执行 6 位码无线配对", () =>
+        Button pairBtn = null!;
+        pairBtn = MakePrimaryButton("执行 6 位码无线配对", async () =>
         {
-            var res = MeldClientController.Instance.PairWirelessAdb(pairIpBox.Text.Trim(), pairCodeBox.Text.Trim());
-            MeldClientController.Instance.Log($"无线配对结果: {res}");
-            RefreshDevices(false);
-        }));
+            string hp = pairIpBox.Text.Trim();
+            string code = pairCodeBox.Text.Trim();
+            if (string.IsNullOrEmpty(hp) || string.IsNullOrEmpty(code)) return;
+            pairBtn.IsEnabled = false;
+            pairBtn.Content = "正在无线配对...";
+            try
+            {
+                var res = await MeldClientController.Instance.PairWirelessAdbAsync(hp, code);
+                MeldClientController.Instance.Log($"无线配对结果: {res}");
+                await RefreshDevicesAsync(false);
+            }
+            finally
+            {
+                pairBtn.IsEnabled = true;
+                pairBtn.Content = "执行 6 位码无线配对";
+            }
+        });
+        wifiStack.Children.Add(pairBtn);
         wifiCard.Child = wifiStack;
         stack.Children.Add(wifiCard);
 
@@ -2049,12 +2203,29 @@ public sealed class MainWindow : Window
         var remoteBox = MakeStyledTextBox("100.64.0.2:27185");
         remoteBox.Margin = new Thickness(0, 0, 0, 6);
         remStack.Children.Add(remoteBox);
-        remStack.Children.Add(MakePrimaryButton("建立局域网 / Tailscale 点对点直连", () =>
+        Button p2pBtn = null!;
+        p2pBtn = MakePrimaryButton("建立局域网 / Tailscale 点对点直连", async () =>
         {
             string ep = remoteBox.Text.Trim();
-            var res = MeldClientController.Instance.ConnectWirelessOrP2p(ep, ep);
-            if (res?["ok"]?.GetValue<bool>() == true) RequestInstalledApps();
-        }));
+            if (string.IsNullOrEmpty(ep)) return;
+            p2pBtn.IsEnabled = false;
+            p2pBtn.Content = "正在建立直连...";
+            try
+            {
+                var res = await MeldClientController.Instance.ConnectWirelessOrP2pAsync(ep, ep);
+                if (res?["ok"]?.GetValue<bool>() == true)
+                {
+                    await RefreshDevicesAsync(false);
+                    RequestInstalledApps();
+                }
+            }
+            finally
+            {
+                p2pBtn.IsEnabled = true;
+                p2pBtn.Content = "建立局域网 / Tailscale 点对点直连";
+            }
+        });
+        remStack.Children.Add(p2pBtn);
 
         remoteCard.Child = remStack;
         stack.Children.Add(remoteCard);
@@ -2067,29 +2238,34 @@ public sealed class MainWindow : Window
         };
     }
 
-    private void RefreshWirelessQrAndConnectCode()
+    private async Task RefreshWirelessQrAndConnectCodeAsync()
     {
-        var qrRes = MeldClientController.Instance.GenerateWirelessAdbQr();
-        string qrPayload = qrRes?["data"]?["qr_payload"]?.GetValue<string>()
-                           ?? "WIFI:T:ADB;S:studio-openmeld;P:openmeld2026;;";
-        string ssid = qrRes?["data"]?["ssid"]?.GetValue<string>() ?? "studio-openmeld";
-        string pwd = qrRes?["data"]?["password"]?.GetValue<string>() ?? "openmeld2026";
+        var (qrPayload, ssid, pwd, connectCode) = await Task.Run(() =>
+        {
+            var qrRes = MeldClientController.Instance.GenerateWirelessAdbQr();
+            string qp = qrRes?["data"]?["qr_payload"]?.GetValue<string>()
+                        ?? "WIFI:T:ADB;S:studio-openmeld;P:openmeld2026;;";
+            string s = qrRes?["data"]?["ssid"]?.GetValue<string>() ?? "studio-openmeld";
+            string p = qrRes?["data"]?["password"]?.GetValue<string>() ?? "openmeld2026";
+
+            var codeRes = MeldClientController.Instance.GenerateConnectCode(1);
+            string cc = codeRes?["data"]?["formatted"]?.GetValue<string>()
+                        ?? codeRes?["data"]?["normalized"]?.GetValue<string>()
+                        ?? codeRes?["data"]?["connect_code"]?.GetValue<string>()
+                        ?? codeRes?["data"]?["code"]?.GetValue<string>()
+                        ?? "OM26-ABCD-9X7K";
+            return (qp, s, p, cc.Trim('"'));
+        });
+
         _wifiQrImage.Source = QrCodeBitmapGenerator.Render(qrPayload, scale: 4, quietZone: 2);
         _wifiQrPayloadLabel.Text = $"SSID: {ssid}\n密钥: {pwd}\n{qrPayload}";
-
-        var codeRes = MeldClientController.Instance.GenerateConnectCode(1);
-        string connectCode = codeRes?["data"]?["formatted"]?.GetValue<string>()
-                             ?? codeRes?["data"]?["normalized"]?.GetValue<string>()
-                             ?? codeRes?["data"]?["connect_code"]?.GetValue<string>()
-                             ?? codeRes?["data"]?["code"]?.GetValue<string>()
-                             ?? "OM26-ABCD-9X7K";
-        _connectCodeLabel.Text = connectCode.Trim('"');
+        _connectCodeLabel.Text = connectCode;
     }
 
-    private void RenderDeviceCards()
+    private void RenderDeviceCardsFromCache()
     {
         _deviceCardsPanel.Children.Clear();
-        var adbArr = MeldClientController.Instance.ListAdbDevices()?["data"]?.AsArray();
+        var adbArr = MeldClientController.Instance.GetCachedAdbDevices();
         var seenSerials = new HashSet<string>(StringComparer.Ordinal);
 
         void AppendCard(string serial, string rawModel, string state, string transport, ConnectedDeviceInfo? liveInfo)
@@ -2370,18 +2546,18 @@ public sealed class MainWindow : Window
         tStack.Children.Add(_widgetsWrapPanel);
 
         var webRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
-        webRow.Children.Add(MakeSubtleButton("启动 Web 桌面网关", () =>
+        webRow.Children.Add(MakeSubtleButton("启动 Web 桌面网关", async () =>
         {
-            var res = MeldClientController.Instance.StartWebDesktop(27184);
+            var res = await Task.Run(() => MeldClientController.Instance.StartWebDesktop(27184));
             if (res?["ok"]?.GetValue<bool>() == true)
             {
                 string code = res["data"]?["pairing_code"]?.GetValue<string>() ?? "";
                 _webHostStatusText.Text = $"http://127.0.0.1:27184  |  授权码: {code}";
             }
         }));
-        webRow.Children.Add(MakeSubtleButton("停止网关", () =>
+        webRow.Children.Add(MakeSubtleButton("停止网关", async () =>
         {
-            MeldClientController.Instance.StopWebDesktop();
+            await Task.Run(() => MeldClientController.Instance.StopWebDesktop());
             _webHostStatusText.Text = "Web 桌面网关已停止";
         }));
         tStack.Children.Add(webRow);
@@ -2421,6 +2597,18 @@ public sealed class MainWindow : Window
         mcpCard.Child = mcpStack;
         stack.Children.Add(mcpCard);
 
+        var quitBtn = new Button
+        {
+            Content = FluentTheme.IconLabel(FluentIconKind.Close, "完全退出 OpenMeld", 11.5, new SolidColorBrush(Color.FromRgb(252, 165, 165)), 6.0, 12.0),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Margin = new Thickness(0, 10, 0, 2),
+            Padding = new Thickness(12, 7, 12, 7),
+            Background = new SolidColorBrush(Color.FromArgb(35, 239, 68, 68)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(80, 239, 68, 68))
+        };
+        quitBtn.Click += (_, _) => (Application.Current as App)?.ExitCleanly();
+        stack.Children.Add(quitBtn);
+
         return new ScrollViewer
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -2430,7 +2618,27 @@ public sealed class MainWindow : Window
     }
 
     // ==================== Device Connection, Window Launching & Control Events ====================
-    public void RefreshDevices(bool autoConnectFirstOnline)
+    public void RefreshDevices(bool autoConnectFirstOnline) =>
+        _ = RefreshDevicesAsync(autoConnectFirstOnline);
+
+    public async Task RefreshDevicesAsync(bool autoConnectFirstOnline)
+    {
+        PopulateDeviceComboFromSnapshot(MeldClientController.Instance.GetCachedAdbDevices());
+        RenderDeviceCardsFromCache();
+
+        var res = await MeldClientController.Instance.ListAdbDevicesAsync();
+        var arr = res?["data"]?.AsArray() ?? MeldClientController.Instance.GetCachedAdbDevices();
+        PopulateDeviceComboFromSnapshot(arr);
+        RenderDeviceCardsFromCache();
+
+        if (autoConnectFirstOnline && !_autoConnectedOnce && !string.IsNullOrEmpty(SelectedSerial))
+        {
+            _autoConnectedOnce = true;
+            ConnectSelectedDevice(fetchApps: true);
+        }
+    }
+
+    private void PopulateDeviceComboFromSnapshot(JsonArray? adbArr)
     {
         string prevSerial = SelectedSerial;
         _deviceCombo.Items.Clear();
@@ -2452,11 +2660,9 @@ public sealed class MainWindow : Window
             }
         }
 
-        var res = MeldClientController.Instance.ListAdbDevices();
-        var arr = res?["data"]?.AsArray();
-        if (arr != null)
+        if (adbArr != null)
         {
-            foreach (var d in arr)
+            foreach (var d in adbArr)
             {
                 string serial = d?["serial"]?.GetValue<string>() ?? "";
                 if (string.IsNullOrEmpty(serial) || !seen.Add(serial)) continue;
@@ -2475,14 +2681,6 @@ public sealed class MainWindow : Window
                     _deviceCombo.SelectedItem = item;
                 }
             }
-        }
-
-        RenderDeviceCards();
-
-        if (autoConnectFirstOnline && !_autoConnectedOnce && !string.IsNullOrEmpty(SelectedSerial))
-        {
-            _autoConnectedOnce = true;
-            ConnectSelectedDevice(fetchApps: true);
         }
     }
 
@@ -2503,19 +2701,20 @@ public sealed class MainWindow : Window
         string serial = SelectedSerial;
         if (string.IsNullOrEmpty(serial))
         {
-            RefreshDevices(false);
+            await RefreshDevicesAsync(false);
             serial = SelectedSerial;
         }
         if (string.IsNullOrEmpty(serial)) return;
 
         _statusDotText.Foreground = AccentBlue;
         _statusDotText.Text = "● 连接中...";
-        var res = await Task.Run(() => MeldClientController.Instance.ConnectUsb(serial));
+        var res = await MeldClientController.Instance.ConnectUsbAsync(serial);
         if (res?["ok"]?.GetValue<bool>() == true)
         {
             _statusDotText.Foreground = SuccessGreen;
             _statusDotText.Text = "● 已连接";
-            RefreshDevices(false);
+            PopulateDeviceComboFromSnapshot(MeldClientController.Instance.GetCachedAdbDevices());
+            RenderDeviceCardsFromCache();
             if (fetchApps) RequestInstalledApps();
         }
         else
@@ -2529,18 +2728,14 @@ public sealed class MainWindow : Window
     {
         if (string.IsNullOrEmpty(SelectedSerial))
         {
-            RefreshDevices(false);
+            await RefreshDevicesAsync(false);
         }
         string serial = SelectedSerial;
         if (string.IsNullOrEmpty(serial)) return;
-        if (!_autoConnectedOnce)
+        if (MeldClientController.Instance.GetDeviceInfo(serial) == null)
         {
             _autoConnectedOnce = true;
-            await Task.Run(() => MeldClientController.Instance.ConnectUsb(serial));
-        }
-        else
-        {
-            await Task.Delay(1200);
+            await MeldClientController.Instance.ConnectUsbAsync(serial);
         }
         OpenAppInMeldWindow(packageName, packageName);
     }
@@ -2549,6 +2744,14 @@ public sealed class MainWindow : Window
     {
         string serial = SelectedSerial;
         if (string.IsNullOrEmpty(serial)) return;
+        if (_isFlyoutMode) HideFlyout();
+
+        if (MeldClientController.Instance.FindOpenPhoneScreenWindow(serial) is AndroidStreamWindow existingPhone)
+        {
+            existingPhone.PresentAndFocus();
+            return;
+        }
+
         string fallbackModel = MeldClientController.Instance.GetDeviceInfo(serial)?.Model ?? serial;
         string displayName = MeldPreferences.Instance.GetDeviceDisplayName(serial, fallbackModel);
         var win = new AndroidStreamWindow(
@@ -2576,6 +2779,14 @@ public sealed class MainWindow : Window
         Window? placeBesideWindow = null)
     {
         if (string.IsNullOrEmpty(serial) || string.IsNullOrEmpty(packageName)) return;
+        if (_isFlyoutMode) HideFlyout();
+
+        if (!forceNewSlot && MeldClientController.Instance.FindOpenFusionWindow(serial, packageName) is AndroidStreamWindow existingFusion)
+        {
+            existingFusion.PresentAndFocus();
+            return;
+        }
+
         string resolvedLabel = ResolveFriendlyAppLabel(packageName, label);
         ImageSource? resolvedIcon = appIcon ?? ResolveCachedAppIcon(packageName);
         string fallbackModel = MeldClientController.Instance.GetDeviceInfo(serial)?.Model ?? serial;
@@ -2671,7 +2882,8 @@ public sealed class MainWindow : Window
                     string nick = MeldPreferences.Instance.GetDeviceDisplayName(serial, model);
                     _statusDotText.Foreground = SuccessGreen;
                     _statusDotText.Text = $"● {nick}";
-                    RefreshDevices(false);
+                    PopulateDeviceComboFromSnapshot(MeldClientController.Instance.GetCachedAdbDevices());
+                    RenderDeviceCardsFromCache();
                     _ = MeldClientController.Instance.MountDeviceInExplorerAsync(serial, nick);
                     break;
                 }
@@ -2834,7 +3046,7 @@ public sealed class MainWindow : Window
     {
         if (msg == NativeMethods.WM_CLIPBOARDUPDATE && !string.IsNullOrEmpty(SelectedSerial))
         {
-            MeldClientController.Instance.PushDesktopClipboardToDevice(SelectedSerial, pasteNow: false);
+            MeldClientController.Instance.PushDesktopClipboardToDeviceAsync(SelectedSerial);
         }
         return IntPtr.Zero;
     }

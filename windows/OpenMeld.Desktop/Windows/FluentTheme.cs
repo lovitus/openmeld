@@ -73,7 +73,9 @@ public enum FluentIconKind
     LinkExternal,
     ChevronDown,
     ChevronRight,
-    Sliders
+    Sliders,
+    Info,
+    DesktopShortcut
 }
 
 /// <summary>
@@ -575,7 +577,7 @@ public static class FluentTheme
         <Setter Property="BorderBrush" Value="#3894A3B8"/>
         <Setter Property="BorderThickness" Value="1"/>
         <Setter Property="MinHeight" Value="32"/>
-        <Setter Property="Padding" Value="10,4,28,4"/>
+        <Setter Property="Padding" Value="11,4,32,4"/>
         <Setter Property="FontSize" Value="12"/>
         <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
         <Setter Property="Cursor" Value="Hand"/>
@@ -584,6 +586,9 @@ public static class FluentTheme
                 <ControlTemplate TargetType="{x:Type ComboBox}">
                     <Grid SnapsToDevicePixels="True">
                         <ToggleButton x:Name="ToggleButton"
+                                      OverridesDefaultStyle="True"
+                                      HorizontalAlignment="Stretch"
+                                      VerticalAlignment="Stretch"
                                       Focusable="False"
                                       ClickMode="Press"
                                       IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
@@ -594,23 +599,40 @@ public static class FluentTheme
                                             Background="{Binding Background, RelativeSource={RelativeSource AncestorType=ComboBox}}"
                                             BorderBrush="{Binding BorderBrush, RelativeSource={RelativeSource AncestorType=ComboBox}}"
                                             BorderThickness="{Binding BorderThickness, RelativeSource={RelativeSource AncestorType=ComboBox}}">
-                                        <Path HorizontalAlignment="Right"
-                                              VerticalAlignment="Center"
-                                              Margin="0,0,10,0"
-                                              Data="M 0,0 L 4.5,4.5 L 9,0"
-                                              Stroke="#94A3B8"
-                                              StrokeThickness="1.6"
-                                              StrokeStartLineCap="Round"
-                                              StrokeEndLineCap="Round"
-                                              StrokeLineJoin="Round"/>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="30"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Canvas Grid.Column="1"
+                                                    Width="10"
+                                                    Height="6"
+                                                    HorizontalAlignment="Center"
+                                                    VerticalAlignment="Center"
+                                                    IsHitTestVisible="False">
+                                                <Path x:Name="ChevronPath"
+                                                      Data="M 0.5,0.8 L 5.0,5.2 L 9.5,0.8"
+                                                      Stroke="#94A3B8"
+                                                      StrokeThickness="1.65"
+                                                      StrokeStartLineCap="Round"
+                                                      StrokeEndLineCap="Round"
+                                                      StrokeLineJoin="Round"/>
+                                            </Canvas>
+                                        </Grid>
                                     </Border>
                                     <ControlTemplate.Triggers>
                                         <Trigger Property="IsMouseOver" Value="True">
                                             <Setter TargetName="Bd" Property="Background" Value="#1C273C"/>
                                             <Setter TargetName="Bd" Property="BorderBrush" Value="#6694A3B8"/>
+                                            <Setter TargetName="ChevronPath" Property="Stroke" Value="#E2E8F0"/>
+                                        </Trigger>
+                                        <Trigger Property="IsPressed" Value="True">
+                                            <Setter TargetName="Bd" Property="Background" Value="#172033"/>
                                         </Trigger>
                                         <Trigger Property="IsChecked" Value="True">
                                             <Setter TargetName="Bd" Property="BorderBrush" Value="#3B82F6"/>
+                                            <Setter TargetName="Bd" Property="Background" Value="#192338"/>
+                                            <Setter TargetName="ChevronPath" Property="Stroke" Value="#60A5FA"/>
                                         </Trigger>
                                     </ControlTemplate.Triggers>
                                 </ControlTemplate>
@@ -634,14 +656,14 @@ public static class FluentTheme
                                PopupAnimation="Fade">
                             <Grid MinWidth="{TemplateBinding ActualWidth}"
                                   MaxHeight="{TemplateBinding MaxDropDownHeight}"
-                                  Margin="0,4,0,8">
-                                <Border CornerRadius="9"
-                                        Background="#F8172033"
-                                        BorderBrush="#4894A3B8"
+                                  Margin="0,4,0,10">
+                                <Border CornerRadius="10"
+                                        Background="#FA172033"
+                                        BorderBrush="#5294A3B8"
                                         BorderThickness="1"
-                                        Padding="2,3">
+                                        Padding="3,4">
                                     <Border.Effect>
-                                        <DropShadowEffect BlurRadius="14" ShadowDepth="4" Opacity="0.38" Color="#000000"/>
+                                        <DropShadowEffect BlurRadius="16" ShadowDepth="5" Opacity="0.44" Color="#000000"/>
                                     </Border.Effect>
                                     <ScrollViewer SnapsToDevicePixels="True"
                                                   VerticalScrollBarVisibility="Auto"
@@ -967,7 +989,7 @@ public static class FluentTheme
     public static Grid CreateSearchInputBox(TextBox innerTextBox, string placeholder)
     {
         innerTextBox.Height = 32;
-        innerTextBox.Padding = new Thickness(28, 5, 8, 5);
+        innerTextBox.Padding = new Thickness(28, 5, 26, 5);
         innerTextBox.VerticalContentAlignment = VerticalAlignment.Center;
 
         var watermark = new TextBlock
@@ -977,7 +999,7 @@ public static class FluentTheme
             FontSize = 12,
             IsHitTestVisible = false,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(30, 0, 8, 0)
+            Margin = new Thickness(30, 0, 26, 0)
         };
 
         var searchIcon = Icon(FluentIconKind.Search, 13.5, TextSecondaryBrush);
@@ -986,16 +1008,36 @@ public static class FluentTheme
         searchIcon.Margin = new Thickness(9, 0, 0, 0);
         searchIcon.IsHitTestVisible = false;
 
+        var clearBtn = new Button
+        {
+            Style = TryGetStyle("FluentRailButton"),
+            Width = 22,
+            Height = 22,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 4, 0),
+            Content = Icon(FluentIconKind.Close, 9.5, TextSecondaryBrush),
+            ToolTip = "清空搜索内容",
+            Visibility = Visibility.Collapsed,
+            Focusable = false
+        };
+        clearBtn.Click += (_, _) =>
+        {
+            innerTextBox.Clear();
+            innerTextBox.Focus();
+        };
+
         var hostGrid = new Grid { Height = 32 };
         hostGrid.Children.Add(innerTextBox);
         hostGrid.Children.Add(watermark);
         hostGrid.Children.Add(searchIcon);
+        hostGrid.Children.Add(clearBtn);
 
         void SyncWatermark()
         {
-            watermark.Visibility = string.IsNullOrEmpty(innerTextBox.Text)
-                ? Visibility.Visible
-                : Visibility.Collapsed;
+            bool empty = string.IsNullOrEmpty(innerTextBox.Text);
+            watermark.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+            clearBtn.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
         }
 
         innerTextBox.TextChanged += (_, _) => SyncWatermark();
@@ -1198,6 +1240,12 @@ public static class FluentTheme
             FluentIconKind.Sliders => (
                 "M 2.4,4.4 L 13.6,4.4 M 2.4,8.0 L 13.6,8.0 M 2.4,11.6 L 13.6,11.6 M 5.8,3.0 L 5.8,5.8 M 10.6,6.6 L 10.6,9.4 M 7.2,10.2 L 7.2,13.0",
                 false, 1.4),
+            FluentIconKind.Info => (
+                "M 8,2.0 A 6.0,6.0 0 1 1 7.99,2.0 M 8,7.2 L 8,11.4 M 8,4.8 L 8.05,4.8",
+                false, 1.45),
+            FluentIconKind.DesktopShortcut => (
+                "M 2.2,3.0 L 13.8,3.0 L 13.8,10.8 L 2.2,10.8 Z M 5.6,13.2 L 10.4,13.2 M 8,10.8 L 8,13.2 M 6.4,8.4 L 10.0,4.8 M 7.4,4.8 L 10.0,4.8 L 10.0,7.4",
+                false, 1.35),
             _ => ( // Close
                 "M 3.6,3.6 L 12.4,12.4 M 12.4,3.6 L 3.6,12.4",
                 false, 1.35)

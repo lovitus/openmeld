@@ -155,13 +155,32 @@ public final class MeldCallController {
 
     private boolean routeCommunicationDevice(int desiredType) {
         if (audioManager == null || Build.VERSION.SDK_INT < 31) return false;
+        clampSafeCallAndMediaVolumes();
         List<AudioDeviceInfo> devices = audioManager.getAvailableCommunicationDevices();
         for (AudioDeviceInfo d : devices) {
             if (d.getType() == desiredType) {
-                return audioManager.setCommunicationDevice(d);
+                boolean ok = audioManager.setCommunicationDevice(d);
+                clampSafeCallAndMediaVolumes();
+                return ok;
             }
         }
         return false;
+    }
+
+    private void clampSafeCallAndMediaVolumes() {
+        if (audioManager == null) return;
+        int[] streams = new int[]{AudioManager.STREAM_VOICE_CALL, AudioManager.STREAM_MUSIC};
+        for (int stream : streams) {
+            try {
+                int max = audioManager.getStreamMaxVolume(stream);
+                int safeCap = Math.max(1, max / 15);
+                int cur = audioManager.getStreamVolume(stream);
+                if (cur > safeCap) {
+                    audioManager.setStreamVolume(stream, safeCap, 0);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     public void broadcastCallState() {

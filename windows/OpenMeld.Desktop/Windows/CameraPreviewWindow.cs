@@ -64,14 +64,22 @@ public sealed class CameraPreviewWindow : Window
             if (bmp != null)
             {
                 Clipboard.SetImage(bmp);
-                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "OpenMeld");
-                Directory.CreateDirectory(dir);
-                string file = Path.Combine(dir, $"Cam_{DateTime.Now:yyyyMMdd_HHmmss}.png");
-                using var fs = new FileStream(file, FileMode.Create);
-                var enc = new PngBitmapEncoder();
-                enc.Frames.Add(BitmapFrame.Create(bmp));
-                enc.Save(fs);
-                MeldClientController.Instance.Log($"已抓拍手机镜头画面至剪贴板与文件: {file}");
+                MeldClientController.Instance.ClipboardLedger.RecordWrite(NativeMethods.GetClipboardSequenceNumber());
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "OpenMeld");
+                        Directory.CreateDirectory(dir);
+                        string file = Path.Combine(dir, $"Cam_{DateTime.Now:yyyyMMdd_HHmmss}.png");
+                        using var fs = new FileStream(file, FileMode.Create);
+                        var enc = new PngBitmapEncoder();
+                        enc.Frames.Add(BitmapFrame.Create(bmp));
+                        enc.Save(fs);
+                        MeldClientController.Instance.Log($"已抓拍手机镜头画面至剪贴板与文件: {file}");
+                    }
+                    catch { }
+                });
             }
         };
 
@@ -86,9 +94,9 @@ public sealed class CameraPreviewWindow : Window
 
         Content = root;
 
-        MeldClientController.Instance.CameraFrameSink = (front, w, h, nal) =>
+        MeldClientController.Instance.RawCameraSink = (front, w, h, nalPtr, nalLen) =>
         {
-            _surface.SubmitH264Nal(nal, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000);
+            _surface.SubmitH264NalPtr(nalPtr, nalLen, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000, w, h);
         };
 
         SourceInitialized += (_, _) =>
@@ -100,6 +108,7 @@ public sealed class CameraPreviewWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        MeldClientController.Instance.RawCameraSink = null;
         MeldClientController.Instance.CameraFrameSink = null;
         MeldClientController.Instance.ToggleVirtualCamera(_serial, false, _frontFacing);
         base.OnClosed(e);

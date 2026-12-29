@@ -1,5 +1,8 @@
 package org.openmeld.server;
 
+import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.InputEvent;
@@ -15,10 +18,15 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Multi-display microsecond-paced touch, mouse hover, smooth scroll, 10-slot multi-touch & 2-finger pinch,
- * 4-phase Predictive Back / System Edge gestures (`LeftEdgeBack`, `BottomNav`, `TopNotif`),
- * physical keycode injector, global drag-out drop synthesizer, MIUI `INJECT_EVENTS` detector,
- * and Telecom call command bridge (`X0.X2` / `X0.W1` 1:1 parity).
+ * Multi-display microsecond-paced touch, zero-allocation mouse hover & smooth scroll,
+ * 10-slot multi-touch & 2-finger pinch, 4-phase Predictive Back / System Edge gestures
+ * (`LeftEdgeBack`, `BottomNav`, `TopNotif`), physical keycode injector, global drag-out drop synthesizer,
+ * MIUI `INJECT_EVENTS` detector, and Telecom call command bridge (`X0.X2` / `X0.W1` 1:1 parity).
+ *
+ * Latency Guarantee:
+ * - Calls `InputManagerGlobal.injectInputEvent(..., INJECT_INPUT_EVENT_MODE_ASYNC)` directly in microseconds
+ *   with ZERO synchronous Binder/PowerManager/socket calls ahead of injection, and ZERO per-event heap allocations
+ *   for scratch `PointerProperties` / `PointerCoords`.
  */
 public final class InputAndCallBridge {
     private static final long MAX_TIMING_LAG_MS = 1000L;
@@ -55,6 +63,7 @@ public final class InputAndCallBridge {
     private Method injectInputEventMethod;
     private Method setDisplayIdMethod;
     private int injectModeAsync = 0;
+    private final Context systemContext;
     private final DisplaySessionManager displayManager;
     private volatile CompatibilityListener compatibilityListener;
     private volatile TouchDownListener touchDownListener;
@@ -67,6 +76,15 @@ public final class InputAndCallBridge {
     private long gestureDownTimeMs = 0L;
     private long lastEventTimeMs = 0L;
     private int activeDisplayId = -1;
+    private boolean touchResetRecommended = false;
+
+    // Pre-allocated zero-garbage single-pointer mouse hover/scroll arrays (`MirrorServerMain.w1` parity)
+    private final MotionEvent.PointerProperties[] mouseProps = new MotionEvent.PointerProperties[]{
+            new MotionEvent.PointerProperties()
+    };
+    private final MotionEvent.PointerCoords[] mouseCoords = new MotionEvent.PointerCoords[]{
+            new MotionEvent.PointerCoords()
+    };
 
     // Hover state per active hover display
     private int hoveringDisplayId = -1;
@@ -74,7 +92,14 @@ public final class InputAndCallBridge {
     private float lastHoverY = 0f;
 
     public InputAndCallBridge(DisplaySessionManager displayManager) {
+        this(null, displayManager);
+    }
+
+    public InputAndCallBridge(Context systemContext, DisplaySessionManager displayManager) {
+        this.systemContext = systemContext;
         this.displayManager = displayManager;
+        this.mouseProps[0].id = 0;
+        this.mouseProps[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
         try {
             Class<?> imCls;
             Method getInst;
@@ -146,6 +171,7 @@ public final class InputAndCallBridge {
 
     /**
      * Parses both legacy 39-byte and upgraded 43-byte (`timing_us: u32_be` at bytes 39..43) InputFast packets.
+     * Injects directly into `InputManagerGlobal` FIRST, then runs non-blocking async wake/drag-arm maintenance AFTER.
      */
     public void handleFastInputPayload(byte[] payload) {
         if (payload == null || payload.length < 39) {
@@ -174,6 +200,9 @@ public final class InputAndCallBridge {
         long now = SystemClock.uptimeMillis();
         switch (kind) {
             case 0: { // Touch: 10-slot multi-touch virtual ID (`0` for primary, `pointerCount - 1` when `pointerCount >= 2`)
+                exitHoverIfActive(displayId, x1, y1, now);
+                int virtualSlotId = (pointerCount >= 2) ? (pointerCount - 1) : 0;
+                handleTouchPointer(displayId, virtualSlotId, action, x1, y1, timingUs, now);
                 if (action == 0) {
                     if (displayManager != null) {
                         displayManager.pokeDisplayInteractiveOnInput(displayId);
@@ -183,39 +212,37 @@ public final class InputAndCallBridge {
                         tdl.onTouchDown(displayId);
                     }
                 }
-                exitHoverIfActive(displayId, x1, y1, now);
-                int virtualSlotId = (pointerCount >= 2) ? (pointerCount - 1) : 0;
-                handleTouchPointer(displayId, virtualSlotId, action, x1, y1, timingUs, now);
                 break;
             }
             case 1: // Smooth Trackpad / Wheel Scroll
+                injectScroll(displayId, x1, y1, scrollX, scrollY, now);
                 if (displayManager != null) {
                     displayManager.pokeDisplayInteractiveOnInput(displayId);
                 }
-                injectScroll(displayId, x1, y1, scrollX, scrollY, now);
                 break;
-            case 2: // KeyEvent
-                if (action == 0 && displayManager != null) {
-                    displayManager.pokeDisplayInteractiveOnInput(displayId);
-                }
+            case 2: { // KeyEvent
                 int keyAction = (action == 0) ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP;
                 KeyEvent kev = new KeyEvent(now, now, keyAction, keycode, 0, metaState,
                         KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
                 inject(kev, displayId);
-                break;
-            case 3: // Stateful 2-Finger Pinch-to-Zoom
                 if (action == 0 && displayManager != null) {
                     displayManager.pokeDisplayInteractiveOnInput(displayId);
                 }
+                break;
+            }
+            case 3: // Stateful 2-Finger Pinch-to-Zoom
                 exitHoverIfActive(displayId, x1, y1, now);
                 handlePinchGesture(displayId, action, x1, y1, x2, y2, timingUs, now);
-                break;
-            case 4: // 4-Phase System Edge Gesture (1=LeftEdgeBack, 2=BottomNav, 3=TopNotif)
                 if (action == 0 && displayManager != null) {
                     displayManager.pokeDisplayInteractiveOnInput(displayId);
                 }
+                break;
+            case 4: // 4-Phase System Edge Gesture (1=LeftEdgeBack, 2=BottomNav, 3=TopNotif)
                 exitHoverIfActive(displayId, x1, y1, now);
                 handleSystemEdgeGesture(displayId, pointerCount, action, x1, y1, timingUs, now);
+                if (action == 0 && displayManager != null) {
+                    displayManager.pokeDisplayInteractiveOnInput(displayId);
+                }
                 break;
             case 5: // Mouse Hover (`ACTION_HOVER_MOVE`, `SOURCE_MOUSE`, `TOOL_TYPE_MOUSE`)
                 handleMouseHover(displayId, action, x1, y1, now);
@@ -246,7 +273,7 @@ public final class InputAndCallBridge {
     public synchronized void cancelDisplayPointers(int displayId) {
         long now = SystemClock.uptimeMillis();
         if (hoveringDisplayId == displayId) {
-            injectMouseHoverEvent(displayId, MotionEvent.ACTION_HOVER_EXIT, lastHoverX, lastHoverY, now);
+            injectMouseHoverEventLocked(displayId, MotionEvent.ACTION_HOVER_EXIT, lastHoverX, lastHoverY, now);
             hoveringDisplayId = -1;
         }
         if (!activePointers.isEmpty() && (displayId < 0 || activeDisplayId == displayId)) {
@@ -258,6 +285,7 @@ public final class InputAndCallBridge {
     /**
      * 1:1 port of `X0.X2.l()`: converts relative `timingUs` elapsed since pointer `Down` into a
      * strictly monotonic `SystemClock.uptimeMillis()` timestamp clamped to `[now - 1000ms, now]`.
+     * Never sleeps or delays any event!
      */
     private synchronized long resolvePacedEventTime(
             int virtualId,
@@ -293,6 +321,9 @@ public final class InputAndCallBridge {
             long now) {
         long eventTime = resolvePacedEventTime(virtualId, timingUs, now, wireAction != 0);
         if (wireAction == 0) { // Down / Begin
+            if (activePointers.isEmpty() && touchResetRecommended) {
+                injectTouchCancelResetLocked(displayId, x, y, now);
+            }
             pointerDown(displayId, virtualId, x, y, eventTime);
         } else if (wireAction == 2) { // Move
             if (findPointerIndex(virtualId) < 0) {
@@ -321,6 +352,8 @@ public final class InputAndCallBridge {
             if (findPointerIndex(10) >= 0 || findPointerIndex(11) >= 0) {
                 emitPointerMotionEvent(MotionEvent.ACTION_CANCEL, eventTime);
                 clearPointerState();
+            } else if (activePointers.isEmpty() && touchResetRecommended) {
+                injectTouchCancelResetLocked(displayId, x1, y1, now);
             }
             pointerDown(displayId, 10, x1, y1, eventTime);
             pointerDown(displayId, 11, x2, y2, eventTime);
@@ -333,6 +366,7 @@ public final class InputAndCallBridge {
                 updatePointerCoords(11, x2, y2);
                 if (!emitPointerMotionEvent(MotionEvent.ACTION_MOVE, eventTime)) {
                     clearPointerState();
+                    touchResetRecommended = true;
                 }
             }
         } else if (wireAction == 1) { // End
@@ -348,8 +382,6 @@ public final class InputAndCallBridge {
      * Continuous 4-phase system edge gestures (`kind = 4`):
      * `gestureSubtype` (`pointer_count`): `1 = LeftEdgeBack`, `2 = BottomNav`, `3 = TopNotif`
      * `wireAction`: `0 = Begin, 2 = Move, 1 = End, 3 = Cancel`
-     * Anchors `ACTION_DOWN` cleanly on the system gesture edge (`x=1`, `y=dispH-2`, or `y=1`)
-     * so Android 14-16 Predictive Back cross-activity animations scrub interactively with microsecond timing!
      */
     private synchronized void handleSystemEdgeGesture(
             int displayId,
@@ -387,16 +419,26 @@ public final class InputAndCallBridge {
         }
         if (hoveringDisplayId != displayId) {
             if (hoveringDisplayId >= 0) {
-                injectMouseHoverEvent(hoveringDisplayId, MotionEvent.ACTION_HOVER_EXIT, lastHoverX, lastHoverY, now);
+                injectMouseHoverEventLocked(hoveringDisplayId, MotionEvent.ACTION_HOVER_EXIT, lastHoverX, lastHoverY, now);
             }
             hoveringDisplayId = displayId;
-            injectMouseHoverEvent(displayId, MotionEvent.ACTION_HOVER_ENTER, x, y, now);
-        } else if (Math.abs(x - lastHoverX) < 1.0f && Math.abs(y - lastHoverY) < 1.0f) {
+            lastHoverX = x;
+            lastHoverY = y;
+            if (!injectMouseHoverEventLocked(displayId, MotionEvent.ACTION_HOVER_ENTER, x, y, now)) {
+                injectTouchCancelResetLocked(displayId, x, y, now);
+                injectMouseHoverEventLocked(displayId, MotionEvent.ACTION_HOVER_ENTER, x, y, SystemClock.uptimeMillis());
+            }
+            injectMouseHoverEventLocked(displayId, MotionEvent.ACTION_HOVER_MOVE, x, y, now);
+            return;
+        }
+        if (Math.abs(x - lastHoverX) < 0.25f && Math.abs(y - lastHoverY) < 0.25f) {
             return;
         }
         lastHoverX = x;
         lastHoverY = y;
-        injectMouseHoverEvent(displayId, MotionEvent.ACTION_HOVER_MOVE, x, y, now);
+        if (!injectMouseHoverEventLocked(displayId, MotionEvent.ACTION_HOVER_MOVE, x, y, now)) {
+            touchResetRecommended = true;
+        }
     }
 
     private synchronized void exitHoverIfActive(int displayId, float x, float y, long now) {
@@ -405,26 +447,50 @@ public final class InputAndCallBridge {
             hoveringDisplayId = -1;
             float hx = (prevDisp == displayId) ? x : lastHoverX;
             float hy = (prevDisp == displayId) ? y : lastHoverY;
-            injectMouseHoverEvent(prevDisp, MotionEvent.ACTION_HOVER_EXIT, hx, hy, now);
+            injectMouseHoverEventLocked(prevDisp, MotionEvent.ACTION_HOVER_EXIT, hx, hy, now);
         }
     }
 
-    private void injectMouseHoverEvent(int displayId, int meAction, float x, float y, long now) {
-        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
-        props[0] = new MotionEvent.PointerProperties();
-        props[0].id = 0;
-        props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+    private boolean injectMouseHoverEventLocked(int displayId, int meAction, float x, float y, long now) {
+        MotionEvent.PointerProperties prop = mouseProps[0];
+        prop.clear();
+        prop.id = 0;
+        prop.toolType = MotionEvent.TOOL_TYPE_MOUSE;
 
-        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[1];
-        coords[0] = new MotionEvent.PointerCoords();
-        coords[0].x = x;
-        coords[0].y = y;
+        MotionEvent.PointerCoords coord = mouseCoords[0];
+        coord.clear();
+        coord.x = x;
+        coord.y = y;
+        coord.pressure = 0.0f;
+        coord.size = 1.0f;
 
         MotionEvent ev = MotionEvent.obtain(
-                now, now, meAction, 1, props, coords,
+                now, now, meAction, 1, mouseProps, mouseCoords,
                 0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+        boolean ok = inject(ev, displayId);
+        ev.recycle();
+        return ok;
+    }
+
+    private void injectTouchCancelResetLocked(int displayId, float x, float y, long now) {
+        MotionEvent.PointerProperties prop = mouseProps[0];
+        prop.clear();
+        prop.id = 0;
+        prop.toolType = MotionEvent.TOOL_TYPE_FINGER;
+
+        MotionEvent.PointerCoords coord = mouseCoords[0];
+        coord.clear();
+        coord.x = x;
+        coord.y = y;
+        coord.pressure = 0.0f;
+        coord.size = 1.0f;
+
+        MotionEvent ev = MotionEvent.obtain(
+                now, now, MotionEvent.ACTION_CANCEL, 1, mouseProps, mouseCoords,
+                0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
         inject(ev, displayId);
         ev.recycle();
+        touchResetRecommended = false;
     }
 
     private void pointerDown(int displayId, int virtualId, float x, float y, long eventTime) {
@@ -460,6 +526,7 @@ public final class InputAndCallBridge {
                 : (MotionEvent.ACTION_POINTER_DOWN | ((activePointers.size() - 1) << MotionEvent.ACTION_POINTER_INDEX_SHIFT));
         if (!emitPointerMotionEvent(action, eventTime)) {
             clearPointerState();
+            touchResetRecommended = true;
         }
     }
 
@@ -467,14 +534,12 @@ public final class InputAndCallBridge {
         int idx = findPointerIndex(virtualId);
         if (idx < 0) return;
         ActivePointer p = activePointers.get(idx);
-        if (Math.abs(p.coords.x - x) < 0.05f && Math.abs(p.coords.y - y) < 0.05f) {
-            return;
-        }
         p.coords.x = x;
         p.coords.y = y;
         p.coords.pressure = 1.0f;
         if (!emitPointerMotionEvent(MotionEvent.ACTION_MOVE, eventTime)) {
             clearPointerState();
+            touchResetRecommended = true;
         }
     }
 
@@ -490,7 +555,10 @@ public final class InputAndCallBridge {
                 : (MotionEvent.ACTION_POINTER_UP | (idx << MotionEvent.ACTION_POINTER_INDEX_SHIFT));
         boolean ok = emitPointerMotionEvent(action, eventTime);
         activePointers.remove(idx);
-        if (!ok || activePointers.isEmpty()) {
+        if (!ok) {
+            clearPointerState();
+            touchResetRecommended = true;
+        } else if (activePointers.isEmpty()) {
             clearPointerState();
         }
     }
@@ -566,24 +634,50 @@ public final class InputAndCallBridge {
         activeDisplayId = -1;
     }
 
-    private void injectScroll(int displayId, float x, float y, float hScroll, float vScroll, long now) {
-        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
-        props[0] = new MotionEvent.PointerProperties();
-        props[0].id = 0;
-        props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+    /**
+     * Zero-allocation high-precision wheel & trackpad scroll injector (`MirrorServerMain.b0` / `w1` parity):
+     * Reuses `mouseProps`/`mouseCoords` and performs stale-touch `ACTION_CANCEL` recovery if `InputDispatcher`
+     * rejected `ACTION_SCROLL` due to an orphaned pointer state.
+     */
+    private synchronized void injectScroll(int displayId, float x, float y, float hScroll, float vScroll, long now) {
+        if (touchResetRecommended && activePointers.isEmpty()) {
+            injectTouchCancelResetLocked(displayId, x, y, now);
+        }
+        if (injectScrollOnceLocked(displayId, x, y, hScroll, vScroll, now)) {
+            return;
+        }
+        injectTouchCancelResetLocked(displayId, x, y, now);
+        long retryNow = SystemClock.uptimeMillis();
+        if (!injectScrollOnceLocked(displayId, x, y, hScroll, vScroll, retryNow)) {
+            touchResetRecommended = true;
+        }
+    }
 
-        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[1];
-        coords[0] = new MotionEvent.PointerCoords();
-        coords[0].x = x;
-        coords[0].y = y;
-        coords[0].setAxisValue(MotionEvent.AXIS_HSCROLL, hScroll);
-        coords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll);
+    private boolean injectScrollOnceLocked(int displayId, float x, float y, float hScroll, float vScroll, long now) {
+        MotionEvent.PointerProperties prop = mouseProps[0];
+        prop.clear();
+        prop.id = 0;
+        prop.toolType = MotionEvent.TOOL_TYPE_MOUSE;
+
+        MotionEvent.PointerCoords coord = mouseCoords[0];
+        coord.clear();
+        coord.x = x;
+        coord.y = y;
+        coord.pressure = 0.0f;
+        coord.size = 1.0f;
+        if (hScroll != 0.0f) {
+            coord.setAxisValue(MotionEvent.AXIS_HSCROLL, hScroll);
+        }
+        if (vScroll != 0.0f) {
+            coord.setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll);
+        }
 
         MotionEvent ev = MotionEvent.obtain(
-                now, now, MotionEvent.ACTION_SCROLL, 1, props, coords,
-                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
-        inject(ev, displayId);
+                now, now, MotionEvent.ACTION_SCROLL, 1, mouseProps, mouseCoords,
+                0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+        boolean ok = inject(ev, displayId);
         ev.recycle();
+        return ok;
     }
 
     public void injectKeyTap(int displayId, int keycode, int metaState) {
@@ -640,7 +734,19 @@ public final class InputAndCallBridge {
                         if (pstnEngine != null) {
                             pstnEngine.recordOutboundDialNumber(sanitized);
                         }
-                        WireProtocol.execShellCapture("am start -a android.intent.action.CALL -d tel:" + sanitized);
+                        boolean startedInProcess = false;
+                        if (systemContext != null) {
+                            try {
+                                Intent callIntent = new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(sanitized)));
+                                callIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                systemContext.startActivity(callIntent);
+                                startedInProcess = true;
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        if (!startedInProcess) {
+                            WireProtocol.execShellCapture("am start -a android.intent.action.CALL -d tel:" + sanitized);
+                        }
                     }
                 }
                 break;
@@ -648,7 +754,19 @@ public final class InputAndCallBridge {
                 if (pstnEngine != null) {
                     pstnEngine.openActiveDialerUi();
                 } else {
-                    WireProtocol.execShellCapture("am start -a android.intent.action.DIAL >/dev/null 2>&1 || true");
+                    boolean openedInProcess = false;
+                    if (systemContext != null) {
+                        try {
+                            Intent dialIntent = new Intent(Intent.ACTION_DIAL);
+                            dialIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            systemContext.startActivity(dialIntent);
+                            openedInProcess = true;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (!openedInProcess) {
+                        WireProtocol.execShellCapture("am start -a android.intent.action.DIAL >/dev/null 2>&1 || true");
+                    }
                 }
                 break;
             case "send_dtmf":

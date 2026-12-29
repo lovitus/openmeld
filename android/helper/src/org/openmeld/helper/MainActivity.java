@@ -44,8 +44,16 @@ public final class MainActivity extends Activity {
         int pad = (int) (20 * getResources().getDisplayMetrics().density);
         root.setPadding(pad, pad, pad, pad);
 
+        String verName = "0.5.0";
+        try {
+            String pkgVer = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (pkgVer != null && !pkgVer.isEmpty()) {
+                verName = pkgVer;
+            }
+        } catch (Throwable ignored) {
+        }
         TextView title = new TextView(this);
-        title.setText("OpenMeld Continuity Helper v0.4.0");
+        title.setText("OpenMeld Continuity Helper v" + verName);
         title.setTextSize(22f);
         root.addView(title);
 

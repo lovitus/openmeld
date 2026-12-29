@@ -154,9 +154,9 @@ public sealed class PackageBatchWindow : Window
             IntPtr hwnd = new WindowInteropHelper(this).Handle;
             NativeMethods.om_window_apply_fluent_chrome(hwnd, 1);
         };
-        Loaded += (_, _) =>
+        Loaded += async (_, _) =>
         {
-            PopulateDevices();
+            await PopulateDevicesAsync();
             UpdateActionButtons();
         };
     }
@@ -239,7 +239,17 @@ public sealed class PackageBatchWindow : Window
         };
     }
 
-    private void PopulateDevices()
+    private async Task PopulateDevicesAsync()
+    {
+        PopulateDevicesFromSnapshot(MeldClientController.Instance.GetCachedAdbDevices());
+        if (_deviceCombo.Items.Count == 0)
+        {
+            var res = await MeldClientController.Instance.ListAdbDevicesAsync();
+            PopulateDevicesFromSnapshot(res?["data"]?.AsArray());
+        }
+    }
+
+    private void PopulateDevicesFromSnapshot(JsonArray? adb)
     {
         _deviceCombo.Items.Clear();
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -251,7 +261,6 @@ public sealed class PackageBatchWindow : Window
             _deviceCombo.Items.Add(item);
             if (d.Serial == _preferredSerial || _deviceCombo.SelectedItem == null) _deviceCombo.SelectedItem = item;
         }
-        var adb = MeldClientController.Instance.ListAdbDevices()?["data"]?.AsArray();
         if (adb != null)
         {
             foreach (var d in adb)
@@ -286,7 +295,7 @@ public sealed class PackageBatchWindow : Window
         string serial = SelectedSerial;
         if (string.IsNullOrEmpty(serial))
         {
-            PopulateDevices();
+            await PopulateDevicesAsync();
             serial = SelectedSerial;
         }
         if (string.IsNullOrEmpty(serial))

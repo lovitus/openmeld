@@ -1,6 +1,8 @@
 package org.openmeld.server;
 
 import org.json.JSONObject;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -8,13 +10,13 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
 
 public final class WireProtocol {
     public static final short WIRE_MAGIC = 0x4F4D; // "OM"
     public static final int MAX_FRAME_SIZE = 32 * 1024 * 1024;
+    private static final int IO_BUFFER_BYTES = 64 * 1024;
 
     public static final byte FRAME_CONTROL_JSON   = 0x01;
     public static final byte FRAME_VIDEO_H264     = 0x02;
@@ -37,11 +39,28 @@ public final class WireProtocol {
         }
     }
 
+    /**
+     * Wraps a raw socket InputStream in a 64 KB BufferedInputStream so 50-byte InputFast frames
+     * parse from user-space memory in a single recv() syscall instead of 4 separate JNI reads.
+     */
+    public static DataInputStream wrapBufferedInput(InputStream rawIn) {
+        if (rawIn instanceof DataInputStream) {
+            return (DataInputStream) rawIn;
+        }
+        InputStream buffered = (rawIn instanceof BufferedInputStream)
+                ? rawIn
+                : new BufferedInputStream(rawIn, IO_BUFFER_BYTES);
+        return new DataInputStream(buffered);
+    }
+
     public static final class Writer {
         private final DataOutputStream out;
 
         public Writer(OutputStream os) {
-            this.out = new DataOutputStream(os);
+            OutputStream buffered = (os instanceof BufferedOutputStream)
+                    ? os
+                    : new BufferedOutputStream(os, IO_BUFFER_BYTES);
+            this.out = new DataOutputStream(buffered);
         }
 
         public synchronized void sendFrame(byte type, byte[] payload) throws IOException {
@@ -50,7 +69,7 @@ public final class WireProtocol {
             out.writeByte(type);
             out.writeInt(len);
             if (len > 0) {
-                out.write(payload);
+                out.write(payload, 0, len);
             }
             out.flush();
         }
@@ -60,50 +79,93 @@ public final class WireProtocol {
             sendFrame(FRAME_CONTROL_JSON, utf8);
         }
 
-        public void sendVideoFrame(int displayId, long ptsUs, byte flags, int width, int height, byte[] nal, int off, int len) throws IOException {
-            ByteBuffer bb = ByteBuffer.allocate(17 + len);
-            bb.putInt(displayId);
-            bb.putLong(ptsUs);
-            bb.put(flags);
-            bb.putShort((short) width);
-            bb.putShort((short) height);
-            bb.put(nal, off, len);
-            sendFrame(FRAME_VIDEO_H264, bb.array());
+        /**
+         * Zero-extra-copy combined H.264 frame writer: writes the 7-byte outer wire header,
+         * 17-byte video header, and Annex-B NAL payload directly into the 64 KB BufferedOutputStream
+         * and flushes once (1 syscall, 0 intermediate ByteBuffer heap allocations).
+         */
+        public synchronized void sendVideoFrame(
+                int displayId,
+                long ptsUs,
+                byte flags,
+                int width,
+                int height,
+                byte[] nal,
+                int off,
+                int len) throws IOException {
+            int safeLen = Math.max(0, len);
+            out.writeShort(WIRE_MAGIC);
+            out.writeByte(FRAME_VIDEO_H264);
+            out.writeInt(17 + safeLen);
+            out.writeInt(displayId);
+            out.writeLong(ptsUs);
+            out.writeByte(flags);
+            out.writeShort((short) width);
+            out.writeShort((short) height);
+            if (safeLen > 0 && nal != null) {
+                out.write(nal, off, safeLen);
+            }
+            out.flush();
         }
 
-        public void sendAudioFrame(int sampleRate, int channels, long ptsUs, byte[] pcm, int len) throws IOException {
-            ByteBuffer bb = ByteBuffer.allocate(14 + len);
-            bb.putInt(sampleRate);
-            bb.put((byte) channels);
-            bb.put((byte) 0); // PCM16LE
-            bb.putLong(ptsUs);
-            bb.put(pcm, 0, len);
-            sendFrame(FRAME_AUDIO_PCM, bb.array());
+        public synchronized void sendAudioFrame(
+                int sampleRate,
+                int channels,
+                long ptsUs,
+                byte[] pcm,
+                int len) throws IOException {
+            int safeLen = Math.max(0, len);
+            out.writeShort(WIRE_MAGIC);
+            out.writeByte(FRAME_AUDIO_PCM);
+            out.writeInt(14 + safeLen);
+            out.writeInt(sampleRate);
+            out.writeByte(channels);
+            out.writeByte(0); // PCM16LE
+            out.writeLong(ptsUs);
+            if (safeLen > 0 && pcm != null) {
+                out.write(pcm, 0, safeLen);
+            }
+            out.flush();
         }
 
         /**
          * Sends FrameType 0x0A (`CallAudioPcm`): 9-byte Big-Endian header
          * `[direction: u8 (0=Downlink Phone->PC, 1=Uplink PC->Phone)][pts_us: i64_be][pcm16le_16khz_mono...]`
          */
-        public void sendCallAudioFrame(byte direction, long ptsUs, byte[] pcm, int len) throws IOException {
-            ByteBuffer bb = ByteBuffer.allocate(9 + len);
-            bb.put(direction);
-            bb.putLong(ptsUs);
-            if (len > 0) {
-                bb.put(pcm, 0, len);
+        public synchronized void sendCallAudioFrame(
+                byte direction,
+                long ptsUs,
+                byte[] pcm,
+                int len) throws IOException {
+            int safeLen = Math.max(0, len);
+            out.writeShort(WIRE_MAGIC);
+            out.writeByte(FRAME_CALL_AUDIO_PCM);
+            out.writeInt(9 + safeLen);
+            out.writeByte(direction);
+            out.writeLong(ptsUs);
+            if (safeLen > 0 && pcm != null) {
+                out.write(pcm, 0, safeLen);
             }
-            sendFrame(FRAME_CALL_AUDIO_PCM, bb.array());
+            out.flush();
         }
 
-        public void sendFileChunk(long reqId, long offset, boolean eof, byte[] data, int len) throws IOException {
-            ByteBuffer bb = ByteBuffer.allocate(17 + len);
-            bb.putLong(reqId);
-            bb.putLong(offset);
-            bb.put((byte) (eof ? 1 : 0));
-            if (len > 0) {
-                bb.put(data, 0, len);
+        public synchronized void sendFileChunk(
+                long reqId,
+                long offset,
+                boolean eof,
+                byte[] data,
+                int len) throws IOException {
+            int safeLen = Math.max(0, len);
+            out.writeShort(WIRE_MAGIC);
+            out.writeByte(FRAME_FILE_CHUNK);
+            out.writeInt(17 + safeLen);
+            out.writeLong(reqId);
+            out.writeLong(offset);
+            out.writeByte(eof ? 1 : 0);
+            if (safeLen > 0 && data != null) {
+                out.write(data, 0, safeLen);
             }
-            sendFrame(FRAME_FILE_CHUNK, bb.array());
+            out.flush();
         }
     }
 
@@ -122,7 +184,7 @@ public final class WireProtocol {
         if (len < 0 || len > MAX_FRAME_SIZE) {
             throw new IOException("Frame size out of bounds: " + len);
         }
-        byte[] payload = new byte[len];
+        byte[] payload = (len > 0) ? new byte[len] : new byte[0];
         if (len > 0) {
             in.readFully(payload);
         }

@@ -36,6 +36,7 @@ pub type OnBinaryFrameCallback = extern "C" fn(
     data_len: usize,
 );
 
+#[derive(Clone, Copy)]
 struct CallbackSink {
     user_data: usize,
     on_control: Option<OnControlJsonCallback>,
@@ -43,10 +44,11 @@ struct CallbackSink {
 }
 
 pub struct MeldEngine {
-    shutting_down: AtomicBool,
+    shutting_down: Arc<AtomicBool>,
     adb: AdbBridge,
     sessions: Arc<RwLock<HashMap<String, Arc<MeldSession>>>>,
     callbacks: Arc<RwLock<CallbackSink>>,
+    pump_aborts: Mutex<HashMap<String, Vec<tokio::task::AbortHandle>>>,
     web_host: Mutex<Option<RunningWebHost>>,
     last_wireless_qr: RwLock<Option<WirelessAdbQrPayload>>,
     ipc_abort: Mutex<Option<tokio::task::AbortHandle>>,
@@ -154,7 +156,7 @@ pub extern "C" fn meld_engine_create(ipc_port: u16) -> *mut MeldEngine {
     });
 
     let engine = Box::new(MeldEngine {
-        shutting_down: AtomicBool::new(false),
+        shutting_down: Arc::new(AtomicBool::new(false)),
         adb: AdbBridge::discover(None),
         sessions,
         callbacks: Arc::new(RwLock::new(CallbackSink {
@@ -162,6 +164,7 @@ pub extern "C" fn meld_engine_create(ipc_port: u16) -> *mut MeldEngine {
             on_control: None,
             on_binary: None,
         })),
+        pump_aborts: Mutex::new(HashMap::new()),
         web_host: Mutex::new(None),
         last_wireless_qr: RwLock::new(None),
         ipc_abort: Mutex::new(Some(ipc_join.abort_handle())),
@@ -184,6 +187,15 @@ pub extern "C" fn meld_engine_destroy(handle: *mut MeldEngine) {
             }
             if let Some(h) = engine.ipc_abort.lock().take() {
                 h.abort();
+            }
+            {
+                let mut pumps = engine.pump_aborts.lock();
+                for handles in pumps.values_mut() {
+                    for h in handles.drain(..) {
+                        h.abort();
+                    }
+                }
+                pumps.clear();
             }
             if let Some(mut wh) = engine.web_host.lock().take() {
                 wh.stop();
@@ -315,16 +327,44 @@ pub extern "C" fn meld_enforce_safe_min_volume(
     }
 }
 
+#[inline]
+fn snapshot_control_cb(
+    callbacks: &RwLock<CallbackSink>,
+    shutting_down: &AtomicBool,
+) -> Option<(usize, OnControlJsonCallback)> {
+    if shutting_down.load(Ordering::Acquire) {
+        return None;
+    }
+    let sink = *callbacks.read();
+    sink.on_control.map(|f| (sink.user_data, f))
+}
+
+#[inline]
+fn snapshot_binary_cb(
+    callbacks: &RwLock<CallbackSink>,
+    shutting_down: &AtomicBool,
+) -> Option<(usize, OnBinaryFrameCallback)> {
+    if shutting_down.load(Ordering::Acquire) {
+        return None;
+    }
+    let sink = *callbacks.read();
+    sink.on_binary.map(|f| (sink.user_data, f))
+}
+
 fn emit_control_to_callback(
     callbacks: &RwLock<CallbackSink>,
+    shutting_down: &AtomicBool,
     serial_c: &CString,
     msg: &ControlMessage,
 ) {
+    let Some((user_data, f)) = snapshot_control_cb(callbacks, shutting_down) else {
+        return;
+    };
     if let Ok(json) = serde_json::to_string(msg) {
         if let Ok(c_json) = CString::new(json) {
-            let cb = callbacks.read();
-            if let Some(f) = cb.on_control {
-                f(cb.user_data as *mut c_void, serial_c.as_ptr(), c_json.as_ptr());
+            if !shutting_down.load(Ordering::Acquire) {
+                // Invoke foreign C# callback WITHOUT holding `callbacks.read()` lock!
+                f(user_data as *mut c_void, serial_c.as_ptr(), c_json.as_ptr());
             }
         }
     }
@@ -334,21 +374,68 @@ fn attach_session_pump(engine: &MeldEngine, sess: Arc<MeldSession>) {
     let Some(ref rt) = engine.rt else {
         return;
     };
-    let callbacks = engine.callbacks.clone();
-    // Subscribe BEFORE checking cached device_hello so zero DeviceHello messages can slip through!
-    let mut rx = sess.subscribe();
-    let initial_hello = sess.device_hello.read().clone();
-    let serial_c = CString::new(sess.serial.clone()).unwrap_or_default();
 
-    rt.spawn(async move {
+    // Abort any previous pump tasks registered for this serial on reconnect
+    if let Some(mut old_handles) = engine.pump_aborts.lock().remove(&sess.serial) {
+        for h in old_handles.drain(..) {
+            h.abort();
+        }
+    }
+
+    // Subscribe BOTH independent channels BEFORE checking cached `device_hello` so zero frames can slip through!
+    let mut rx_bin = sess.subscribe();
+    let mut rx_ctrl = sess.subscribe();
+    let initial_hello = sess.device_hello.read().clone();
+
+    let callbacks_bin = engine.callbacks.clone();
+    let shutting_bin = engine.shutting_down.clone();
+    let serial_bin = CString::new(sess.serial.clone()).unwrap_or_default();
+
+    // 1) Dedicated Ultra-Low-Latency Binary Media Pump (`VideoH264`, `AudioPcm`, `CallAudioPcm`, `CameraH264`, `WidgetFrame`):
+    //    NEVER stalls behind large `ControlJson` serialization or C# `JsonDocument` parsing (e.g. 73-icon `ListAppsResponse`)!
+    let bin_join = rt.spawn(async move {
+        loop {
+            let ev = match rx_bin.recv().await {
+                Ok(e) => e,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            match ev {
+                SessionEvent::VideoFrame(b) => {
+                    dispatch_bin(&callbacks_bin, &shutting_bin, &serial_bin, 0x02, &b)
+                }
+                SessionEvent::AudioFrame(b) => {
+                    dispatch_bin(&callbacks_bin, &shutting_bin, &serial_bin, 0x03, &b)
+                }
+                SessionEvent::CameraFrame(b) => {
+                    dispatch_bin(&callbacks_bin, &shutting_bin, &serial_bin, 0x06, &b)
+                }
+                SessionEvent::WidgetFrame(b) => {
+                    dispatch_bin(&callbacks_bin, &shutting_bin, &serial_bin, 0x07, &b)
+                }
+                SessionEvent::CallAudioFrame(b) => {
+                    dispatch_bin(&callbacks_bin, &shutting_bin, &serial_bin, 0x0A, &b)
+                }
+                SessionEvent::Disconnected(_) => break,
+                SessionEvent::Control(_) | SessionEvent::RawControlJson(_) => {}
+            }
+        }
+    });
+
+    // 2) Dedicated Control JSON Pump (`DeviceHello`, `ListAppsResponse`, `StorageAnalyzeResponse`, `Disconnected`, etc.)
+    let callbacks_ctrl = engine.callbacks.clone();
+    let shutting_ctrl = engine.shutting_down.clone();
+    let serial_ctrl = CString::new(sess.serial.clone()).unwrap_or_default();
+
+    let ctrl_join = rt.spawn(async move {
         let mut hello_delivered = false;
         if let Some(ref hello_msg) = initial_hello {
-            emit_control_to_callback(&callbacks, &serial_c, hello_msg);
+            emit_control_to_callback(&callbacks_ctrl, &shutting_ctrl, &serial_ctrl, hello_msg);
             hello_delivered = true;
         }
 
         loop {
-            let ev = match rx.recv().await {
+            let ev = match rx_ctrl.recv().await {
                 Ok(e) => e,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -361,42 +448,61 @@ fn attach_session_pump(engine: &MeldEngine, sess: Arc<MeldSession>) {
                         }
                         hello_delivered = true;
                     }
-                    emit_control_to_callback(&callbacks, &serial_c, &msg);
+                    emit_control_to_callback(&callbacks_ctrl, &shutting_ctrl, &serial_ctrl, &msg);
                 }
                 SessionEvent::RawControlJson(raw_json) => {
-                    if let Ok(c_json) = CString::new(raw_json.replace('\0', " ")) {
-                        let cb = callbacks.read();
-                        if let Some(f) = cb.on_control {
-                            f(cb.user_data as *mut c_void, serial_c.as_ptr(), c_json.as_ptr());
+                    if let Some((user_data, f)) =
+                        snapshot_control_cb(&callbacks_ctrl, &shutting_ctrl)
+                    {
+                        if let Ok(c_json) = CString::new(raw_json.replace('\0', " ")) {
+                            if !shutting_ctrl.load(Ordering::Acquire) {
+                                f(user_data as *mut c_void, serial_ctrl.as_ptr(), c_json.as_ptr());
+                            }
                         }
                     }
                 }
-                SessionEvent::VideoFrame(b) => dispatch_bin(&callbacks, &serial_c, 0x02, &b),
-                SessionEvent::AudioFrame(b) => dispatch_bin(&callbacks, &serial_c, 0x03, &b),
-                SessionEvent::CameraFrame(b) => dispatch_bin(&callbacks, &serial_c, 0x06, &b),
-                SessionEvent::WidgetFrame(b) => dispatch_bin(&callbacks, &serial_c, 0x07, &b),
-                SessionEvent::CallAudioFrame(b) => dispatch_bin(&callbacks, &serial_c, 0x0A, &b),
                 SessionEvent::Disconnected(reason) => {
-                    let payload =
-                        serde_json::json!({"type": "disconnected", "reason": reason}).to_string();
-                    if let Ok(c_json) = CString::new(payload) {
-                        let cb = callbacks.read();
-                        if let Some(f) = cb.on_control {
-                            f(cb.user_data as *mut c_void, serial_c.as_ptr(), c_json.as_ptr());
+                    if let Some((user_data, f)) =
+                        snapshot_control_cb(&callbacks_ctrl, &shutting_ctrl)
+                    {
+                        let payload =
+                            serde_json::json!({"type": "disconnected", "reason": reason})
+                                .to_string();
+                        if let Ok(c_json) = CString::new(payload) {
+                            if !shutting_ctrl.load(Ordering::Acquire) {
+                                f(user_data as *mut c_void, serial_ctrl.as_ptr(), c_json.as_ptr());
+                            }
                         }
                     }
                     break;
                 }
+                SessionEvent::VideoFrame(_)
+                | SessionEvent::AudioFrame(_)
+                | SessionEvent::CameraFrame(_)
+                | SessionEvent::WidgetFrame(_)
+                | SessionEvent::CallAudioFrame(_) => {}
             }
         }
     });
+
+    engine.pump_aborts.lock().insert(
+        sess.serial.clone(),
+        vec![bin_join.abort_handle(), ctrl_join.abort_handle()],
+    );
 }
 
-fn dispatch_bin(callbacks: &RwLock<CallbackSink>, serial: &CString, ftype: u8, bytes: &[u8]) {
-    let cb = callbacks.read();
-    if let Some(f) = cb.on_binary {
+#[inline]
+fn dispatch_bin(
+    callbacks: &RwLock<CallbackSink>,
+    shutting_down: &AtomicBool,
+    serial: &CString,
+    ftype: u8,
+    bytes: &[u8],
+) {
+    if let Some((user_data, f)) = snapshot_binary_cb(callbacks, shutting_down) {
+        // Invoke foreign C# callback WITHOUT holding `callbacks.read()` lock!
         f(
-            cb.user_data as *mut c_void,
+            user_data as *mut c_void,
             serial.as_ptr(),
             ftype,
             bytes.as_ptr(),
@@ -430,18 +536,20 @@ pub extern "C" fn meld_connect_usb_device(
         "linux"
     };
 
-    let res = engine.run_blocking(async {
-        let local_port = engine
-            .adb
-            .bootstrap_device_server(ser, Path::new(dex), apk_opt.as_deref(), 27185)
-            .await?;
-        let addr = format!("127.0.0.1:{local_port}");
-        MeldSession::connect_tcp(ser.to_string(), &addr, platform).await
-    });
+    let res = engine.run_blocking(MeldSession::connect_usb_adb(
+        &engine.adb,
+        ser.to_string(),
+        Path::new(dex),
+        apk_opt.as_deref(),
+        27185,
+        platform,
+    ));
 
     match res {
         Ok(sess) => {
-            engine.sessions.write().insert(ser.to_string(), sess.clone());
+            if let Some(old) = engine.sessions.write().insert(ser.to_string(), sess.clone()) {
+                old.shutdown();
+            }
             attach_session_pump(engine, sess);
             json_ok(serde_json::json!({"serial": ser, "transport": "usb_adb"}))
         }
@@ -471,7 +579,9 @@ pub extern "C" fn meld_connect_tcp_endpoint(
     };
     match engine.run_blocking(MeldSession::connect_tcp(ser.to_string(), hp, platform)) {
         Ok(sess) => {
-            engine.sessions.write().insert(ser.to_string(), sess.clone());
+            if let Some(old) = engine.sessions.write().insert(ser.to_string(), sess.clone()) {
+                old.shutdown();
+            }
             attach_session_pump(engine, sess);
             json_ok(serde_json::json!({"serial": ser, "endpoint": hp}))
         }
@@ -499,6 +609,59 @@ pub extern "C" fn meld_set_mounted_sync_root(
     -1
 }
 
+fn dispatch_control_json_internal(
+    engine: &MeldEngine,
+    ser: &str,
+    js: &str,
+) -> Result<(), String> {
+    if engine.shutting_down.load(Ordering::Acquire) {
+        return Err("engine is shutting down".to_string());
+    }
+    let Some(sess) = engine.sessions.read().get(ser).cloned() else {
+        return Err("session not found".to_string());
+    };
+
+    match serde_json::from_str::<ControlMessage>(js) {
+        Ok(msg) => sess
+            .send_control_nonblocking(&msg)
+            .map_err(|e| e.to_string()),
+        Err(e) => {
+            // Forward valid future JSON objects carrying a `"type"` tag verbatim without breaking compatibility
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(js) {
+                if val.is_object() && val.get("type").and_then(|v| v.as_str()).is_some() {
+                    return sess
+                        .send_raw_control_json_nonblocking(Bytes::copy_from_slice(js.as_bytes()))
+                        .map_err(|err| err.to_string());
+                }
+            }
+            Err(format!("invalid ControlMessage JSON: {e}"))
+        }
+    }
+}
+
+/// Lightweight zero-return-allocation fire-and-forget control send (`0` on success, `-1` on error).
+/// Eliminates heap `CString` result allocation and `meld_string_free` round-trips on high-frequency
+/// events such as `frame_ack`, `ime_set_composing`, `ime_commit_text`, and `resize_virtual_display`.
+#[no_mangle]
+pub extern "C" fn meld_post_control_json(
+    handle: *mut MeldEngine,
+    serial: *const c_char,
+    control_json: *const c_char,
+) -> c_int {
+    if handle.is_null() {
+        return -1;
+    }
+    let (Some(ser), Some(js)) = (cstr_to_str(serial), cstr_to_str(control_json)) else {
+        return -1;
+    };
+    let engine = unsafe { &*handle };
+    if dispatch_control_json_internal(engine, ser, js).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn meld_send_control_json(
     handle: *mut MeldEngine,
@@ -512,32 +675,9 @@ pub extern "C" fn meld_send_control_json(
         return json_err("invalid arguments");
     };
     let engine = unsafe { &*handle };
-    if engine.shutting_down.load(Ordering::SeqCst) {
-        return json_err("engine is shutting down");
-    }
-    let Some(sess) = engine.sessions.read().get(ser).cloned() else {
-        return json_err("session not found");
-    };
-
-    match serde_json::from_str::<ControlMessage>(js) {
-        Ok(msg) => match sess.send_control_nonblocking(&msg) {
-            Ok(()) => json_ok(true),
-            Err(e) => json_err(e),
-        },
-        Err(e) => {
-            // Forward valid future JSON objects carrying a `"type"` tag verbatim without breaking compatibility
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(js) {
-                if val.is_object() && val.get("type").and_then(|v| v.as_str()).is_some() {
-                    return match sess
-                        .send_raw_control_json_nonblocking(Bytes::copy_from_slice(js.as_bytes()))
-                    {
-                        Ok(()) => json_ok(true),
-                        Err(err) => json_err(err),
-                    };
-                }
-            }
-            json_err(format!("invalid ControlMessage JSON: {e}"))
-        }
+    match dispatch_control_json_internal(engine, ser, js) {
+        Ok(()) => json_ok(true),
+        Err(err) => json_err(err),
     }
 }
 
@@ -936,6 +1076,89 @@ mod tests {
         assert_eq!(cc_val["ok"], true);
         assert_eq!(cc_val["data"]["normalized"].as_str().unwrap().len(), 12);
         assert_eq!(cc_val["data"]["version_code"], 300);
+
+        meld_engine_destroy(eng);
+        assert_eq!(meld_debug_live_allocations(), baseline);
+    }
+
+    #[test]
+    fn meld_post_control_json_and_fast_input_dispatch_with_zero_heap_return_allocations() {
+        let baseline = meld_debug_live_allocations();
+        let eng = meld_engine_create(0);
+        assert!(!eng.is_null());
+        let after_create = meld_debug_live_allocations();
+
+        // Bind an ephemeral loopback server to verify live FFI fast control & fast input dispatch
+        let (addr, server_rx) = {
+            let engine_ref = unsafe { &*eng };
+            let rt = engine_ref.rt.as_ref().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let bound_addr = rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let local = listener.local_addr().unwrap();
+                tokio::spawn(async move {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let _hello = meld_protocol::WireFrame::read_from(&mut sock).await.unwrap();
+                    let f1 = meld_protocol::WireFrame::read_from(&mut sock).await.unwrap();
+                    let f2 = meld_protocol::WireFrame::read_from(&mut sock).await.unwrap();
+                    let _ = tx.send((f1.frame_type, f2.frame_type));
+                });
+                local
+            });
+            (bound_addr, rx)
+        };
+
+        let ser_c = CString::new("FFI_TEST_DEV").unwrap();
+        let hp_c = CString::new(addr.to_string()).unwrap();
+        let conn_ptr = meld_connect_tcp_endpoint(eng, ser_c.as_ptr(), hp_c.as_ptr());
+        meld_string_free(conn_ptr);
+        assert_eq!(meld_debug_live_allocations(), after_create);
+
+        // Fire-and-forget meld_post_control_json MUST NOT increment LIVE_ALLOCATIONS!
+        let ack_c =
+            CString::new(r#"{"type":"frame_ack","display_id":0,"cumulative_bytes":524288}"#)
+                .unwrap();
+        assert_eq!(
+            meld_post_control_json(eng, ser_c.as_ptr(), ack_c.as_ptr()),
+            0
+        );
+        assert_eq!(meld_debug_live_allocations(), after_create);
+
+        assert_eq!(
+            meld_send_fast_input_timed(
+                eng,
+                ser_c.as_ptr(),
+                0,
+                0,
+                0,
+                1,
+                250.0,
+                500.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0,
+                0,
+                0,
+            ),
+            0
+        );
+        assert_eq!(meld_debug_live_allocations(), after_create);
+
+        let (ft1, ft2) = server_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            matches!(
+                (ft1, ft2),
+                (
+                    meld_protocol::FrameType::ControlJson,
+                    meld_protocol::FrameType::InputFast
+                ) | (
+                    meld_protocol::FrameType::InputFast,
+                    meld_protocol::FrameType::ControlJson
+                )
+            )
+        );
 
         meld_engine_destroy(eng);
         assert_eq!(meld_debug_live_allocations(), baseline);

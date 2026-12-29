@@ -194,18 +194,33 @@ public final class MeldNotificationService extends NotificationListenerService i
     }
 
     private static String extractOtp(String text) {
-        boolean hasKeyword = false;
+        int kwPos = -1;
         for (String kw : OTP_KEYWORDS) {
-            if (text.contains(kw)) {
-                hasKeyword = true;
-                break;
+            int idx = text.indexOf(kw);
+            if (idx >= 0 && (kwPos < 0 || idx < kwPos)) {
+                kwPos = idx;
             }
         }
-        if (!hasKeyword) return null;
+        if (kwPos < 0) return null;
         Matcher m = OTP_DIGITS.matcher(text);
-        if (m.find()) {
-            return m.group(1);
+        String best = null;
+        int bestScore = Integer.MIN_VALUE;
+        while (m.find()) {
+            String cand = m.group(1);
+            int score = 100 - Math.min(90, Math.abs(m.start() - kwPos));
+            if (cand.length() == 6) score += 25;
+            if (cand.length() == 4) {
+                try {
+                    int val = Integer.parseInt(cand);
+                    if (val >= 1990 && val <= 2039) score -= 60;
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                best = cand;
+            }
         }
-        return null;
+        return best;
     }
 }

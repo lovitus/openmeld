@@ -273,9 +273,9 @@ void CALLBACK OnCfFetchPlaceholders(
     if (!callbackInfo) return;
     auto* ctx = reinterpret_cast<CloudMountContext*>(callbackInfo->CallbackContext);
 
-    if (!ctx || !ctx->fetchDirCb) {
+    if (!ctx || !ctx->fetchDirCb || ctx->unmounting.load()) {
         CompleteTransferPlaceholders(
-            callbackInfo, 0, STATUS_UNSUCCESSFUL, CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE);
+            callbackInfo, 0, STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE, CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE);
         return;
     }
 
@@ -306,6 +306,9 @@ void CALLBACK OnCfFetchPlaceholders(
     std::wstringstream ss(tableBuf.data());
     std::wstring line;
     while (std::getline(ss, line, L'\n')) {
+        if (!line.empty() && line.back() == L'\r') {
+            line.pop_back();
+        }
         if (line.empty()) continue;
         size_t t1 = line.find(L'\t');
         if (t1 == std::wstring::npos) continue;
@@ -330,7 +333,7 @@ void CALLBACK OnCfFetchPlaceholders(
         e.name = std::move(name);
         e.isDir = (line.substr(t1 + 1, t2 - t1 - 1) == L"1");
         e.size = _wcstoui64(line.substr(t2 + 1, t3 - t2 - 1).c_str(), nullptr, 10);
-        e.modMs = _wcstoi64(line.substr(t3 + 1).c_str(), nullptr, 10);
+        e.modMs = (std::max)(int64_t(0), _wcstoi64(line.substr(t3 + 1).c_str(), nullptr, 10));
         e.identity = relDir.empty() ? e.name : (relDir + L"/" + e.name);
         parsed.push_back(std::move(e));
     }
@@ -353,10 +356,11 @@ void CALLBACK OnCfFetchPlaceholders(
         LARGE_INTEGER ft{};
         ft.QuadPart = ftTicks;
 
+        const std::wstring& idStr = (e.identity.size() * sizeof(wchar_t) <= 4000u) ? e.identity : e.name;
         CF_PLACEHOLDER_CREATE_INFO ci{};
         ci.RelativeFileName = e.name.c_str();
-        ci.FileIdentity = e.name.c_str();
-        ci.FileIdentityLength = static_cast<DWORD>(e.name.size() * sizeof(wchar_t));
+        ci.FileIdentity = idStr.c_str();
+        ci.FileIdentityLength = static_cast<DWORD>(idStr.size() * sizeof(wchar_t));
         ci.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
         ci.FsMetadata.BasicInfo.CreationTime = ft;
         ci.FsMetadata.BasicInfo.LastAccessTime = ft;
@@ -397,13 +401,63 @@ void CALLBACK OnCfFetchPlaceholders(
     }
 }
 
+void CompleteTransferDataFailure(
+    const CF_CALLBACK_INFO* callbackInfo,
+    LONGLONG offset,
+    LONGLONG length,
+    NTSTATUS status)
+{
+    CF_OPERATION_INFO opInfo{};
+    opInfo.StructSize = sizeof(opInfo);
+    opInfo.Type = CF_OPERATION_TYPE_TRANSFER_DATA;
+    opInfo.ConnectionKey = callbackInfo->ConnectionKey;
+    opInfo.TransferKey = callbackInfo->TransferKey;
+    opInfo.RequestKey = callbackInfo->RequestKey;
+
+    CF_OPERATION_PARAMETERS opParams{};
+    opParams.ParamSize = static_cast<ULONG>(
+        offsetof(CF_OPERATION_PARAMETERS, TransferData) + sizeof(opParams.TransferData));
+    opParams.TransferData.CompletionStatus = status;
+    opParams.TransferData.Buffer = nullptr;
+    opParams.TransferData.Offset.QuadPart = offset;
+    opParams.TransferData.Length.QuadPart = length;
+    CfExecute(&opInfo, &opParams);
+}
+
 void CALLBACK OnCfFetchData(
     const CF_CALLBACK_INFO* callbackInfo,
     const CF_CALLBACK_PARAMETERS* callbackParameters)
 {
     if (!callbackInfo || !callbackParameters) return;
     auto* ctx = reinterpret_cast<CloudMountContext*>(callbackInfo->CallbackContext);
-    if (!ctx || !ctx->fetchDataCb || ctx->unmounting.load()) return;
+    LONGLONG rawReqOffset = callbackParameters->FetchData.RequiredFileOffset.QuadPart;
+    LONGLONG rawReqLen = callbackParameters->FetchData.RequiredLength.QuadPart;
+    if (!ctx || !ctx->fetchDataCb || ctx->unmounting.load()) {
+        CompleteTransferDataFailure(
+            callbackInfo, rawReqOffset, rawReqLen, STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE);
+        return;
+    }
+
+    // Complete 0-byte placeholder reads immediately so Explorer never stalls on empty files!
+    if (rawReqLen <= 0) {
+        uint8_t dummy = 0;
+        CF_OPERATION_INFO opInfo{};
+        opInfo.StructSize = sizeof(opInfo);
+        opInfo.Type = CF_OPERATION_TYPE_TRANSFER_DATA;
+        opInfo.ConnectionKey = callbackInfo->ConnectionKey;
+        opInfo.TransferKey = callbackInfo->TransferKey;
+        opInfo.RequestKey = callbackInfo->RequestKey;
+
+        CF_OPERATION_PARAMETERS opParams{};
+        opParams.ParamSize = static_cast<ULONG>(
+            offsetof(CF_OPERATION_PARAMETERS, TransferData) + sizeof(opParams.TransferData));
+        opParams.TransferData.CompletionStatus = STATUS_SUCCESS;
+        opParams.TransferData.Buffer = &dummy;
+        opParams.TransferData.Offset.QuadPart = rawReqOffset;
+        opParams.TransferData.Length.QuadPart = 0;
+        CfExecute(&opInfo, &opParams);
+        return;
+    }
 
     LONGLONG transferKeyId = callbackInfo->TransferKey.QuadPart;
     auto cancelToken = std::make_shared<ActiveFetchCancelToken>();
@@ -657,7 +711,7 @@ OM_API void* om_cf_mount_device_v2(
     CF_SYNC_REGISTRATION reg{};
     reg.StructSize = sizeof(reg);
     reg.ProviderName = L"OpenMeld";
-    reg.ProviderVersion = L"0.2.0";
+    reg.ProviderVersion = L"0.5.0";
     reg.SyncRootIdentity = device_id;
     reg.SyncRootIdentityLength = static_cast<DWORD>((wcslen(device_id) + 1) * sizeof(wchar_t));
     reg.ProviderId = kOpenMeldProviderId;
@@ -701,7 +755,8 @@ OM_API int om_cf_create_placeholder(
 {
     if (!local_dir_path || !relative_name) return -1;
 
-    LONGLONG ftTicks = (modified_unix_ms * 10000LL) + 116444736000000000LL;
+    int64_t safeModMs = (std::max)(int64_t(0), modified_unix_ms);
+    LONGLONG ftTicks = (safeModMs * 10000LL) + 116444736000000000LL;
     LARGE_INTEGER ft{};
     ft.QuadPart = ftTicks;
 

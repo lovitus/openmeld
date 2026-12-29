@@ -63,6 +63,7 @@ public final class MeldWidgetController {
         WidgetSlotLayout container;
         AppWidgetHostView hostView;
         volatile boolean dirty = true;
+        long lastCaptureUptimeMs = 0L;
 
         WidgetSlot(int widgetId, int widthPx, int heightPx, int widthDp, int heightDp) {
             this.widgetId = widgetId;
@@ -109,8 +110,14 @@ public final class MeldWidgetController {
     private int currentAtlasH = 0;
 
     private final ViewTreeObserver.OnPreDrawListener preDrawListener = () -> {
+        long now = SystemClock.uptimeMillis();
         for (WidgetSlot slot : slots.values()) {
-            if (slot.dirty && slot.container != null && slot.container.getWidth() > 0 && slot.container.getHeight() > 0) {
+            if (slot.dirty
+                    && slot.container != null
+                    && slot.container.getWidth() > 0
+                    && slot.container.getHeight() > 0
+                    && (now - slot.lastCaptureUptimeMs >= 100L)) {
+                slot.lastCaptureUptimeMs = now;
                 captureDirtySlot(slot);
             }
         }

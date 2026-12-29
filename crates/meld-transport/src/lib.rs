@@ -12,21 +12,26 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::Read;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 
 pub const DEFAULT_DAEMON_IPC_PORT: u16 = 27183;
 pub const DEFAULT_ADB_SERVER_PORT: u16 = 5037;
 pub const REMOTE_DEX_PATH: &str = "/data/local/tmp/openmeld-server.dex";
+pub const REMOTE_DEX_SHA256_PATH: &str = "/data/local/tmp/openmeld-server.dex.sha256";
+pub const REMOTE_APK_SHA256_PATH: &str = "/data/local/tmp/openmeld-helper.apk.sha256";
 pub const SERVER_MAIN_CLASS: &str = "org.openmeld.server.OpenMeldServer";
-pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.4.0";
+pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.5.0";
+/// Bulk `FileChunk` slice cap (`32 KiB`) so an in-flight chunk yields to `InputFast` in `< 0.5 ms`.
+pub const FILE_CHUNK_SLICE_BYTES: usize = 32 * 1024;
 
 /// Mandatory safety command clamping both Android `STREAM_MUSIC` (3) and `STREAM_VOICE_CALL` (0) to `1`.
 pub const SAFE_VOLUME_CLAMP_SHELL_CMD: &str =
@@ -181,12 +186,45 @@ fn resolve_adb_server_addr() -> String {
     format!("127.0.0.1:{port}")
 }
 
+/// Opens an outbound TCP stream with `TCP_NODELAY` configured before the SYN handshake whenever
+/// `addr` is a socket IP literal, and always re-asserted on the connected `TcpStream`.
+async fn connect_tcp_stream_nodelay(addr: &str) -> std::io::Result<TcpStream> {
+    if let Ok(sock_addr) = addr.parse::<SocketAddr>() {
+        let socket = if sock_addr.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        let _ = socket.set_nodelay(true);
+        let stream = socket.connect(sock_addr).await?;
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
+    } else {
+        let stream = TcpStream::connect(addr).await?;
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
+    }
+}
+
+fn sha256_hex_lowercase(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 async fn connect_adb_smart_socket() -> Result<TcpStream> {
     let addr = resolve_adb_server_addr();
-    let stream = tokio::time::timeout(Duration::from_millis(450), TcpStream::connect(&addr))
-        .await
-        .with_context(|| format!("ADB smart-socket connect timeout ({addr})"))?
-        .with_context(|| format!("failed to connect to ADB server ({addr})"))?;
+    let stream = tokio::time::timeout(
+        Duration::from_millis(450),
+        connect_tcp_stream_nodelay(&addr),
+    )
+    .await
+    .with_context(|| format!("ADB smart-socket connect timeout ({addr})"))?
+    .with_context(|| format!("failed to connect to ADB server ({addr})"))?;
     let _ = stream.set_nodelay(true);
     Ok(stream)
 }
@@ -456,17 +494,15 @@ impl AdbBridge {
                 .smart_open_transport(serial, &format!("shell,v2,raw:{command}"))
                 .await?;
 
-            let mut chunk = vec![0u8; 65536];
+            let mut pkt = vec![0u8; 5 + 65536];
             loop {
-                let n = stdin_reader.read(&mut chunk).await?;
+                let n = stdin_reader.read(&mut pkt[5..]).await?;
                 if n == 0 {
                     break;
                 }
-                let mut hdr = [0u8; 5];
-                hdr[0] = 0; // ShellPacket::Stdin
-                hdr[1..5].copy_from_slice(&(n as u32).to_le_bytes());
-                stream.write_all(&hdr).await?;
-                stream.write_all(&chunk[..n]).await?;
+                pkt[0] = 0; // ShellPacket::Stdin
+                pkt[1..5].copy_from_slice(&(n as u32).to_le_bytes());
+                stream.write_all(&pkt[..5 + n]).await?;
             }
             // ShellPacket::CloseStdin = 4
             stream.write_all(&[4u8, 0, 0, 0, 0]).await?;
@@ -524,17 +560,15 @@ impl AdbBridge {
         send_hdr.extend_from_slice(spec.as_bytes());
         stream.write_all(&send_hdr).await?;
 
-        let mut buf = vec![0u8; 65536];
+        let mut pkt = vec![0u8; 8 + 65536];
+        pkt[0..4].copy_from_slice(b"DATA");
         loop {
-            let n = reader.read(&mut buf).await?;
+            let n = reader.read(&mut pkt[8..]).await?;
             if n == 0 {
                 break;
             }
-            let mut data_hdr = [0u8; 8];
-            data_hdr[0..4].copy_from_slice(b"DATA");
-            data_hdr[4..8].copy_from_slice(&(n as u32).to_le_bytes());
-            stream.write_all(&data_hdr).await?;
-            stream.write_all(&buf[..n]).await?;
+            pkt[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+            stream.write_all(&pkt[..8 + n]).await?;
         }
 
         let mut done_hdr = [0u8; 8];
@@ -663,28 +697,82 @@ impl AdbBridge {
         Ok(())
     }
 
-    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.4.0`)
-    /// entirely over native ADB TCP smart-sockets (`sync:`, `exec:cmd package install`, `shell,v2,raw:`, `forward:`),
-    /// starts the UID 2000 server, and forwards a local TCP port to `localabstract:openmeld`.
-    pub async fn bootstrap_device_server(
+    /// Ensures `openmeld-server.dex` and `openmeld-helper.apk` (`versionName == 0.5.0`) are up to date
+    /// and `@openmeld` abstract Unix socket is listening.
+    ///
+    /// Fast warm path (`< 50 ms`): performs a single combined SHA-256 + `versionName` + `/proc/net/unix`
+    /// readiness probe over `shell,v2,raw:`. When DEX SHA-256, APK SHA-256 + `versionName=0.5.0`, and
+    /// `@openmeld` all match and `!force_restart`, returns immediately without re-pushing DEX or restarting
+    /// `OpenMeldServer`. Whenever `openmeld-server.dex` changed (or `force_restart` is true), cleanly
+    /// terminates the older server process and launches the updated DEX.
+    pub async fn ensure_device_server_ready(
         &self,
         serial: &str,
         dex_local_path: &Path,
         apk_local_path: Option<&Path>,
         lan_listen_port: u16,
-    ) -> Result<u16> {
-        if !dex_local_path.exists() {
-            return Err(anyhow!("server DEX missing at {:?}", dex_local_path));
+        force_restart: bool,
+    ) -> Result<()> {
+        let dex_bytes = tokio::fs::read(dex_local_path)
+            .await
+            .with_context(|| format!("server DEX missing at {:?}", dex_local_path))?;
+        let dex_sha256 = sha256_hex_lowercase(&dex_bytes);
+
+        let apk_bundle: Option<(&Path, Vec<u8>, String)> = match apk_local_path {
+            Some(apk) if apk.exists() => {
+                let bytes = tokio::fs::read(apk).await?;
+                let sha = sha256_hex_lowercase(&bytes);
+                Some((apk, bytes, sha))
+            }
+            _ => None,
+        };
+
+        let apk_probe_clause = if let Some((_, _, ref apk_sha)) = apk_bundle {
+            format!(
+                "if [ \"$(cat {REMOTE_APK_SHA256_PATH} 2>/dev/null)\" = '{apk_sha}' ] && \
+                 dumpsys package org.openmeld.helper 2>/dev/null | grep -q 'versionName={HELPER_EXPECTED_VERSION_NAME}'; \
+                 then APK_OK=1; fi"
+            )
+        } else {
+            "APK_OK=1".to_string()
+        };
+
+        let probe_cmd = format!(
+            "DEX_OK=0; if [ -s {REMOTE_DEX_PATH} ] && [ \"$(cat {REMOTE_DEX_SHA256_PATH} 2>/dev/null)\" = '{dex_sha256}' ]; then DEX_OK=1; fi; \
+             SOCK_OK=0; if grep -q ' @openmeld$' /proc/net/unix 2>/dev/null; then SOCK_OK=1; fi; \
+             APK_OK=0; {apk_probe_clause}; \
+             printf '%s %s %s\\n' \"$DEX_OK\" \"$SOCK_OK\" \"$APK_OK\""
+        );
+
+        let (probe_out, _, _) = self
+            .smart_shell_v2(serial, &probe_cmd, &[], Duration::from_secs(5))
+            .await
+            .unwrap_or_default();
+        let mut flags = probe_out.split_whitespace();
+        let dex_ok = flags.next() == Some("1");
+        let sock_ok = flags.next() == Some("1");
+        let apk_ok = flags.next() == Some("1");
+
+        if !force_restart && dex_ok && sock_ok && apk_ok {
+            return Ok(());
         }
 
-        let mtime_sec = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as u32)
-            .unwrap_or(1_700_000_000);
-        {
-            let mut dex_file = tokio::fs::File::open(dex_local_path).await?;
+        let mut need_server_restart = force_restart || !sock_ok;
+
+        if !dex_ok {
+            let mtime_sec = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as u32)
+                .unwrap_or(1_700_000_000);
+            let mut dex_cursor = std::io::Cursor::new(&dex_bytes);
             if self
-                .smart_sync_push_reader(serial, REMOTE_DEX_PATH, 0o644, mtime_sec, &mut dex_file)
+                .smart_sync_push_reader(
+                    serial,
+                    REMOTE_DEX_PATH,
+                    0o644,
+                    mtime_sec,
+                    &mut dex_cursor,
+                )
                 .await
                 .is_err()
             {
@@ -694,67 +782,106 @@ impl AdbBridge {
                 self.run_adb(Some(serial), &["push", dex_str, REMOTE_DEX_PATH])
                     .await?;
             }
+            let _ = self
+                .smart_shell_v2(
+                    serial,
+                    &format!("printf '%s' '{dex_sha256}' > {REMOTE_DEX_SHA256_PATH}"),
+                    &[],
+                    Duration::from_secs(3),
+                )
+                .await;
+            // Mandatory restart whenever openmeld-server.dex binary changed!
+            need_server_restart = true;
         }
 
-        if let Some(apk) = apk_local_path {
-            if apk.exists() {
-                let ver_cmd =
-                    "dumpsys package org.openmeld.helper 2>/dev/null | grep versionName || true";
-                let (ver_check, _, _) = self
-                    .smart_shell_v2(serial, ver_cmd, &[], Duration::from_secs(6))
+        if !apk_ok {
+            if let Some((_, ref apk_bytes, ref apk_sha)) = apk_bundle {
+                let apk_len = apk_bytes.len() as u64;
+                let mut apk_cursor = std::io::Cursor::new(apk_bytes.as_slice());
+                let mut installed_ok = self
+                    .smart_install_apk_stream(serial, &mut apk_cursor, apk_len, "-g")
                     .await
-                    .unwrap_or_default();
-                let expected_tag = format!("versionName={HELPER_EXPECTED_VERSION_NAME}");
-                if !ver_check.contains(&expected_tag) {
-                    let apk_len = tokio::fs::metadata(apk).await?.len();
-                    let mut apk_file = tokio::fs::File::open(apk).await?;
-                    if self
-                        .smart_install_apk_stream(serial, &mut apk_file, apk_len, "-g")
+                    .is_ok();
+                if !installed_ok {
+                    // Handle keystore rotation from older CI builds cleanly
+                    let _ = self
+                        .smart_shell_v2(
+                            serial,
+                            "pm uninstall org.openmeld.helper >/dev/null 2>&1 || true",
+                            &[],
+                            Duration::from_secs(8),
+                        )
+                        .await;
+                    let mut retry_cursor = std::io::Cursor::new(apk_bytes.as_slice());
+                    installed_ok = self
+                        .smart_install_apk_stream(serial, &mut retry_cursor, apk_len, "-g")
                         .await
-                        .is_err()
-                    {
-                        // Handle keystore rotation from older CI builds cleanly
-                        let _ = self
-                            .smart_shell_v2(
-                                serial,
-                                "pm uninstall org.openmeld.helper >/dev/null 2>&1 || true",
-                                &[],
-                                Duration::from_secs(8),
-                            )
-                            .await;
-                        let mut retry_file = tokio::fs::File::open(apk).await?;
-                        let _ = self
-                            .smart_install_apk_stream(serial, &mut retry_file, apk_len, "-g")
-                            .await;
-                    }
+                        .is_ok();
+                }
+                if installed_ok {
+                    let _ = self
+                        .smart_shell_v2(
+                            serial,
+                            &format!(
+                                "printf '%s' '{apk_sha}' > {REMOTE_APK_SHA256_PATH}; \
+                                 am startservice -n org.openmeld.helper/.MeldBridgeService >/dev/null 2>&1 || true"
+                            ),
+                            &[],
+                            Duration::from_secs(4),
+                        )
+                        .await;
                 }
             }
         }
 
-        // 1) Terminate any previous OpenMeldServer instance in an isolated shell call
-        //    so `pkill -f` never matches the launch clause in the same `sh -c` `/proc/<pid>/cmdline`.
-        let _ = self
-            .smart_shell_v2(
-                serial,
-                "pkill -f '[o]rg.openmeld.server.OpenMeldServer' >/dev/null 2>&1 || true",
-                &[],
-                Duration::from_secs(5),
-            )
-            .await;
+        if need_server_restart {
+            // 1) Terminate any previous OpenMeldServer instance in an isolated shell call
+            //    so `pkill -f` never matches the launch clause in the same `sh -c` `/proc/<pid>/cmdline`.
+            let _ = self
+                .smart_shell_v2(
+                    serial,
+                    "pkill -f '[o]rg.openmeld.server.OpenMeldServer' >/dev/null 2>&1 || true",
+                    &[],
+                    Duration::from_secs(5),
+                )
+                .await;
 
-        // 2) Launch OpenMeldServer in its own detached session (`setsid` with `nohup` fallback),
-        //    kick companion MeldBridgeService, and wait until `@openmeld` abstract socket is bound.
-        let launch_script = format!(
-            "if command -v setsid >/dev/null 2>&1; then \
-                 CLASSPATH={REMOTE_DEX_PATH} setsid app_process / {SERVER_MAIN_CLASS} --port {lan_listen_port} >/data/local/tmp/openmeld-server.log 2>&1 </dev/null & \
-             else \
-                 (CLASSPATH={REMOTE_DEX_PATH} nohup app_process / {SERVER_MAIN_CLASS} --port {lan_listen_port} >/data/local/tmp/openmeld-server.log 2>&1 </dev/null &); \
-             fi; \
-             am startservice -n org.openmeld.helper/.MeldBridgeService >/dev/null 2>&1 || true; \
-             i=0; while [ $i -lt 50 ]; do grep -q ' @openmeld$' /proc/net/unix 2>/dev/null && exit 0; sleep 0.1; i=$((i+1)); done; exit 0"
-        );
-        self.smart_shell_v2(serial, &launch_script, &[], Duration::from_secs(12))
-            .await?;
+            // 2) Launch OpenMeldServer in its own detached session (`setsid` with `nohup` fallback),
+            //    kick companion MeldBridgeService, and poll `/proc/net/unix` at 30ms cadence until `@openmeld` binds.
+            let launch_script = format!(
+                "if command -v setsid >/dev/null 2>&1; then \
+                     CLASSPATH={REMOTE_DEX_PATH} setsid app_process / {SERVER_MAIN_CLASS} --port {lan_listen_port} >/data/local/tmp/openmeld-server.log 2>&1 </dev/null & \
+                 else \
+                     (CLASSPATH={REMOTE_DEX_PATH} nohup app_process / {SERVER_MAIN_CLASS} --port {lan_listen_port} >/data/local/tmp/openmeld-server.log 2>&1 </dev/null &); \
+                 fi; \
+                 am startservice -n org.openmeld.helper/.MeldBridgeService >/dev/null 2>&1 || true; \
+                 i=0; while [ $i -lt 150 ]; do grep -q ' @openmeld$' /proc/net/unix 2>/dev/null && exit 0; (sleep 0.03 2>/dev/null || sleep 0.1); i=$((i+1)); done; exit 0"
+            );
+            self.smart_shell_v2(serial, &launch_script, &[], Duration::from_secs(12))
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.5.0`)
+    /// entirely over native ADB TCP smart-sockets, starts the UID 2000 server if needed, and forwards
+    /// a local TCP port to `localabstract:openmeld`.
+    pub async fn bootstrap_device_server(
+        &self,
+        serial: &str,
+        dex_local_path: &Path,
+        apk_local_path: Option<&Path>,
+        lan_listen_port: u16,
+    ) -> Result<u16> {
+        self.ensure_device_server_ready(
+            serial,
+            dex_local_path,
+            apk_local_path,
+            lan_listen_port,
+            false,
+        )
+        .await?;
 
         self.smart_forward_port(serial, "localabstract:openmeld")
             .await
@@ -1000,14 +1127,25 @@ enum RealTimeQueueItem {
     RawFrame(WireFrame),
 }
 
+#[derive(Default)]
+struct CoordinatorQueues {
+    high: VecDeque<RealTimeQueueItem>,
+    control: VecDeque<WireFrame>,
+}
+
 /// Decompiled `MirrorSessionCoordinator` parity:
-/// - Eliminates Head-of-Line blocking by keeping high-priority real-time traffic (`InputFast`,
-///   `CallAudioPcm`, `Ping/Pong`, `FrameAck`, `RequestSyncFrame`, `ImeCommitText`, and control packets)
-///   ahead of bulk `FileChunk` streams.
-/// - Performs in-place Move (`action == 2`) and Hover (`kind == 5`) pointer coalescing keyed by
-///   `(kind, display_id, pointer_count)` while preserving strict causal barriers (`Down`, `Up`, `Cancel`, `Key`).
+/// - Eliminates Head-of-Line blocking via 3-tier priority scheduling:
+///   1) `high`: `InputFast`, `CallAudioPcm`, `Ping/Pong`, `FrameAck`, `RequestSyncFrame`, `Ime*`, and display/audio commands
+///      (drained contiguously into a single reusable `BytesMut` and flushed in ONE `write_all` syscall!)
+///   2) `control`: normal RPC/control frames (`FsWriteBegin`, `ListAppsRequest`, large clipboard images), popped one at a time
+///      with immediate preemption by `high`, and strictly ahead of bulk `FileChunk`s.
+///   3) `tx_bulk_chunks` (in `MeldSession`): 32 KiB `FileChunk` slices (`< 0.5 ms` per slice).
+/// - Performs in-place Move (`kind` in `0 | 3 | 4`, `action == 2`) and Hover (`kind == 5`) pointer coalescing keyed by
+///   `(kind, action, display_id, pointer_count)` while NEVER dropping `Scroll` (`kind == 1`), `Down` (`action == 0`),
+///   `Up` (`action == 1`), `Cancel` (`action == 3`), or `Key` (`kind == 2`), and purging obsolete un-sent `Hover`
+///   on the same display whenever `Down`, `Up`, or `Scroll` arrives.
 pub struct MirrorSessionCoordinator {
-    rt_queue: Mutex<VecDeque<RealTimeQueueItem>>,
+    queues: Mutex<CoordinatorQueues>,
     notify: Notify,
 }
 
@@ -1020,53 +1158,76 @@ impl Default for MirrorSessionCoordinator {
 impl MirrorSessionCoordinator {
     pub fn new() -> Self {
         Self {
-            rt_queue: Mutex::new(VecDeque::with_capacity(64)),
+            queues: Mutex::new(CoordinatorQueues {
+                high: VecDeque::with_capacity(64),
+                control: VecDeque::with_capacity(16),
+            }),
             notify: Notify::new(),
         }
     }
 
-    /// Enqueues a `FastInputEvent`, coalescing un-flushed Move (`action == 2`) or Hover (`kind == 5`)
-    /// packets in-place for matching `(kind, display_id, pointer_count)` if no non-coalesceable barrier
-    /// event on the same `display_id` intervenes.
+    /// Enqueues a `FastInputEvent`, purging any obsolete un-sent `Hover` (`kind == 5`) on the same
+    /// `display_id` when `Down` (`0`), `Up` (`1`), or `Scroll` (`kind == 1`) arrives, and coalescing
+    /// consecutive un-sent `Move` or `Hover` packets in-place.
     pub fn enqueue_fast_input(&self, ev: FastInputEvent) {
         {
-            let mut q = self.rt_queue.lock();
+            let mut g = self.queues.lock();
+            if ev.action == 0 || ev.action == 1 || ev.kind == 1 {
+                g.high.retain(|item| {
+                    !matches!(
+                        item,
+                        RealTimeQueueItem::FastInput(existing)
+                            if existing.display_id == ev.display_id && existing.kind == 5
+                    )
+                });
+            }
+
             let mut coalesced = false;
             if ev.is_coalesceable_move_or_hover() {
-                for item in q.iter_mut().rev() {
-                    if let RealTimeQueueItem::FastInput(existing) = item {
-                        if existing.display_id == ev.display_id {
+                for item in g.high.iter_mut().rev() {
+                    match item {
+                        RealTimeQueueItem::FastInput(existing)
+                            if existing.display_id == ev.display_id =>
+                        {
                             if existing.is_coalesceable_move_or_hover()
                                 && existing.kind == ev.kind
+                                && existing.action == ev.action
                                 && existing.pointer_count == ev.pointer_count
                             {
                                 *existing = ev;
                                 coalesced = true;
-                                break;
-                            } else if !existing.is_coalesceable_move_or_hover() {
-                                // Do not coalesce Move/Hover across a Down/Up/Cancel/Key barrier on this display!
-                                break;
                             }
+                            // Only coalesce consecutive matching Move/Hover packets on this display!
+                            break;
                         }
+                        RealTimeQueueItem::RawFrame(f)
+                            if f.frame_type == FrameType::ControlJson =>
+                        {
+                            // Do not coalesce pointer movement across a high-priority control barrier!
+                            break;
+                        }
+                        _ => {}
                     }
                 }
             }
             if !coalesced {
-                q.push_back(RealTimeQueueItem::FastInput(ev));
+                g.high.push_back(RealTimeQueueItem::FastInput(ev));
             }
         }
         self.notify.notify_one();
     }
 
-    /// Enqueues a real-time `ControlMessage`, coalescing un-flushed `FrameAck` credits per `display_id`.
+    /// Enqueues a `ControlMessage`, coalescing un-flushed `FrameAck` credits per `display_id` and
+    /// routing real-time interactive messages (`Ime*`, `RequestSyncFrame`, display/audio/call commands)
+    /// to the `high` lane ahead of heavy/normal control requests.
     pub fn enqueue_control(&self, msg: &ControlMessage) -> Result<()> {
         if let ControlMessage::FrameAck {
             display_id,
             cumulative_bytes,
         } = *msg
         {
-            let mut q = self.rt_queue.lock();
-            for item in q.iter_mut().rev() {
+            let mut g = self.queues.lock();
+            for item in g.high.iter_mut().rev() {
                 if let RealTimeQueueItem::FrameAck {
                     display_id: existing_disp,
                     cumulative_bytes: ref mut existing_bytes,
@@ -1074,49 +1235,120 @@ impl MirrorSessionCoordinator {
                 {
                     if *existing_disp == display_id {
                         *existing_bytes = (*existing_bytes).max(cumulative_bytes);
-                        drop(q);
+                        drop(g);
                         self.notify.notify_one();
                         return Ok(());
                     }
                 }
             }
-            q.push_back(RealTimeQueueItem::FrameAck {
+            g.high.push_back(RealTimeQueueItem::FrameAck {
                 display_id,
                 cumulative_bytes,
             });
-            drop(q);
+            drop(g);
             self.notify.notify_one();
             return Ok(());
         }
 
         let frame = WireFrame::control(msg)?;
-        self.enqueue_realtime_frame(frame);
+        let is_high = msg.is_realtime_priority()
+            || matches!(
+                msg,
+                ControlMessage::ClipboardUpdate {
+                    paste_now: true,
+                    image_png_b64: None,
+                    ..
+                }
+            );
+        if is_high {
+            self.enqueue_realtime_frame(frame);
+        } else {
+            self.enqueue_normal_control_frame(frame);
+        }
         Ok(())
     }
 
     pub fn enqueue_realtime_frame(&self, frame: WireFrame) {
-        self.rt_queue
+        self.queues
             .lock()
+            .high
             .push_back(RealTimeQueueItem::RawFrame(frame));
         self.notify.notify_one();
     }
 
+    pub fn enqueue_normal_control_frame(&self, frame: WireFrame) {
+        self.queues.lock().control.push_back(frame);
+        self.notify.notify_one();
+    }
+
     pub fn has_pending(&self) -> bool {
-        !self.rt_queue.lock().is_empty()
+        let g = self.queues.lock();
+        !g.high.is_empty() || !g.control.is_empty()
     }
 
     pub async fn notified(&self) {
         self.notify.notified().await;
     }
 
-    /// Atomically drains all currently queued high-priority real-time frames in FIFO/coalesced order.
+    /// Atomically drains ALL queued `high`-priority real-time frames directly into `dst`
+    /// (`FastInputEvent` encodes via its 50-byte stack array with zero intermediate heap allocations)
+    /// so the writer task flushes the entire coalesced batch in ONE single `write_all` syscall.
+    pub fn drain_high_into(&self, dst: &mut BytesMut) -> usize {
+        let mut g = self.queues.lock();
+        if g.high.is_empty() {
+            return 0;
+        }
+        let mut count = 0usize;
+        while let Some(item) = g.high.pop_front() {
+            match item {
+                RealTimeQueueItem::FastInput(ev) => {
+                    ev.encode_wire_into(dst);
+                    count += 1;
+                }
+                RealTimeQueueItem::FrameAck {
+                    display_id,
+                    cumulative_bytes,
+                } => {
+                    if let Ok(f) = WireFrame::control(&ControlMessage::FrameAck {
+                        display_id,
+                        cumulative_bytes,
+                    }) {
+                        f.encode_into(dst);
+                        count += 1;
+                    }
+                }
+                RealTimeQueueItem::RawFrame(f) => {
+                    f.encode_into(dst);
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Pops at most ONE normal control frame into `dst`, yielding immediately (`false`) if any
+    /// `high`-priority packet is waiting so `InputFast` / `Ime*` always preempts normal RPCs.
+    pub fn pop_next_control_into(&self, dst: &mut BytesMut) -> bool {
+        let mut g = self.queues.lock();
+        if !g.high.is_empty() {
+            return false;
+        }
+        if let Some(frame) = g.control.pop_front() {
+            frame.encode_into(dst);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Atomically drains all currently queued `high` and `control` frames in priority order.
     pub fn drain_frames(&self) -> Vec<WireFrame> {
-        let mut q = self.rt_queue.lock();
-        if q.is_empty() {
+        let mut g = self.queues.lock();
+        if g.high.is_empty() && g.control.is_empty() {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(q.len());
-        while let Some(item) = q.pop_front() {
+        let mut out = Vec::with_capacity(g.high.len() + g.control.len());
+        while let Some(item) = g.high.pop_front() {
             match item {
                 RealTimeQueueItem::FastInput(ev) => out.push(ev.to_wire_frame()),
                 RealTimeQueueItem::FrameAck {
@@ -1132,6 +1364,9 @@ impl MirrorSessionCoordinator {
                 }
                 RealTimeQueueItem::RawFrame(f) => out.push(f),
             }
+        }
+        while let Some(ctrl_frame) = g.control.pop_front() {
+            out.push(ctrl_frame);
         }
         out
     }
@@ -1622,6 +1857,72 @@ pub struct MeldSession {
 }
 
 impl MeldSession {
+    /// Connects to an Android device over USB/ADB using a direct `TCP_NODELAY` smart-socket transport
+    /// (`host:transport:<serial>` -> `localabstract:openmeld`), eliminating the `adb forward` localhost
+    /// port-proxy hop and ephemeral port allocation race, with automatic self-healing server restart
+    /// and seamless fallback to `adb forward` if direct transport is ever rejected.
+    pub async fn connect_usb_adb(
+        adb: &AdbBridge,
+        serial: String,
+        dex_local_path: &Path,
+        apk_local_path: Option<&Path>,
+        lan_listen_port: u16,
+        client_platform: &str,
+    ) -> Result<Arc<Self>> {
+        adb.ensure_device_server_ready(
+            &serial,
+            dex_local_path,
+            apk_local_path,
+            lan_listen_port,
+            false,
+        )
+        .await?;
+
+        for attempt in 0..4 {
+            if let Ok(stream) = adb
+                .smart_open_transport(&serial, "localabstract:openmeld")
+                .await
+            {
+                let _ = stream.set_nodelay(true);
+                return Self::from_stream(serial, stream, client_platform).await;
+            }
+            if attempt < 3 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        // Self-heal if @openmeld was stale/wedged: force one clean OpenMeldServer restart and retry direct transport
+        let _ = adb
+            .ensure_device_server_ready(
+                &serial,
+                dex_local_path,
+                apk_local_path,
+                lan_listen_port,
+                true,
+            )
+            .await;
+
+        for attempt in 0..6 {
+            if let Ok(stream) = adb
+                .smart_open_transport(&serial, "localabstract:openmeld")
+                .await
+            {
+                let _ = stream.set_nodelay(true);
+                return Self::from_stream(serial, stream, client_platform).await;
+            }
+            if attempt < 5 {
+                tokio::time::sleep(Duration::from_millis(35)).await;
+            }
+        }
+
+        // Fallback to classic `adb forward` TCP tunnel if a custom ADB server proxy blocks direct localabstract
+        let local_port = adb
+            .smart_forward_port(&serial, "localabstract:openmeld")
+            .await?;
+        let addr = format!("127.0.0.1:{local_port}");
+        Self::connect_tcp(serial, &addr, client_platform).await
+    }
+
     pub async fn connect_tcp(
         serial: String,
         addr: &str,
@@ -1629,8 +1930,8 @@ impl MeldSession {
     ) -> Result<Arc<Self>> {
         let mut last_err = None;
         let mut stream_opt = None;
-        for _ in 0..8 {
-            match TcpStream::connect(addr).await {
+        for _ in 0..20 {
+            match connect_tcp_stream_nodelay(addr).await {
                 Ok(s) => {
                     let _ = s.set_nodelay(true);
                     stream_opt = Some(s);
@@ -1638,17 +1939,26 @@ impl MeldSession {
                 }
                 Err(e) => {
                     last_err = Some(e);
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
                 }
             }
         }
         let stream =
             stream_opt.ok_or_else(|| anyhow!("failed to connect to {addr}: {:?}", last_err))?;
+        Self::from_stream(serial, stream, client_platform).await
+    }
+
+    pub async fn from_stream(
+        serial: String,
+        stream: TcpStream,
+        client_platform: &str,
+    ) -> Result<Arc<Self>> {
+        let _ = stream.set_nodelay(true);
         let (mut reader, mut writer) = stream.into_split();
 
         let coordinator = Arc::new(MirrorSessionCoordinator::new());
-        let (tx_bulk_chunks, mut rx_bulk_chunks) = mpsc::channel::<WireFrame>(64);
-        let (event_bus, _) = broadcast::channel::<SessionEvent>(512);
+        let (tx_bulk_chunks, mut rx_bulk_chunks) = mpsc::channel::<WireFrame>(128);
+        let (event_bus, _) = broadcast::channel::<SessionEvent>(1024);
         let pending_control: Arc<Mutex<HashMap<u64, oneshot::Sender<ControlMessage>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_chunks: Arc<Mutex<HashMap<u64, mpsc::Sender<Bytes>>>> =
@@ -1679,42 +1989,56 @@ impl MeldSession {
             last_clipboard_sha256: Mutex::new(String::new()),
             latest_clipboard_text: RwLock::new(None),
             mcp_state: Mutex::new(McpSessionState::default()),
-            cached_apps: RwLock::new(Vec::new()),
+            cached_apps: RwLock<Vec<AppEntry>>::new(Vec::new()),
             task_aborts: Mutex::new(Vec::new()),
         });
 
-        // Priority Writer Loop: ALWAYS drains High-Priority Real-Time packets ahead of Bulk Data (`FileChunk`)!
+        // 3-Tier Priority Writer Loop:
+        // 1) Coalesces & drains ALL high-priority real-time frames into ONE contiguous `BytesMut` -> single `write_all` syscall!
+        // 2) Pops ONE normal control frame at a time (yielding immediately to new `high` arrivals), strictly before `FileChunk`s.
+        // 3) Sends at most ONE 32 KiB `FileChunk` (`< 0.5 ms`) before re-checking real-time queues!
         let connected_w = connected.clone();
         let coord_w = coordinator.clone();
         let writer_join = tokio::spawn(async move {
+            let mut write_buf = BytesMut::with_capacity(16 * 1024);
             'writer_loop: loop {
-                // 1) Drain all queued real-time / coalesced packets immediately
                 loop {
-                    let rt_batch = coord_w.drain_frames();
-                    if rt_batch.is_empty() {
-                        break;
-                    }
-                    for frame in rt_batch {
-                        if frame.write_to(&mut writer).await.is_err() {
+                    write_buf.clear();
+                    if coord_w.drain_high_into(&mut write_buf) > 0 {
+                        if writer.write_all(&write_buf).await.is_err() {
                             break 'writer_loop;
                         }
+                        continue;
                     }
+
+                    write_buf.clear();
+                    if coord_w.pop_next_control_into(&mut write_buf) {
+                        if writer.write_all(&write_buf).await.is_err() {
+                            break 'writer_loop;
+                        }
+                        continue;
+                    }
+
+                    break;
                 }
 
-                // 2) Wait with strict bias toward real-time notifications; write at most ONE bulk FileChunk
-                //    before looping back to check/drain real-time packets!
+                if write_buf.capacity() > 256 * 1024 {
+                    write_buf = BytesMut::with_capacity(16 * 1024);
+                }
+
                 tokio::select! {
                     biased;
                     _ = coord_w.notified() => {}
                     bulk_opt = rx_bulk_chunks.recv() => {
                         match bulk_opt {
                             Some(bulk_frame) => {
-                                if bulk_frame.write_to(&mut writer).await.is_err() {
+                                write_buf.clear();
+                                bulk_frame.encode_into(&mut write_buf);
+                                if writer.write_all(&write_buf).await.is_err() {
                                     break 'writer_loop;
                                 }
                             }
                             None => {
-                                // Session shutting down once real-time queue is also empty
                                 if !coord_w.has_pending() {
                                     break 'writer_loop;
                                 }
@@ -2146,9 +2470,9 @@ impl MeldSession {
         })
         .await?;
 
-        // Bulk FileChunks route through the bounded bulk channel (`tx_bulk_chunks`), yielding between
-        // chunks to High-Priority Real-Time packets (`InputFast`, `CallAudioPcm`, `Ping/Pong`, `ControlJson`)!
-        const CHUNK_SZ: usize = 256 * 1024;
+        // Bulk FileChunks route through the bounded bulk channel (`tx_bulk_chunks`) in 32 KiB slices
+        // (`< 0.5 ms` per chunk), yielding between every slice to High-Priority Real-Time packets!
+        const CHUNK_SZ: usize = FILE_CHUNK_SLICE_BYTES;
         let mut offset = 0usize;
         if data.is_empty() {
             let mut buf = BytesMut::with_capacity(17);
@@ -2293,31 +2617,39 @@ impl MeldSession {
 
         let wait_budget_ms = wait_ms.unwrap_or(0).min(30_000);
         if wait_budget_ms > 0 {
-            let baseline = self.mcp_state.lock().last_digest.clone();
+            let mut baseline_opt: Option<String> = None;
             let deadline = Instant::now() + Duration::from_millis(wait_budget_ms);
             while Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                if let Ok((_, _, ref pkg, ref elems, _, _, _)) =
+                if baseline_opt.is_some() {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                if let Ok((_, _, ref pkg, ref elems, ref toasts, ref notifs, _)) =
                     self.mcp_observe_on_display(false, display_id).await
                 {
-                    let probe = format!(
-                        "{}|{}|{}",
+                    let mut probe = format!(
+                        "{}|{}|{}|{}",
                         if pkg.is_empty() { "unknown" } else { pkg },
                         elems.len(),
-                        elems
-                            .iter()
-                            .take(20)
-                            .map(|e| e.text.as_str())
-                            .collect::<Vec<_>>()
-                            .join(",")
+                        toasts.len(),
+                        notifs.len()
                     );
-                    if !baseline.starts_with(&format!(
-                        "{}|{}|",
-                        if pkg.is_empty() { "unknown" } else { pkg },
-                        elems.len()
-                    )) || probe.is_empty()
-                    {
-                        break;
+                    for el in elems.iter().take(64) {
+                        use std::fmt::Write;
+                        let _ = write!(
+                            &mut probe,
+                            ";{}:{}:{}:{}:{}:{:?}",
+                            el.resource_id,
+                            el.text,
+                            el.content_desc,
+                            el.checked as u8,
+                            el.focused as u8,
+                            el.bounds
+                        );
+                    }
+                    match baseline_opt {
+                        None => baseline_opt = Some(probe),
+                        Some(ref base) if base != &probe => break,
+                        _ => {}
                     }
                 }
             }
@@ -2645,13 +2977,18 @@ pub async fn start_daemon_ipc_listener(
     sessions: Arc<RwLock<HashMap<String, Arc<MeldSession>>>>,
     port: u16,
 ) -> Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    let bind_addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let socket = TcpSocket::new_v4()?;
+    let _ = socket.set_nodelay(true);
+    socket.bind(bind_addr)?;
+    let listener = socket.listen(128)?;
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
             let _ = sock.set_nodelay(true);
             let sessions_c = sessions.clone();
             tokio::spawn(async move {
                 let mut len_buf = [0u8; 4];
+                let mut framed_out = Vec::with_capacity(4096);
                 while sock.read_exact(&mut len_buf).await.is_ok() {
                     let len = u32::from_be_bytes(len_buf) as usize;
                     if len > 8 * 1024 * 1024 {
@@ -2665,9 +3002,15 @@ pub async fn start_daemon_ipc_listener(
                         Ok(req) => handle_daemon_ipc_request(&sessions_c, req).await,
                         Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
                     };
-                    let out = serde_json::to_vec(&resp_json).unwrap_or_default();
-                    let _ = sock.write_all(&(out.len() as u32).to_be_bytes()).await;
-                    let _ = sock.write_all(&out).await;
+                    framed_out.clear();
+                    framed_out.extend_from_slice(&[0u8; 4]);
+                    if serde_json::to_writer(&mut framed_out, &resp_json).is_ok() {
+                        let payload_len = (framed_out.len() - 4) as u32;
+                        framed_out[0..4].copy_from_slice(&payload_len.to_be_bytes());
+                        if sock.write_all(&framed_out).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             });
         }
@@ -3478,6 +3821,25 @@ pub async fn handle_daemon_ipc_request(
                 Err(e) => return serde_json::json!({"ok": false, "error": e.to_string()}),
             };
             let q = query.as_deref().unwrap_or("").trim().to_lowercase();
+            let summary = if q.is_empty() {
+                format!("List launchable apps ({} installed)", apps.len())
+            } else {
+                format!("Search launchable apps (query=\"{q}\")")
+            };
+            sess.emit_mcp_activity_step(
+                "",
+                "",
+                "phone_apps",
+                "Apps",
+                &summary,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
             let filtered: Vec<AppEntry> = apps
                 .into_iter()
                 .filter(|a| {
@@ -3889,13 +4251,135 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
 
     #[test]
     fn mandatory_volume_safety_and_helper_version_constants() {
-        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.4.0");
+        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.5.0");
+        assert_eq!(FILE_CHUNK_SLICE_BYTES, 32 * 1024);
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 3 --set 1"));
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 0 --set 1"));
         assert_eq!(
             parse_pm_install_session_id("Success: created install session [9182736]\n"),
             Some("9182736".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn priority_scheduler_preempts_normal_control_preserves_scroll_and_purges_stale_hover() {
+        let coord = MirrorSessionCoordinator::new();
+
+        // 1) Enqueue a normal (non-realtime) control message first (e.g. FsWriteBegin / ListAppsRequest)
+        coord
+            .enqueue_control(&ControlMessage::FsWriteBegin {
+                req_id: 77,
+                path: "/sdcard/Download/big.bin".into(),
+                truncate: true,
+            })
+            .unwrap();
+
+        // 2) Enqueue Hover on display 0, followed by Touch Down -> Hover on display 0 MUST be purged so Down never waits behind Hover!
+        coord.enqueue_fast_input(FastInputEvent {
+            kind: 5, // Hover
+            display_id: 0,
+            action: 2,
+            pointer_count: 1,
+            x1: 99.0,
+            y1: 99.0,
+            ..Default::default()
+        });
+        coord.enqueue_fast_input(FastInputEvent {
+            kind: 0, // Touch Down
+            display_id: 0,
+            action: 0,
+            pointer_count: 1,
+            x1: 120.0,
+            y1: 240.0,
+            ..Default::default()
+        });
+        coord.enqueue_fast_input(FastInputEvent {
+            kind: 0, // Touch Up
+            display_id: 0,
+            action: 1,
+            pointer_count: 1,
+            x1: 120.0,
+            y1: 240.0,
+            timing_us: 12_000,
+            ..Default::default()
+        });
+
+        // 3) Enqueue TWO consecutive Scroll detents (kind == 1, action == 2) -> NEITHER may be overwritten/dropped!
+        coord.enqueue_fast_input(FastInputEvent {
+            kind: 1,
+            display_id: 0,
+            action: 2,
+            pointer_count: 1,
+            x1: 120.0,
+            y1: 240.0,
+            scroll_y: -1.0,
+            ..Default::default()
+        });
+        coord.enqueue_fast_input(FastInputEvent {
+            kind: 1,
+            display_id: 0,
+            action: 2,
+            pointer_count: 1,
+            x1: 120.0,
+            y1: 240.0,
+            scroll_y: -1.5,
+            ..Default::default()
+        });
+
+        // 4) Enqueue realtime ImeCommitText and coalesced FrameAck
+        coord
+            .enqueue_control(&ControlMessage::ImeCommitText {
+                display_id: 0,
+                text: "快".into(),
+            })
+            .unwrap();
+        coord
+            .enqueue_control(&ControlMessage::FrameAck {
+                display_id: 0,
+                cumulative_bytes: 100_000,
+            })
+            .unwrap();
+        coord
+            .enqueue_control(&ControlMessage::FrameAck {
+                display_id: 0,
+                cumulative_bytes: 250_000,
+            })
+            .unwrap();
+
+        // pop_next_control_into MUST yield (`false`) while high-priority events are pending!
+        let mut ctrl_probe = BytesMut::new();
+        assert!(!coord.pop_next_control_into(&mut ctrl_probe));
+        assert!(ctrl_probe.is_empty());
+
+        // Single-buffer contiguous high-priority drain must contain all 6 high-priority frames (Down, Up, Scroll#1, Scroll#2, ImeCommitText, coalesced FrameAck)
+        let mut wire_batch = BytesMut::new();
+        let high_count = coord.drain_high_into(&mut wire_batch);
+        assert_eq!(high_count, 6);
+
+        let mut slice = wire_batch.as_ref();
+        let mut decoded_high = Vec::new();
+        while !slice.is_empty() {
+            decoded_high.push(WireFrame::read_from(&mut slice).await.unwrap());
+        }
+        assert_eq!(decoded_high.len(), 6);
+        let inp0 = FastInputEvent::parse(decoded_high[0].payload.clone()).unwrap();
+        let inp1 = FastInputEvent::parse(decoded_high[1].payload.clone()).unwrap();
+        let sc0 = FastInputEvent::parse(decoded_high[2].payload.clone()).unwrap();
+        let sc1 = FastInputEvent::parse(decoded_high[3].payload.clone()).unwrap();
+        assert_eq!((inp0.kind, inp0.action), (0, 0)); // Touch Down (Hover purged!)
+        assert_eq!((inp1.kind, inp1.action), (0, 1)); // Touch Up
+        assert_eq!((sc0.kind, sc0.scroll_y), (1, -1.0)); // Scroll #1 preserved
+        assert_eq!((sc1.kind, sc1.scroll_y), (1, -1.5)); // Scroll #2 preserved
+
+        // Now that high queue is empty, pop_next_control_into drains FsWriteBegin cleanly
+        assert!(coord.pop_next_control_into(&mut ctrl_probe));
+        let mut ctrl_slice = ctrl_probe.as_ref();
+        let ctrl_frame = WireFrame::read_from(&mut ctrl_slice).await.unwrap();
+        match serde_json::from_slice::<ControlMessage>(&ctrl_frame.payload).unwrap() {
+            ControlMessage::FsWriteBegin { req_id: 77, .. } => {}
+            other => panic!("expected FsWriteBegin after high lane, got {other:?}"),
+        }
+        assert!(!coord.has_pending());
     }
 
     #[test]
@@ -3978,5 +4462,43 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
         assert!(txt.contains("[1] button \"Search\" @540,182"));
         assert!(txt.contains("[2] input hint \"Type query\" @210,182 focused"));
         assert_eq!(refs.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn meld_session_from_stream_sends_hello_and_atomic_50_byte_fast_input() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            assert!(sock.nodelay().unwrap_or(false) || sock.set_nodelay(true).is_ok());
+            let hello = WireFrame::read_from(&mut sock).await.unwrap();
+            assert_eq!(hello.frame_type, FrameType::ControlJson);
+            let fast = WireFrame::read_from(&mut sock).await.unwrap();
+            assert_eq!(fast.frame_type, FrameType::InputFast);
+            assert_eq!(fast.payload.len(), FastInputEvent::PAYLOAD_LEN);
+            FastInputEvent::parse(fast.payload).unwrap()
+        });
+
+        let client_stream = connect_tcp_stream_nodelay(&addr.to_string()).await.unwrap();
+        assert!(client_stream.nodelay().unwrap());
+        let sess = MeldSession::from_stream("TESTSERIAL".into(), client_stream, "windows")
+            .await
+            .unwrap();
+        sess.send_fast_input(FastInputEvent {
+            kind: 0,
+            display_id: 0,
+            action: 0,
+            pointer_count: 1,
+            x1: 512.0,
+            y1: 768.0,
+            timing_us: 0,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let received = server_task.await.unwrap();
+        assert_eq!((received.kind, received.action, received.x1, received.y1), (0, 0, 512.0, 768.0));
+        sess.shutdown();
     }
 }

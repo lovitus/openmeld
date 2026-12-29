@@ -63,6 +63,10 @@ public final class ImeWatchdogMain {
     }
 
     public static synchronized void acquireOrRefreshLease(String prevIme) {
+        acquireOrRefreshLease(prevIme, !LEASE_FILE.exists());
+    }
+
+    public static synchronized void acquireOrRefreshLease(String prevIme, boolean syncDisk) {
         if (prevIme == null || prevIme.isEmpty() || MELD_IME_ID.equals(prevIme) || "null".equalsIgnoreCase(prevIme)) {
             return;
         }
@@ -76,7 +80,9 @@ public final class ImeWatchdogMain {
             File tmp = new File(LOCK_DIR, "ime_lease.txt.tmp");
             try (FileOutputStream fos = new FileOutputStream(tmp)) {
                 fos.write(content.getBytes(StandardCharsets.UTF_8));
-                fos.getFD().sync();
+                if (syncDisk) {
+                    fos.getFD().sync();
+                }
             }
             tmp.renameTo(LEASE_FILE);
             ensureWatchdogProcessRunning();

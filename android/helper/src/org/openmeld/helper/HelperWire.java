@@ -2,13 +2,14 @@ package org.openmeld.helper;
 
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -20,6 +21,8 @@ public final class HelperWire {
     public static final byte FRAME_CONTROL_JSON = 0x01;
     public static final byte FRAME_CAMERA_H264  = 0x06;
     public static final byte FRAME_WIDGET_FRAME = 0x07;
+    private static final int LOOPBACK_IO_BUF_BYTES = 32 * 1024;
+    private static final int LOOPBACK_SOCK_BUF_BYTES = 256 * 1024;
 
     public interface MessageListener {
         void onServerJson(JSONObject msg);
@@ -28,8 +31,16 @@ public final class HelperWire {
     private static final List<MessageListener> LISTENERS = new CopyOnWriteArrayList<>();
     private static volatile DataOutputStream activeOut = null;
     private static final Object WRITE_LOCK = new Object();
-    private static final ExecutorService WRITE_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "OpenMeld-HelperWrite");
+
+    // Dedicated high-priority FIFO lane for IME / caret / control JSON so bulk widget/camera frames never delay keystrokes!
+    private static final ExecutorService CONTROL_WRITE_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "OpenMeld-HelperCtrlOut");
+        t.setDaemon(true);
+        t.setPriority(Thread.NORM_PRIORITY + 2);
+        return t;
+    });
+    private static final ExecutorService BULK_WRITE_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "OpenMeld-HelperBulkOut");
         t.setDaemon(true);
         return t;
     });
@@ -58,15 +69,21 @@ public final class HelperWire {
             while (true) {
                 Socket sock = new Socket();
                 try {
+                    try { sock.setTcpNoDelay(true); } catch (Throwable ignored) {}
+                    try { sock.setSendBufferSize(LOOPBACK_SOCK_BUF_BYTES); } catch (Throwable ignored) {}
+                    try { sock.setReceiveBufferSize(LOOPBACK_SOCK_BUF_BYTES); } catch (Throwable ignored) {}
+                    try { sock.setTrafficClass(0x10); } catch (Throwable ignored) {}
                     sock.connect(new InetSocketAddress("127.0.0.1", HELPER_LOOPBACK_PORT), 1500);
                     sock.setTcpNoDelay(true);
-                    activeOut = new DataOutputStream(sock.getOutputStream());
+                    activeOut = new DataOutputStream(
+                            new BufferedOutputStream(sock.getOutputStream(), LOOPBACK_IO_BUF_BYTES));
                     JSONObject connectedEv = new JSONObject();
                     connectedEv.put("type", "_helper_wire_connected");
                     for (MessageListener l : LISTENERS) {
                         try { l.onServerJson(connectedEv); } catch (Exception ignored) {}
                     }
-                    DataInputStream in = new DataInputStream(sock.getInputStream());
+                    DataInputStream in = new DataInputStream(
+                            new BufferedInputStream(sock.getInputStream(), LOOPBACK_IO_BUF_BYTES));
                     while (true) {
                         short magic;
                         try {
@@ -78,7 +95,7 @@ public final class HelperWire {
                         byte ftype = in.readByte();
                         int len = in.readInt();
                         if (len < 0 || len > 32 * 1024 * 1024) break;
-                        byte[] buf = new byte[len];
+                        byte[] buf = (len > 0) ? new byte[len] : new byte[0];
                         if (len > 0) in.readFully(buf);
                         if (ftype == FRAME_CONTROL_JSON) {
                             JSONObject obj = new JSONObject(new String(buf, StandardCharsets.UTF_8));
@@ -96,42 +113,80 @@ public final class HelperWire {
             }
         }, "OpenMeld-HelperIPC");
         t.setDaemon(true);
+        t.setPriority(Thread.NORM_PRIORITY + 2);
         t.start();
     }
 
     public static void sendJson(JSONObject obj) {
         if (obj == null) return;
-        byte[] bytes = obj.toString().getBytes(StandardCharsets.UTF_8);
-        sendRaw(FRAME_CONTROL_JSON, bytes);
+        final byte[] bytes = obj.toString().getBytes(StandardCharsets.UTF_8);
+        CONTROL_WRITE_EXECUTOR.execute(() -> writeFrameBlocking(FRAME_CONTROL_JSON, bytes));
     }
 
-    public static void sendCameraH264(boolean front, int width, int height, long ptsUs, byte[] nal, int off, int len) {
-        ByteBuffer bb = ByteBuffer.allocate(13 + len);
-        bb.put((byte) (front ? 1 : 0));
-        bb.putShort((short) width);
-        bb.putShort((short) height);
-        bb.putLong(ptsUs);
-        bb.put(nal, off, len);
-        sendRaw(FRAME_CAMERA_H264, bb.array());
+    public static void sendCameraH264(
+            final boolean front,
+            final int width,
+            final int height,
+            final long ptsUs,
+            byte[] nal,
+            int off,
+            int len) {
+        final int safeLen = Math.max(0, len);
+        final byte[] copy = new byte[safeLen];
+        if (safeLen > 0 && nal != null) {
+            System.arraycopy(nal, off, copy, 0, safeLen);
+        }
+        BULK_WRITE_EXECUTOR.execute(() -> {
+            DataOutputStream out = activeOut;
+            if (out == null) return;
+            synchronized (WRITE_LOCK) {
+                try {
+                    out.writeShort(WIRE_MAGIC);
+                    out.writeByte(FRAME_CAMERA_H264);
+                    out.writeInt(13 + safeLen);
+                    out.writeByte(front ? 1 : 0);
+                    out.writeShort((short) width);
+                    out.writeShort((short) height);
+                    out.writeLong(ptsUs);
+                    if (safeLen > 0) {
+                        out.write(copy, 0, safeLen);
+                    }
+                    out.flush();
+                } catch (IOException e) {
+                    if (activeOut == out) activeOut = null;
+                }
+            }
+        });
     }
 
-    public static void sendWidgetPng(int widgetId, int width, int height, byte[] png) {
-        ByteBuffer bb = ByteBuffer.allocate(8 + png.length);
-        bb.putInt(widgetId);
-        bb.putShort((short) width);
-        bb.putShort((short) height);
-        bb.put(png);
-        sendRaw(FRAME_WIDGET_FRAME, bb.array());
+    public static void sendWidgetPng(final int widgetId, final int width, final int height, final byte[] png) {
+        final byte[] safePng = (png != null) ? png : new byte[0];
+        BULK_WRITE_EXECUTOR.execute(() -> {
+            DataOutputStream out = activeOut;
+            if (out == null) return;
+            synchronized (WRITE_LOCK) {
+                try {
+                    out.writeShort(WIRE_MAGIC);
+                    out.writeByte(FRAME_WIDGET_FRAME);
+                    out.writeInt(8 + safePng.length);
+                    out.writeInt(widgetId);
+                    out.writeShort((short) width);
+                    out.writeShort((short) height);
+                    if (safePng.length > 0) {
+                        out.write(safePng);
+                    }
+                    out.flush();
+                } catch (IOException e) {
+                    if (activeOut == out) activeOut = null;
+                }
+            }
+        });
     }
 
     public static void sendRaw(final byte type, final byte[] payload) {
         final byte[] data = (payload != null) ? payload : new byte[0];
-        if (Looper.isMainThreadSafe()) {
-            WRITE_EXECUTOR.execute(() -> writeFrameBlocking(type, data));
-        } else {
-            // Even from background threads, serialize through WRITE_EXECUTOR to guarantee strict FIFO order
-            WRITE_EXECUTOR.execute(() -> writeFrameBlocking(type, data));
-        }
+        ExecutorService exec = (type == FRAME_CONTROL_JSON) ? CONTROL_WRITE_EXECUTOR : BULK_WRITE_EXECUTOR;
+        exec.execute(() -> writeFrameBlocking(type, data));
     }
 
     private static void writeFrameBlocking(byte type, byte[] payload) {
@@ -150,17 +205,6 @@ public final class HelperWire {
                 if (activeOut == out) {
                     activeOut = null;
                 }
-            }
-        }
-    }
-
-    private static final class Looper {
-        static boolean isMainThreadSafe() {
-            try {
-                android.os.Looper main = android.os.Looper.getMainLooper();
-                return main != null && main.getThread() == Thread.currentThread();
-            } catch (Throwable ignored) {
-                return true;
             }
         }
     }

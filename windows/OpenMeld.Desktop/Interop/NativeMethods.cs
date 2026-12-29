@@ -224,6 +224,78 @@ public static class NativeMethods
     public static string ConnectUsbDevice(IntPtr h, string serial, string dex, string apk) => ConsumeRustString(meld_connect_usb_device(h, Utf8Z(serial), Utf8Z(dex), Utf8Z(apk)));
     public static string ConnectTcpEndpoint(IntPtr h, string label, string hp) => ConsumeRustString(meld_connect_tcp_endpoint(h, Utf8Z(label), Utf8Z(hp)));
     public static string SendControlJson(IntPtr h, string serial, string json) => ConsumeRustString(meld_send_control_json(h, Utf8Z(serial), Utf8Z(json)));
+
+    [DllImport(FfiDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int meld_post_control_json(IntPtr handle, byte[] serial, byte[] controlJson);
+
+    private static volatile bool _hasPostControlFast = true;
+    private static volatile bool _hasTimedFastInput = true;
+
+    /// <summary>
+    /// Fire-and-forget control JSON dispatch using non-allocating meld_post_control_json when exported,
+    /// falling back automatically to meld_send_control_json + meld_string_free without string marshaling.
+    /// </summary>
+    public static int PostControlJsonFast(IntPtr h, byte[] serialUtf8, byte[] jsonUtf8)
+    {
+        if (h == IntPtr.Zero) return -1;
+        if (_hasPostControlFast)
+        {
+            try
+            {
+                return meld_post_control_json(h, serialUtf8, jsonUtf8);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                _hasPostControlFast = false;
+            }
+        }
+        IntPtr ptr = meld_send_control_json(h, serialUtf8, jsonUtf8);
+        if (ptr != IntPtr.Zero)
+        {
+            meld_string_free(ptr);
+            return 0;
+        }
+        return -1;
+    }
+
+    /// <summary>
+    /// Zero-exception-overhead fast input dispatch with cached timed FFI availability flag.
+    /// </summary>
+    public static int SendFastInputTimedFast(
+        IntPtr h,
+        byte[] serialUtf8,
+        byte kind,
+        int displayId,
+        byte action,
+        byte pointerCount,
+        float x1,
+        float y1,
+        float x2,
+        float y2,
+        float scrollX,
+        float scrollY,
+        int keycode,
+        int metaState,
+        uint timingUs)
+    {
+        if (h == IntPtr.Zero) return -1;
+        if (_hasTimedFastInput)
+        {
+            try
+            {
+                return meld_send_fast_input_timed(
+                    h, serialUtf8, kind, displayId, action, pointerCount,
+                    x1, y1, x2, y2, scrollX, scrollY, keycode, metaState, timingUs);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                _hasTimedFastInput = false;
+            }
+        }
+        return meld_send_fast_input(
+            h, serialUtf8, kind, displayId, action, pointerCount,
+            x1, y1, x2, y2, scrollX, scrollY, keycode, metaState);
+    }
     public static string FsListDirJson(IntPtr h, string serial, string remotePath) => ConsumeRustString(meld_fs_list_dir_json(h, Utf8Z(serial), Utf8Z(remotePath)));
     public static string InspectPackageJson(string pkgPath) => ConsumeRustString(meld_inspect_package_json(Utf8Z(pkgPath)));
     public static string InstallPackageJson(IntPtr h, string serial, string pkgPath) => ConsumeRustString(meld_install_package_json(h, Utf8Z(serial), Utf8Z(pkgPath)));
@@ -367,7 +439,10 @@ public static class NativeMethods
     public const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
     public const uint SWP_NOSIZE = 0x0001;
     public const uint SWP_NOMOVE = 0x0002;
+    public const uint SWP_NOZORDER = 0x0004;
     public const uint SWP_NOACTIVATE = 0x0010;
+    public const uint SWP_FRAMECHANGED = 0x0020;
+    public const int SW_RESTORE = 9;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct Win32Point

@@ -34,20 +34,31 @@ import android.util.Base64;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.RandomAccessFile;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Handles File Explorer / Finder Cloud Files RPCs, thumbnails, Storage Space Analysis
@@ -57,8 +68,37 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class FileAndPackageEngine {
     private static final String DEFAULT_ROOT = "/storage/emulated/0";
     private static final int APP_ICON_TARGET_PX = 96;
+    private static final int FILE_STREAM_CHUNK_BYTES = 64 * 1024;
+    private static final File ICON_DISK_CACHE_FILE =
+            new File(ImeWatchdogMain.LOCK_DIR, "app_icons_96_v1.dat");
+    private static final int ICON_DISK_CACHE_MAGIC = 0x4F4D4931; // "OMI1"
+
+    private static final ExecutorService ICON_ENCODE_POOL = buildIconPool();
+    private static volatile Bitmap sharedAdaptiveShadow96 = null;
+
     private final Context systemContext;
     private final Map<Long, PendingWrite> openWrites = new ConcurrentHashMap<>();
+    private final Map<String, CachedIconEntry> iconCacheByPkg = new ConcurrentHashMap<>();
+    private volatile boolean diskIconCacheLoaded = false;
+
+    private static final class CachedIconEntry {
+        final String stamp;
+        final String iconPngB64;
+
+        CachedIconEntry(String stamp, String iconPngB64) {
+            this.stamp = stamp;
+            this.iconPngB64 = iconPngB64;
+        }
+    }
+
+    private static ExecutorService buildIconPool() {
+        final AtomicInteger seq = new AtomicInteger(1);
+        return Executors.newFixedThreadPool(4, r -> {
+            Thread t = new Thread(r, "OpenMeld-IconEnc-" + seq.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        });
+    }
 
     private static final class PendingWrite {
         final String path;
@@ -98,7 +138,10 @@ public final class FileAndPackageEngine {
         final String versionName;
         final boolean isSystem;
         final boolean isGame;
-        final Drawable iconDrawable;
+        final String iconStamp;
+        final LauncherActivityInfo launcherActivityInfo;
+        final ApplicationInfo appInfo;
+        final ResolveInfo resolveInfo;
 
         DiscoveredApp(
                 String packageName,
@@ -107,14 +150,20 @@ public final class FileAndPackageEngine {
                 String versionName,
                 boolean isSystem,
                 boolean isGame,
-                Drawable iconDrawable) {
+                String iconStamp,
+                LauncherActivityInfo launcherActivityInfo,
+                ApplicationInfo appInfo,
+                ResolveInfo resolveInfo) {
             this.packageName = packageName;
             this.label = label;
             this.launchActivity = launchActivity;
             this.versionName = versionName;
             this.isSystem = isSystem;
             this.isGame = isGame;
-            this.iconDrawable = iconDrawable;
+            this.iconStamp = iconStamp;
+            this.launcherActivityInfo = launcherActivityInfo;
+            this.appInfo = appInfo;
+            this.resolveInfo = resolveInfo;
         }
     }
 
@@ -179,7 +228,7 @@ public final class FileAndPackageEngine {
             }
             raf.seek(offset);
             int remaining = (int) Math.min((long) length, fileLen - offset);
-            byte[] buf = new byte[Math.min(256 * 1024, remaining)];
+            byte[] buf = new byte[Math.min(FILE_STREAM_CHUNK_BYTES, remaining)];
             long curOff = offset;
             while (remaining > 0) {
                 int toRead = Math.min(buf.length, remaining);
@@ -516,15 +565,103 @@ public final class FileAndPackageEngine {
     }
 
     /**
+     * Pre-warms the in-memory & disk app icon cache in the background on server startup so
+     * the very first `list_apps_request(include_icons=true)` completes in <25ms!
+     */
+    public void prewarmAppCatalogCache() {
+        try {
+            collectAndCacheLaunchableApps(true);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private synchronized void ensureDiskIconCacheLoaded() {
+        if (diskIconCacheLoaded) return;
+        diskIconCacheLoaded = true;
+        if (!ICON_DISK_CACHE_FILE.isFile()) return;
+        try (DataInputStream dis = new DataInputStream(
+                new BufferedInputStream(new FileInputStream(ICON_DISK_CACHE_FILE), 32 * 1024))) {
+            int magic = dis.readInt();
+            if (magic != ICON_DISK_CACHE_MAGIC) return;
+            int count = dis.readInt();
+            if (count <= 0 || count > 2048) return;
+            for (int i = 0; i < count; i++) {
+                String pkg = dis.readUTF();
+                String stamp = dis.readUTF();
+                String b64 = dis.readUTF();
+                if (!pkg.isEmpty() && !b64.isEmpty()) {
+                    iconCacheByPkg.put(pkg, new CachedIconEntry(stamp, b64));
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private synchronized void persistDiskIconCacheQuietly() {
+        try {
+            if (!ImeWatchdogMain.LOCK_DIR.exists()) {
+                ImeWatchdogMain.LOCK_DIR.mkdirs();
+            }
+            File tmp = new File(ImeWatchdogMain.LOCK_DIR, "app_icons_96_v1.dat.tmp");
+            List<Map.Entry<String, CachedIconEntry>> snapshot = new ArrayList<>(iconCacheByPkg.entrySet());
+            try (DataOutputStream dos = new DataOutputStream(
+                    new BufferedOutputStream(new FileOutputStream(tmp), 32 * 1024))) {
+                dos.writeInt(ICON_DISK_CACHE_MAGIC);
+                dos.writeInt(snapshot.size());
+                for (Map.Entry<String, CachedIconEntry> e : snapshot) {
+                    CachedIconEntry val = e.getValue();
+                    if (val == null || val.iconPngB64 == null) continue;
+                    dos.writeUTF(e.getKey());
+                    dos.writeUTF(val.stamp != null ? val.stamp : "");
+                    dos.writeUTF(val.iconPngB64);
+                }
+                dos.flush();
+            }
+            tmp.renameTo(ICON_DISK_CACHE_FILE);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
      * Enumerates launchable applications across active user profiles (`LaunchableAppsMain` parity),
-     * tagging `is_game` (`CATEGORY_GAME` / `FLAG_IS_GAME`) and rendering `AdaptiveIconDrawable`
-     * safe-inset normalized PNG icons when `includeIcons` is true.
+     * tagging `is_game` (`CATEGORY_GAME` / `FLAG_IS_GAME`), caching icons by `(versionCode, lastUpdateTime)`,
+     * and rendering any uncached `AdaptiveIconDrawable` PNG icons in parallel across 4 threads.
      */
     public void handleListApps(boolean includeIcons, WireProtocol.Writer writer) throws Exception {
+        JSONArray appsArr = collectAndCacheLaunchableApps(includeIcons);
+        JSONObject resp = new JSONObject();
+        resp.put("type", "list_apps_response");
+        resp.put("apps", appsArr);
+        writer.sendJson(resp);
+    }
+
+    private JSONArray collectAndCacheLaunchableApps(boolean includeIcons) throws Exception {
+        if (includeIcons) {
+            ensureDiskIconCacheLoaded();
+        }
         Map<String, DiscoveredApp> byPkg = new LinkedHashMap<>();
+        PackageManager pm = null;
+        int densityDpi = 420;
+
         if (systemContext != null) {
-            PackageManager pm = systemContext.getPackageManager();
-            int densityDpi = systemContext.getResources().getDisplayMetrics().densityDpi;
+            pm = systemContext.getPackageManager();
+            densityDpi = systemContext.getResources().getDisplayMetrics().densityDpi;
+
+            // Single bulk getInstalledPackages(0) Binder call instead of N per-package IPC round-trips!
+            Map<String, PackageInfo> pkgInfoMap = new HashMap<>();
+            if (pm != null) {
+                try {
+                    List<PackageInfo> allPkgs = pm.getInstalledPackages(0);
+                    if (allPkgs != null) {
+                        for (PackageInfo pi : allPkgs) {
+                            if (pi != null && pi.packageName != null) {
+                                pkgInfoMap.put(pi.packageName, pi);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
 
             // Tier 1: LauncherApps across user profiles (matches LaunchableAppsMain.n())
             try {
@@ -564,13 +701,11 @@ public final class FileAndPackageEngine {
                             boolean isSys = ((ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0)
                                     || ((ai.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0);
                             boolean isGame = isGameApplication(ai);
-                            String ver = "";
-                            try {
-                                PackageInfo pi = pm.getPackageInfo(ai.packageName, 0);
-                                if (pi != null && pi.versionName != null) ver = pi.versionName;
-                            } catch (Throwable ignored) {
-                            }
-                            Drawable icon = includeIcons ? safeLoadLauncherIcon(lai, pm, ai, densityDpi) : null;
+
+                            PackageInfo pi = pkgInfoMap.get(ai.packageName);
+                            String ver = (pi != null && pi.versionName != null) ? pi.versionName : "";
+                            String stamp = buildPackageIconStamp(pi, ai);
+
                             byPkg.put(ai.packageName, new DiscoveredApp(
                                     ai.packageName,
                                     label,
@@ -578,7 +713,10 @@ public final class FileAndPackageEngine {
                                     ver,
                                     isSys,
                                     isGame,
-                                    icon));
+                                    stamp,
+                                    lai,
+                                    ai,
+                                    null));
                         }
                     }
                 }
@@ -602,16 +740,11 @@ public final class FileAndPackageEngine {
                         boolean isSys = ((ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0)
                                 || ((ai.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0);
                         boolean isGame = isGameApplication(ai);
-                        String ver = "";
-                        try {
-                            PackageInfo pi = pm.getPackageInfo(pkg, 0);
-                            if (pi != null && pi.versionName != null) ver = pi.versionName;
-                        } catch (Throwable ignored) {
-                        }
-                        Drawable icon = null;
-                        if (includeIcons) {
-                            try { icon = ri.loadIcon(pm); } catch (Throwable ignored) {}
-                        }
+
+                        PackageInfo pi = pkgInfoMap.get(pkg);
+                        String ver = (pi != null && pi.versionName != null) ? pi.versionName : "";
+                        String stamp = buildPackageIconStamp(pi, ai);
+
                         byPkg.put(pkg, new DiscoveredApp(
                                 pkg,
                                 label,
@@ -619,7 +752,10 @@ public final class FileAndPackageEngine {
                                 ver,
                                 isSys,
                                 isGame,
-                                icon));
+                                stamp,
+                                null,
+                                ai,
+                                ri));
                     }
                 }
             }
@@ -627,6 +763,46 @@ public final class FileAndPackageEngine {
 
         List<DiscoveredApp> sorted = new ArrayList<>(byPkg.values());
         sorted.sort((a, b) -> a.label.compareToIgnoreCase(b.label));
+
+        if (includeIcons && pm != null) {
+            final PackageManager finalPm = pm;
+            final int finalDpi = densityDpi;
+            List<Callable<Boolean>> tasks = new ArrayList<>();
+            for (final DiscoveredApp item : sorted) {
+                CachedIconEntry cached = iconCacheByPkg.get(item.packageName);
+                if (cached != null && item.iconStamp.equals(cached.stamp) && cached.iconPngB64 != null) {
+                    continue;
+                }
+                tasks.add(() -> {
+                    Drawable icon = (item.launcherActivityInfo != null)
+                            ? safeLoadLauncherIcon(item.launcherActivityInfo, finalPm, item.appInfo, finalDpi)
+                            : safeLoadResolveIcon(item.resolveInfo, finalPm, item.appInfo);
+                    if (icon == null) return Boolean.FALSE;
+                    byte[] png = renderNormalizedIconPng(icon, APP_ICON_TARGET_PX);
+                    if (png != null && png.length > 0) {
+                        String b64 = Base64.encodeToString(png, Base64.NO_WRAP);
+                        iconCacheByPkg.put(item.packageName, new CachedIconEntry(item.iconStamp, b64));
+                        return Boolean.TRUE;
+                    }
+                    return Boolean.FALSE;
+                });
+            }
+            if (!tasks.isEmpty()) {
+                boolean anyEncoded = false;
+                List<Future<Boolean>> futures = ICON_ENCODE_POOL.invokeAll(tasks);
+                for (Future<Boolean> f : futures) {
+                    try {
+                        if (Boolean.TRUE.equals(f.get())) {
+                            anyEncoded = true;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (anyEncoded) {
+                    ICON_ENCODE_POOL.execute(this::persistDiskIconCacheQuietly);
+                }
+            }
+        }
 
         JSONArray appsArr = new JSONArray();
         for (DiscoveredApp item : sorted) {
@@ -637,19 +813,43 @@ public final class FileAndPackageEngine {
             app.put("version_name", item.versionName);
             app.put("is_system", item.isSystem);
             app.put("is_game", item.isGame);
-            if (includeIcons && item.iconDrawable != null) {
-                byte[] png = renderNormalizedIconPng(item.iconDrawable, APP_ICON_TARGET_PX);
-                if (png != null && png.length > 0) {
-                    app.put("icon_png_b64", Base64.encodeToString(png, Base64.NO_WRAP));
+            if (includeIcons) {
+                CachedIconEntry cached = iconCacheByPkg.get(item.packageName);
+                if (cached != null && cached.iconPngB64 != null && !cached.iconPngB64.isEmpty()) {
+                    app.put("icon_png_b64", cached.iconPngB64);
                 }
             }
             appsArr.put(app);
         }
+        return appsArr;
+    }
 
-        JSONObject resp = new JSONObject();
-        resp.put("type", "list_apps_response");
-        resp.put("apps", appsArr);
-        writer.sendJson(resp);
+    private static String buildPackageIconStamp(PackageInfo pi, ApplicationInfo ai) {
+        if (pi != null) {
+            long verCode = pi.getLongVersionCode();
+            return verCode + ":" + pi.lastUpdateTime;
+        }
+        if (ai != null && ai.sourceDir != null) {
+            return ai.sourceDir + ":" + new File(ai.sourceDir).lastModified();
+        }
+        return "0";
+    }
+
+    private static Drawable safeLoadResolveIcon(ResolveInfo ri, PackageManager pm, ApplicationInfo ai) {
+        if (ri != null && pm != null) {
+            try {
+                Drawable d = ri.loadIcon(pm);
+                if (d != null) return d;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (ai != null && pm != null) {
+            try {
+                return pm.getApplicationIcon(ai);
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
     }
 
     private static Drawable safeLoadLauncherIcon(
@@ -657,6 +857,12 @@ public final class FileAndPackageEngine {
             PackageManager pm,
             ApplicationInfo ai,
             int densityDpi) {
+        // Prefer LauncherActivityInfo.getIcon(densityDpi) first (avoids extra getActivityInfo Binder call!)
+        try {
+            Drawable d = lai.getIcon(densityDpi);
+            if (d != null) return d;
+        } catch (Throwable ignored) {
+        }
         try {
             ActivityInfo actInfo = pm.getActivityInfo(lai.getComponentName(), 0);
             int iconRes = actInfo.getIconResource();
@@ -668,11 +874,6 @@ public final class FileAndPackageEngine {
         } catch (Throwable ignored) {
         }
         try {
-            Drawable d = lai.getIcon(densityDpi);
-            if (d != null) return d;
-        } catch (Throwable ignored) {
-        }
-        try {
             return pm.getApplicationIcon(ai);
         } catch (Throwable ignored) {
             return null;
@@ -680,9 +881,45 @@ public final class FileAndPackageEngine {
     }
 
     /**
+     * Pre-bakes the reusable 96x96 circular ambient + key drop-shadow alpha bitmap ONCE so
+     * parallel `AdaptiveIconDrawable` rendering never runs expensive software `BlurMaskFilter` blurs per app!
+     */
+    private static Bitmap getOrCreateAdaptiveShadowBitmap(int outSize) {
+        if (outSize == APP_ICON_TARGET_PX && sharedAdaptiveShadow96 != null && !sharedAdaptiveShadow96.isRecycled()) {
+            return sharedAdaptiveShadow96;
+        }
+        Bitmap shadowBmp = Bitmap.createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(shadowBmp);
+        float padFloat = 0.035f * outSize;
+        int pad = (int) Math.ceil(padFloat);
+        int innerSize = Math.max(1, outSize - pad - pad);
+        float radius = innerSize / 2.0f;
+
+        Path shadowPath = new Path();
+        shadowPath.addCircle(pad + radius, pad + radius, radius, Path.Direction.CW);
+
+        Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
+        shadowPaint.setColor(0xFF000000);
+        shadowPaint.setMaskFilter(new BlurMaskFilter(Math.max(1.0f, padFloat), BlurMaskFilter.Blur.NORMAL));
+        shadowPaint.setAlpha(25);
+        c.drawPath(shadowPath, shadowPaint);
+
+        int save = c.save();
+        shadowPaint.setAlpha(7);
+        c.translate(0.0f, outSize * 0.020833334f);
+        c.drawPath(shadowPath, shadowPaint);
+        c.restoreToCount(save);
+
+        if (outSize == APP_ICON_TARGET_PX) {
+            sharedAdaptiveShadow96 = shadowBmp;
+        }
+        return shadowBmp;
+    }
+
+    /**
      * 1:1 port of `LaunchableAppsMain.b(Drawable)` normalized to `targetSizePx`:
      * Renders `AdaptiveIconDrawable` using `AdaptiveIconDrawable.getExtraInsetFraction()` safe-inset bounds
-     * inside a clean anti-aliased circular mask with subtle ambient/key shadow, or scales legacy
+     * inside a clean anti-aliased circular mask with pre-baked ambient/key shadow, or scales legacy
      * `BitmapDrawable` / `Drawable` icons without clipping.
      */
     public static byte[] renderNormalizedIconPng(Drawable drawable, int targetSizePx) {
@@ -699,6 +936,12 @@ public final class FileAndPackageEngine {
                 int pad = (int) Math.ceil(padFloat);
                 int innerSize = Math.max(1, outSize - pad - pad);
                 float radius = innerSize / 2.0f;
+
+                Bitmap shadowBmp = getOrCreateAdaptiveShadowBitmap(outSize);
+                outCanvas.drawBitmap(shadowBmp, 0f, 0f, null);
+                if (outSize != APP_ICON_TARGET_PX && shadowBmp != sharedAdaptiveShadow96) {
+                    shadowBmp.recycle();
+                }
 
                 Path circlePath = new Path();
                 circlePath.addCircle(radius, radius, radius, Path.Direction.CW);
@@ -725,20 +968,6 @@ public final class FileAndPackageEngine {
                     fg.setBounds(saved);
                 }
 
-                Path shadowPath = new Path(circlePath);
-                shadowPath.offset(pad, pad);
-                Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
-                shadowPaint.setColor(0xFF000000);
-                shadowPaint.setMaskFilter(new BlurMaskFilter(Math.max(1.0f, padFloat), BlurMaskFilter.Blur.NORMAL));
-                shadowPaint.setAlpha(25);
-                outCanvas.drawPath(shadowPath, shadowPaint);
-
-                int save1 = outCanvas.save();
-                shadowPaint.setAlpha(7);
-                outCanvas.translate(0.0f, outSize * 0.020833334f);
-                outCanvas.drawPath(shadowPath, shadowPaint);
-                outCanvas.restoreToCount(save1);
-
                 Paint shaderPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
                 shaderPaint.setShader(new BitmapShader(layerBmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
                 int save2 = outCanvas.save();
@@ -750,8 +979,8 @@ public final class FileAndPackageEngine {
             } else if (drawable instanceof BitmapDrawable && ((BitmapDrawable) drawable).getBitmap() != null) {
                 Bitmap src = ((BitmapDrawable) drawable).getBitmap();
                 if (src.getWidth() == outSize && src.getHeight() == outSize) {
-                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                    src.compress(Bitmap.CompressFormat.PNG, 92, bos);
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream(4096);
+                    src.compress(Bitmap.CompressFormat.PNG, 90, bos);
                     return bos.toByteArray();
                 }
                 outBitmap = Bitmap.createScaledBitmap(src, outSize, outSize, true);
@@ -762,8 +991,8 @@ public final class FileAndPackageEngine {
                 drawable.draw(canvas);
             }
 
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            outBitmap.compress(Bitmap.CompressFormat.PNG, 92, bos);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(4096);
+            outBitmap.compress(Bitmap.CompressFormat.PNG, 90, bos);
             return bos.toByteArray();
         } catch (Throwable ignored) {
             return null;

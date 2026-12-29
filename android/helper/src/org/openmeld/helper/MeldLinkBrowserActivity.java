@@ -20,6 +20,7 @@ public final class MeldLinkBrowserActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        overridePendingTransition(0, 0);
         HelperWire.ensureStarted();
         Intent intent = getIntent();
         Uri data = (intent != null) ? intent.getData() : null;
@@ -37,5 +38,6 @@ public final class MeldLinkBrowserActivity extends Activity {
             }
         }
         finish();
+        overridePendingTransition(0, 0);
     }
 }

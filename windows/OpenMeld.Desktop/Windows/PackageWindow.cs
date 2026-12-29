@@ -145,7 +145,7 @@ public sealed class PackageWindow : Window
 
         Loaded += async (_, _) =>
         {
-            PopulateDeviceChoices();
+            await PopulateDeviceChoicesAsync();
             await LoadAndRenderPackageAsync();
         };
     }
@@ -163,7 +163,17 @@ public sealed class PackageWindow : Window
         });
     }
 
-    private void PopulateDeviceChoices()
+    private async Task PopulateDeviceChoicesAsync()
+    {
+        PopulateDeviceChoicesFromList(MeldClientController.Instance.GetCachedAdbDevices());
+        if (_deviceCombo.Items.Count == 0)
+        {
+            var res = await MeldClientController.Instance.ListAdbDevicesAsync();
+            PopulateDeviceChoicesFromList(res?["data"]?.AsArray());
+        }
+    }
+
+    private void PopulateDeviceChoicesFromList(JsonArray? adbList)
     {
         _deviceCombo.Items.Clear();
         var connected = MeldClientController.Instance.GetConnectedDevices();
@@ -182,23 +192,19 @@ public sealed class PackageWindow : Window
             }
         }
 
-        if (_deviceCombo.Items.Count == 0)
+        if (_deviceCombo.Items.Count == 0 && adbList != null)
         {
-            var adbList = MeldClientController.Instance.ListAdbDevices()?["data"]?.AsArray();
-            if (adbList != null)
+            foreach (var d in adbList)
             {
-                foreach (var d in adbList)
+                string ser = d?["serial"]?.GetValue<string>() ?? "";
+                string state = d?["state"]?.GetValue<string>() ?? "";
+                if (string.IsNullOrEmpty(ser) || state != "device") continue;
+                string model = d?["model"]?.GetValue<string>() ?? ser;
+                var item = new ComboBoxItem { Tag = ser, Content = $"{model} ({ser})" };
+                _deviceCombo.Items.Add(item);
+                if (ser == _preferredSerial || _deviceCombo.SelectedItem == null)
                 {
-                    string ser = d?["serial"]?.GetValue<string>() ?? "";
-                    string state = d?["state"]?.GetValue<string>() ?? "";
-                    if (string.IsNullOrEmpty(ser) || state != "device") continue;
-                    string model = d?["model"]?.GetValue<string>() ?? ser;
-                    var item = new ComboBoxItem { Tag = ser, Content = $"{model} ({ser})" };
-                    _deviceCombo.Items.Add(item);
-                    if (ser == _preferredSerial || _deviceCombo.SelectedItem == null)
-                    {
-                        _deviceCombo.SelectedItem = item;
-                    }
+                    _deviceCombo.SelectedItem = item;
                 }
             }
         }
@@ -453,7 +459,7 @@ public sealed class PackageWindow : Window
         string serial = SelectedDeviceSerial;
         if (string.IsNullOrEmpty(serial))
         {
-            PopulateDeviceChoices();
+            await PopulateDeviceChoicesAsync();
             serial = SelectedDeviceSerial;
         }
         if (string.IsNullOrEmpty(serial))
@@ -504,19 +510,15 @@ public sealed class PackageWindow : Window
         }
         else
         {
-            var win = new AndroidStreamWindow(serial, -1, true, $"{_installedAppLabel} — OpenMeld", _installedPackageName, _resolvedIcon);
-            var vp = win.ComputeCurrentFusionViewport(out bool pinsDensity);
+            var win = new AndroidStreamWindow(
+                serial,
+                -1,
+                true,
+                $"{_installedAppLabel} — OpenMeld",
+                _installedPackageName,
+                _resolvedIcon,
+                autoRequestOpenOnLoaded: true);
             win.Show();
-            MeldClientController.Instance.SendControl(serial, new
-            {
-                type = "open_meld_app_display",
-                package_name = _installedPackageName,
-                width = vp.Width,
-                height = vp.Height,
-                dpi = vp.DensityDpi,
-                bitrate_bps = 8_000_000,
-                pins_density = pinsDensity
-            });
         }
         Close();
     }

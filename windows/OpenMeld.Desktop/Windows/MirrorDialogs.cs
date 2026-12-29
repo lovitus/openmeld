@@ -45,7 +45,8 @@ public sealed class AppListWindow : Window
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
         _searchBox.TextChanged += (_, _) => PopulateApps();
-        var searchHost = FluentTheme.CreateSearchInputBox(_searchBox, "搜索要切换或新开的应用...");
+        _searchBox.KeyDown += OnSearchBoxKeyDown;
+        var searchHost = FluentTheme.CreateSearchInputBox(_searchBox, "搜索要切换或新开的应用(支持拼音)...");
         Grid.SetRow(searchHost, 0);
         root.Children.Add(searchHost);
 
@@ -104,11 +105,31 @@ public sealed class AppListWindow : Window
         }
     }
 
+    private void OnSearchBoxKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter) return;
+        string q = _searchBox.Text.Trim();
+        if (string.IsNullOrEmpty(q)) return;
+
+        foreach (var app in MeldClientController.Instance.GetCachedApps(_serial))
+        {
+            string pkg = app?["package_name"]?.GetValue<string>() ?? "";
+            string label = app?["label"]?.GetValue<string>() ?? pkg;
+            if (string.IsNullOrEmpty(pkg) || !AppSearchMatcher.Matches(label, pkg, q)) continue;
+            var bmp = MeldClientController.Instance.GetOrDecodeAppIcon(pkg, app?["icon_png_b64"]?.GetValue<string>());
+            _onSelectApp(pkg, label, bmp, _newWindowCheck.IsChecked == true);
+            Close();
+            e.Handled = true;
+            return;
+        }
+    }
+
     private void PopulateApps()
     {
         _grid.Children.Clear();
         string q = _searchBox.Text.Trim();
         var apps = MeldClientController.Instance.GetCachedApps(_serial);
+        var seenPackages = new HashSet<string>(StringComparer.Ordinal);
 
         var ordered = apps
             .Where(a => a != null)
@@ -121,7 +142,7 @@ public sealed class AppListWindow : Window
             string pkg = app?["package_name"]?.GetValue<string>() ?? "";
             string label = app?["label"]?.GetValue<string>() ?? pkg;
             bool isSys = app?["is_system"]?.GetValue<bool>() ?? false;
-            if (string.IsNullOrEmpty(pkg)) continue;
+            if (string.IsNullOrEmpty(pkg) || !seenPackages.Add(pkg)) continue;
             if (isSys && string.IsNullOrEmpty(q)
                 && !pkg.Contains("settings", StringComparison.OrdinalIgnoreCase)
                 && !pkg.Contains("gallery", StringComparison.OrdinalIgnoreCase)
@@ -130,9 +151,7 @@ public sealed class AppListWindow : Window
             {
                 continue;
             }
-            if (!string.IsNullOrEmpty(q)
-                && !label.Contains(q, StringComparison.OrdinalIgnoreCase)
-                && !pkg.Contains(q, StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrEmpty(q) && !AppSearchMatcher.Matches(label, pkg, q))
             {
                 continue;
             }
@@ -173,9 +192,14 @@ public sealed class AppListWindow : Window
             {
                 Text = label,
                 FontSize = 10.5,
+                FontWeight = FontWeights.SemiBold,
                 Foreground = FluentTheme.TextPrimaryBrush,
                 TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.Wrap,
                 TextTrimming = TextTrimming.CharacterEllipsis,
+                LineHeight = 13.0,
+                LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+                MaxHeight = 26.5,
                 MaxWidth = 70,
                 Margin = new Thickness(0, 4, 0, 0)
             });
@@ -183,7 +207,7 @@ public sealed class AppListWindow : Window
             var tile = new Button
             {
                 Style = FluentTheme.TryGetStyle("FluentTileButton"),
-                Height = 72,
+                Height = 82,
                 Margin = new Thickness(2.5),
                 ToolTip = $"{label}\n{pkg}",
                 Content = stack

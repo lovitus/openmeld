@@ -121,6 +121,13 @@ public final class PrivilegedNotificationEngine {
         }
     };
 
+    private final Map<String, String> appLabelCache = new LinkedHashMap<String, String>(128, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+            return size() > 128;
+        }
+    };
+
     public PrivilegedNotificationEngine(Context shellContext, NotificationEventSink eventSink) {
         this.shellContext = shellContext;
         this.eventSink = eventSink;
@@ -655,11 +662,19 @@ public final class PrivilegedNotificationEngine {
     }
 
     private String resolveAppLabel(String pkg) {
-        if (shellContext == null) return pkg;
+        if (shellContext == null || pkg == null) return pkg;
+        synchronized (appLabelCache) {
+            String cached = appLabelCache.get(pkg);
+            if (cached != null) return cached;
+        }
         try {
             PackageManager pm = shellContext.getPackageManager();
             ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
-            return pm.getApplicationLabel(ai).toString();
+            String label = pm.getApplicationLabel(ai).toString();
+            synchronized (appLabelCache) {
+                appLabelCache.put(pkg, label);
+            }
+            return label;
         } catch (Throwable e) {
             return pkg;
         }
@@ -744,16 +759,34 @@ public final class PrivilegedNotificationEngine {
     }
 
     private static String extractOtp(String text) {
-        boolean hasKeyword = false;
+        int kwPos = -1;
         for (String kw : OTP_KEYWORDS) {
-            if (text.contains(kw)) {
-                hasKeyword = true;
-                break;
+            int idx = text.indexOf(kw);
+            if (idx >= 0 && (kwPos < 0 || idx < kwPos)) {
+                kwPos = idx;
             }
         }
-        if (!hasKeyword) return null;
+        if (kwPos < 0) return null;
         Matcher m = OTP_DIGITS.matcher(text);
-        return m.find() ? m.group(1) : null;
+        String best = null;
+        int bestScore = Integer.MIN_VALUE;
+        while (m.find()) {
+            String cand = m.group(1);
+            int score = 100 - Math.min(90, Math.abs(m.start() - kwPos));
+            if (cand.length() == 6) score += 25;
+            if (cand.length() == 4) {
+                try {
+                    int val = Integer.parseInt(cand);
+                    if (val >= 1990 && val <= 2039) score -= 60; // De-prioritize 4-digit calendar years
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                best = cand;
+            }
+        }
+        return best;
     }
 
     private static Method findMethodByName(Class<?> cls, String name) {

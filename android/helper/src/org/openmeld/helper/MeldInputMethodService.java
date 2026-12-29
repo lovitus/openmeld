@@ -71,6 +71,20 @@ public final class MeldInputMethodService extends InputMethodService implements 
     private volatile boolean dragInProgress = false;
     private final Binder transientPermOwner = new Binder();
 
+    // Caret & binding deduplication state (`MirrorInputMethodService.java:1862-1872` parity)
+    private Boolean lastNotifiedBound = null;
+    private int lastNotifiedBoundDisplayId = -1;
+    private boolean lastCaretActive = false;
+    private int lastCaretDisplayId = -1;
+    private int lastCaretX = Integer.MIN_VALUE;
+    private int lastCaretY = Integer.MIN_VALUE;
+    private int lastCaretH = Integer.MIN_VALUE;
+    private boolean lastCaretDark = false;
+    private int lastEditorL = 0;
+    private int lastEditorT = 0;
+    private int lastEditorR = 0;
+    private int lastEditorB = 0;
+
     public static void setLatestClipboardImageUri(Uri uri) {
         latestClipboardImageUri = uri;
     }
@@ -457,11 +471,24 @@ public final class MeldInputMethodService extends InputMethodService implements 
     }
 
     private void notifyBindingState(boolean bound) {
+        notifyBindingState(bound, false);
+    }
+
+    private void notifyBindingState(boolean bound, boolean force) {
+        int dispId = currentImeDisplayId();
+        if (!force
+                && lastNotifiedBound != null
+                && lastNotifiedBound.booleanValue() == bound
+                && lastNotifiedBoundDisplayId == dispId) {
+            return;
+        }
+        lastNotifiedBound = Boolean.valueOf(bound);
+        lastNotifiedBoundDisplayId = dispId;
         try {
             JSONObject st = new JSONObject();
             st.put("type", "helper_ime_state");
             st.put("bound", bound);
-            st.put("display_id", currentImeDisplayId());
+            st.put("display_id", dispId);
             HelperWire.sendJson(st);
         } catch (Exception ignored) {
         }
@@ -557,6 +584,40 @@ public final class MeldInputMethodService extends InputMethodService implements 
             float editorBottom) {
         try {
             int displayId = currentImeDisplayId();
+            boolean dark = resolveDarkAppearance();
+            int rx = Math.round(x);
+            int ry = Math.round(y);
+            int rh = Math.round(height);
+            int el = Math.round(editorLeft);
+            int et = Math.round(editorTop);
+            int er = Math.round(editorRight);
+            int eb = Math.round(editorBottom);
+
+            // Deduplicate identical integer-pixel caret updates so 500ms cursor blinks never spam loopback/wire JSON
+            if (active == lastCaretActive
+                    && displayId == lastCaretDisplayId
+                    && (!active
+                            || (rx == lastCaretX
+                                    && ry == lastCaretY
+                                    && rh == lastCaretH
+                                    && dark == lastCaretDark
+                                    && el == lastEditorL
+                                    && et == lastEditorT
+                                    && er == lastEditorR
+                                    && eb == lastEditorB))) {
+                return;
+            }
+            lastCaretActive = active;
+            lastCaretDisplayId = displayId;
+            lastCaretX = rx;
+            lastCaretY = ry;
+            lastCaretH = rh;
+            lastCaretDark = dark;
+            lastEditorL = el;
+            lastEditorT = et;
+            lastEditorR = er;
+            lastEditorB = eb;
+
             JSONObject ev = new JSONObject();
             ev.put("type", "ime_caret_updated");
             ev.put("display_id", displayId);
@@ -564,7 +625,7 @@ public final class MeldInputMethodService extends InputMethodService implements 
             ev.put("caret_x", x);
             ev.put("caret_y", y);
             ev.put("caret_height", height);
-            ev.put("dark_appearance", resolveDarkAppearance());
+            ev.put("dark_appearance", dark);
             ev.put("editor_left", editorLeft);
             ev.put("editor_top", editorTop);
             ev.put("editor_right", editorRight);
@@ -579,11 +640,12 @@ public final class MeldInputMethodService extends InputMethodService implements 
         final String type = msg.optString("type", "");
         if ("_helper_wire_connected".equals(type)) {
             mainHandler.post(() -> {
+                lastCaretDisplayId = -1;
                 InputConnection ic = getCurrentInputConnection();
                 EditorInfo ei = getCurrentInputEditorInfo();
                 boolean bound = (ic != null && ei != null && (ei.inputType & EditorInfo.TYPE_MASK_CLASS) != 0);
                 editorActive = bound;
-                notifyBindingState(bound);
+                notifyBindingState(bound, true);
             });
             return;
         }
@@ -801,7 +863,7 @@ public final class MeldInputMethodService extends InputMethodService implements 
                 break;
             case 3: // SelectAll
                 if (!ic.performContextMenuAction(android.R.id.selectAll)) {
-                    sendCtrlKey(ic, KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON);
+                    sendCtrlKey(ic, KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
                 }
                 break;
             case 4: // SelectLeft
@@ -823,12 +885,16 @@ public final class MeldInputMethodService extends InputMethodService implements 
                 break;
             case 9: // Undo (context menu action -> Ctrl+Z fallback)
                 if (!ic.performContextMenuAction(android.R.id.undo)) {
-                    sendCtrlKey(ic, KeyEvent.KEYCODE_Z, KeyEvent.META_CTRL_ON);
+                    sendCtrlKey(ic, KeyEvent.KEYCODE_Z, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
                 }
                 break;
             case 10: // Redo (context menu action -> Ctrl+Shift+Z fallback)
                 if (!ic.performContextMenuAction(android.R.id.redo)) {
-                    sendCtrlKey(ic, KeyEvent.KEYCODE_Z, KeyEvent.META_CTRL_ON | KeyEvent.META_SHIFT_ON);
+                    sendCtrlKey(
+                            ic,
+                            KeyEvent.KEYCODE_Z,
+                            KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON
+                                    | KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON);
                 }
                 break;
             default:

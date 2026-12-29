@@ -63,6 +63,11 @@ public sealed class AndroidStreamWindow : Window
     private bool _userInteractiveResizing;
 
     // FusionWindow state
+    private const int LiveResizeThrottleMs = 85;
+    private const int FusionSessionMaxSize = 1440;
+    private const int FusionBitrateBps = 8_000_000;
+    private const int MainDisplayBitrateBps = 10_000_000;
+
     private double _zoom = 1.0;
     private bool _darkModeSyncEnabled = true;
     private bool _appConfirmedOnVirtualDisplay;
@@ -131,6 +136,7 @@ public sealed class AndroidStreamWindow : Window
 
     private byte[]? _cachedSpsPps;
     private FileStream? _recordingStream;
+    private volatile bool _isRecording;
     private readonly object _recLock = new();
 
     private readonly Button _maxRestoreCaptionBtn;
@@ -472,14 +478,10 @@ public sealed class AndroidStreamWindow : Window
         _streamHost = new StreamHostControl();
         _streamHost.FastInputGenerated += (kind, action, pointers, x1, y1, x2, y2, sx, sy, kc, meta, timingUs) =>
         {
-            if (!_isMeldVirtualApp && kind == 0 && action == 0)
+            if (!_isMeldVirtualApp && kind == 0 && action == 0 && MeldClientController.Instance.IsMcpActivelyRunning(_serial))
             {
                 // Supervised user takeover: clicking PhoneScreen while AI MCP is actively running pauses MCP
-                var steps = MeldClientController.Instance.GetMcpSteps(_serial);
-                if (steps.Count > 0 && steps[^1].State is "started" or "queued" && !MeldClientController.Instance.IsMcpPaused(_serial))
-                {
-                    MeldClientController.Instance.SetMcpPaused(_serial, true, "检测到用户点击画面，已自动暂停 AI 控机");
-                }
+                MeldClientController.Instance.SetMcpPaused(_serial, true, "检测到用户点击画面，已自动暂停 AI 控机");
             }
             if (_displayId >= 0)
             {
@@ -490,20 +492,23 @@ public sealed class AndroidStreamWindow : Window
         {
             Dispatcher.BeginInvoke(() =>
             {
-                if (_stageOverlay != null)
+                if (string.IsNullOrEmpty(comp))
                 {
-                    var vr = _streamHost.GetVideoRectDip();
-                    _stageOverlay.SyncBoundsToHost(this, _streamHost, vr);
-                    _stageOverlay.UpdateImeComposition(
-                        comp,
-                        vr,
-                        _caretX,
-                        _caretY,
-                        _caretHeight,
-                        _caretDarkAppearance,
-                        _remoteWidth,
-                        _remoteHeight);
+                    _stageOverlay?.UpdateImeComposition("", default, 0, 0, 0, true, _remoteWidth, _remoteHeight);
+                    return;
                 }
+                EnsureStageOverlay();
+                var vr = _streamHost.GetVideoRectDip();
+                _stageOverlay!.UpdateImeComposition(
+                    comp,
+                    vr,
+                    _caretX,
+                    _caretY,
+                    _caretHeight,
+                    _caretDarkAppearance,
+                    _remoteWidth,
+                    _remoteHeight);
+                _stageOverlay.SyncBoundsToHost(this, _streamHost, vr);
             });
         };
         _streamHost.ImeTextCommitted += txt =>
@@ -580,7 +585,7 @@ public sealed class AndroidStreamWindow : Window
         Content = _outerChromeBorder;
 
         // Timers
-        _resizeThrottleTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(140) };
+        _resizeThrottleTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(LiveResizeThrottleMs) };
         _resizeThrottleTimer.Tick += (_, _) =>
         {
             _resizeThrottleTimer.Stop();
@@ -636,12 +641,16 @@ public sealed class AndroidStreamWindow : Window
 
         Loaded += (_, _) =>
         {
-            MeldClientController.Instance.RegisterOpenMirrorWindow(this, _serial);
+            MeldClientController.Instance.RegisterOpenMirrorWindow(this, _serial, _isMeldVirtualApp, _packageName);
             PlaceWindowInitially();
             UpdateLayout();
             UpdatePhoneRoundedStageMask();
-            EnsureStageOverlay();
-            SyncOverlayPosition();
+            if (!_hasReceivedFirstFrame)
+            {
+                EnsureStageOverlay();
+                _stageOverlay?.ShowLaunchingVeil(_friendlyAppLabel, _appIcon);
+                SyncOverlayPosition();
+            }
             ApplyGameControlsLiveMode();
             SendInitialOpenRequestIfNeeded();
             Dispatcher.BeginInvoke(DispatcherPriority.Input, () => _streamHost.FocusNativeSurface());
@@ -656,6 +665,8 @@ public sealed class AndroidStreamWindow : Window
         PreviewKeyDown += OnWindowPreviewKeyDown;
         PreviewKeyUp += OnWindowPreviewKeyUp;
         PreviewMouseDown += OnWindowPreviewMouseDown;
+        PreviewDragOver += OnWindowPreviewDragOver;
+        DragLeave += OnWindowDragLeave;
         Drop += OnFileDroppedIntoWindow;
 
         SourceInitialized += (_, _) =>
@@ -667,10 +678,31 @@ public sealed class AndroidStreamWindow : Window
 
         MeldPreferences.Instance.CompatibilityChanged += OnGlobalCompatibilityPreferenceChanged;
         MeldClientController.Instance.ControlMessageReceived += OnControlEvent;
+        MeldClientController.Instance.FileTransferProgressChanged += OnFileTransferProgress;
         if (_displayId >= 0)
         {
             BindDisplayId(_displayId);
         }
+    }
+
+    public void PresentAndFocus()
+    {
+        if (WindowState == WindowState.Minimized)
+        {
+            WindowState = WindowState.Normal;
+        }
+        Show();
+        Activate();
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero)
+        {
+            NativeMethods.SetForegroundWindow(hwnd);
+        }
+        if (_isMeldVirtualApp && !_appConfirmedOnVirtualDisplay && !_launchRecovery.IsLaunchInFlight && _hasReceivedFirstFrame)
+        {
+            RelaunchCurrentFusionApp();
+        }
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, () => _streamHost.FocusNativeSurface());
     }
 
     private static string ExtractFriendlyAppTitle(string windowTitle, string? pkg)
@@ -1103,6 +1135,7 @@ public sealed class AndroidStreamWindow : Window
         _appIcon = newIcon;
         if (newIcon != null) Icon = newIcon;
         RefreshHeaderIconVisual();
+        MeldClientController.Instance.UpdateOpenMirrorWindowPackage(this, _serial, newPkg);
 
         string fallbackModel = MeldClientController.Instance.GetDeviceInfo(_serial)?.Model ?? _serial;
         string devName = MeldPreferences.Instance.GetDeviceDisplayName(_serial, fallbackModel);
@@ -1114,34 +1147,40 @@ public sealed class AndroidStreamWindow : Window
         ApplyGameControlsLiveMode();
         _stageOverlay?.HideRelaunchVeil();
 
-        var vp = ComputeCurrentFusionViewport(out bool pinsDensity);
+        OpenOrRebindFusionVirtualDisplay(newPkg, showLaunchingVeil: true);
+    }
+
+    private void OpenOrRebindFusionVirtualDisplay(string targetPkg, bool showLaunchingVeil)
+    {
+        if (string.IsNullOrEmpty(targetPkg)) return;
+        _appConfirmedOnVirtualDisplay = false;
         if (_displayId > 0)
         {
-            _launchRecovery.BeginLaunch(_displayId, newPkg);
-            MeldClientController.Instance.SendControl(_serial, new
-            {
-                type = "launch_app",
-                package_name = newPkg,
-                in_meld_window = true,
-                display_id = _displayId,
-                width = vp.Width,
-                height = vp.Height,
-                dpi = vp.DensityDpi
-            });
+            int oldId = _displayId;
+            _displayId = -1;
+            MeldClientController.Instance.UnregisterVideoSink(_serial, oldId);
+            MeldClientController.Instance.SendControl(_serial, new { type = "close_display", display_id = oldId });
         }
-        else
+
+        if (showLaunchingVeil)
         {
-            MeldClientController.Instance.SendControl(_serial, new
-            {
-                type = "open_meld_app_display",
-                package_name = newPkg,
-                width = vp.Width,
-                height = vp.Height,
-                dpi = vp.DensityDpi,
-                bitrate_bps = 12_000_000,
-                pins_density = pinsDensity
-            });
+            _hasReceivedFirstFrame = false;
+            EnsureStageOverlay();
+            _stageOverlay?.ShowLaunchingVeil(_friendlyAppLabel, _appIcon);
+            SyncOverlayPosition();
         }
+
+        var vp = ComputeCurrentFusionViewport(out bool pinsDensity);
+        MeldClientController.Instance.SendControl(_serial, new
+        {
+            type = "open_meld_app_display",
+            package_name = targetPkg,
+            width = vp.Width,
+            height = vp.Height,
+            dpi = vp.DensityDpi,
+            bitrate_bps = FusionBitrateBps,
+            pins_density = pinsDensity
+        });
     }
 
     private void OpenNavigationShortcutsDialog()
@@ -1317,6 +1356,22 @@ public sealed class AndroidStreamWindow : Window
             gameSub.Items.Add(mGameEdit);
             menu.Items.Add(gameSub);
 
+            if (!string.IsNullOrEmpty(_packageName))
+            {
+                string capturedPkg = _packageName!;
+                string capturedLbl = _friendlyAppLabel;
+                var mDesktopLnk = new MenuItem { Header = $"添加「{capturedLbl}」快捷方式到桌面" };
+                mDesktopLnk.Click += (_, _) =>
+                {
+                    _ = Task.Run(() =>
+                    {
+                        bool ok = MeldClientController.Instance.CreateDesktopAppShortcut(_serial, capturedPkg, capturedLbl);
+                        Dispatcher.BeginInvoke(() => ShowSurfaceHud(ok ? $"已在桌面创建「{capturedLbl}」快捷方式" : "创建桌面快捷方式失败"));
+                    });
+                };
+                menu.Items.Add(mDesktopLnk);
+            }
+
             menu.Items.Add(new Separator());
         }
 
@@ -1442,10 +1497,11 @@ public sealed class AndroidStreamWindow : Window
             type = "set_ime_bridge_enabled",
             enabled = !active && _imeBridgeEnabled
         });
+        if (!active && _stageOverlay == null) return;
         EnsureStageOverlay();
         var vr = _streamHost.GetVideoRectDip();
-        _stageOverlay?.SyncBoundsToHost(this, _streamHost, vr);
         _stageOverlay?.SetGameControlsState(active ? _gameProfile : null, editMode: false, vr);
+        SyncOverlayPosition();
     }
 
     private void EnterGameControlsEditMode()
@@ -1609,7 +1665,7 @@ public sealed class AndroidStreamWindow : Window
                 width = vp.Width,
                 height = vp.Height,
                 dpi = vp.DensityDpi,
-                bitrate_bps = 12_000_000,
+                bitrate_bps = FusionBitrateBps,
                 pins_density = pinsDensity
             });
         }
@@ -1618,8 +1674,8 @@ public sealed class AndroidStreamWindow : Window
             MeldClientController.Instance.SendControl(_serial, new
             {
                 type = "open_main_display",
-                max_size = 1920,
-                bitrate_bps = 12_000_000,
+                max_size = 1600,
+                bitrate_bps = MainDisplayBitrateBps,
                 max_fps = 60
             });
         }
@@ -1664,7 +1720,7 @@ public sealed class AndroidStreamWindow : Window
             physH * superSample,
             scaleX * superSample,
             _zoom,
-            1600);
+            FusionSessionMaxSize);
     }
 
     private void PlaceWindowInitially()
@@ -1766,14 +1822,19 @@ public sealed class AndroidStreamWindow : Window
     private void SyncOverlayPosition()
     {
         if (_stageOverlay == null) return;
+        if (!_stageOverlay.HasActiveLayers)
+        {
+            if (_stageOverlay.IsVisible) _stageOverlay.Hide();
+            return;
+        }
         _stageOverlay.SyncBoundsToHost(this, _streamHost, _streamHost.GetVideoRectDip());
     }
 
     private void ShowSurfaceHud(string message)
     {
         EnsureStageOverlay();
-        SyncOverlayPosition();
         _stageOverlay?.ShowHudFeedback(message);
+        SyncOverlayPosition();
     }
 
     public void BindDisplayId(int displayId)
@@ -1785,21 +1846,28 @@ public sealed class AndroidStreamWindow : Window
         _displayId = displayId;
         _cumulativeVideoBytes = 0;
         _lastAckedVideoBytes = 0;
-        MeldClientController.Instance.RegisterVideoSink(_serial, _displayId, OnVideoPacket);
+        MeldClientController.Instance.RegisterRawVideoSink(_serial, _displayId, OnRawVideoFrame);
     }
 
-    private void OnVideoPacket(VideoPacket pkt)
+    private unsafe void OnRawVideoFrame(IntPtr nalPtr, int nalLen, long ptsUs, int width, int height, bool isKeyframe, bool isConfig)
     {
-        if (pkt.IsConfig)
+        if (nalPtr == IntPtr.Zero || nalLen <= 0) return;
+        if (isConfig)
         {
-            _cachedSpsPps = pkt.NalBytes;
+            byte[] cfgCopy = new byte[nalLen];
+            Marshal.Copy(nalPtr, cfgCopy, 0, nalLen);
+            _cachedSpsPps = cfgCopy;
         }
-        Interlocked.Add(ref _cumulativeVideoBytes, (ulong)pkt.NalBytes.Length);
-        lock (_recLock)
+
+        Interlocked.Add(ref _cumulativeVideoBytes, (ulong)nalLen);
+        if (_isRecording)
         {
-            _recordingStream?.Write(pkt.NalBytes, 0, pkt.NalBytes.Length);
+            lock (_recLock)
+            {
+                _recordingStream?.Write(new ReadOnlySpan<byte>((void*)nalPtr, nalLen));
+            }
         }
-        _streamHost.SubmitH264Nal(pkt.NalBytes, pkt.PtsUs, pkt.Width, pkt.Height);
+        _streamHost.SubmitH264NalPtr(nalPtr, nalLen, ptsUs, width, height);
     }
 
     private void FlushCoalescedFrameAck()
@@ -1832,6 +1900,7 @@ public sealed class AndroidStreamWindow : Window
         _aspect = (double)vw / vh;
         _hasReceivedFirstFrame = true;
         _resBadgeText.Text = $"{vw}×{vh}";
+        _stageOverlay?.HideLaunchingVeil();
 
         if (_isMeldVirtualApp)
         {
@@ -1944,20 +2013,15 @@ public sealed class AndroidStreamWindow : Window
     private void ScheduleThrottledFusionResize()
     {
         if (!_isMeldVirtualApp || _displayId <= 0) return;
-        EnsureStageOverlay();
-        _stageOverlay?.ShowResizeBadge();
-        _resizeBadgeSettleTimer.Stop();
-        _resizeBadgeSettleTimer.Start();
-
         var elapsed = DateTimeOffset.UtcNow - _lastLiveResizeSentAt;
-        if (elapsed >= TimeSpan.FromMilliseconds(140))
+        if (elapsed >= TimeSpan.FromMilliseconds(LiveResizeThrottleMs))
         {
             _resizeThrottleTimer.Stop();
             RequestMeldDisplayResizeToMatchSurface();
         }
         else if (!_resizeThrottleTimer.IsEnabled)
         {
-            _resizeThrottleTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(16, 140 - elapsed.TotalMilliseconds));
+            _resizeThrottleTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(16, LiveResizeThrottleMs - elapsed.TotalMilliseconds));
             _resizeThrottleTimer.Start();
         }
     }
@@ -1974,10 +2038,7 @@ public sealed class AndroidStreamWindow : Window
 
         _lastLiveResizeSentAt = DateTimeOffset.UtcNow;
         _pendingResizeTarget = vp;
-        EnsureStageOverlay();
-        _stageOverlay?.ShowResizeBadge($"正在适配高清分辨率 {vp.Width}×{vp.Height}...");
-        _resizeBadgeSettleTimer.Stop();
-        _resizeBadgeSettleTimer.Start();
+        _resBadgeText.Text = $"{vp.Width}×{vp.Height}";
 
         MeldClientController.Instance.SendControl(_serial, new
         {
@@ -2243,6 +2304,8 @@ public sealed class AndroidStreamWindow : Window
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (_stageOverlay is { IsGameEditMode: true }) return;
+
         Key key = e.Key == Key.System ? e.SystemKey : e.Key;
         if (key == Key.F11 && Keyboard.Modifiers == ModifierKeys.None)
         {
@@ -2313,7 +2376,7 @@ public sealed class AndroidStreamWindow : Window
 
     private void OnWindowPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
-        if (_displayId < 0) return;
+        if (_displayId < 0 || !_streamHost.IsMouseOver) return;
         ShortcutMouseButton? mb = e.ChangedButton switch
         {
             MouseButton.Right => ShortcutMouseButton.Right,
@@ -2340,16 +2403,24 @@ public sealed class AndroidStreamWindow : Window
         {
             Clipboard.SetImage(bmp);
             MeldClientController.Instance.ClipboardLedger.RecordWrite(NativeMethods.GetClipboardSequenceNumber());
-            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "OpenMeld", "Screenshots");
-            Directory.CreateDirectory(dir);
+            ShowSurfaceHud("无损截图已复制到剪贴板，正在后台保存...");
+
             string safe = string.Concat((_packageName ?? "PhoneScreen").Where(char.IsLetterOrDigit));
-            string file = Path.Combine(dir, $"{safe}_{DateTime.Now:yyyyMMdd_HHmmss}.png");
-            using var fs = new FileStream(file, FileMode.Create);
-            var enc = new PngBitmapEncoder();
-            enc.Frames.Add(BitmapFrame.Create(bmp));
-            enc.Save(fs);
-            ShowSurfaceHud("无损截图已复制到剪贴板并保存");
-            MeldClientController.Instance.Log($"已保存无损截图并复制到剪贴板: {file}");
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "OpenMeld", "Screenshots");
+                    Directory.CreateDirectory(dir);
+                    string file = Path.Combine(dir, $"{safe}_{DateTime.Now:yyyyMMdd_HHmmss}.png");
+                    using var fs = new FileStream(file, FileMode.Create);
+                    var enc = new PngBitmapEncoder();
+                    enc.Frames.Add(BitmapFrame.Create(bmp));
+                    enc.Save(fs);
+                    MeldClientController.Instance.Log($"已保存无损截图并复制到剪贴板: {file}");
+                }
+                catch { }
+            });
         }
         catch { }
     }
@@ -2369,11 +2440,13 @@ public sealed class AndroidStreamWindow : Window
                 {
                     _recordingStream.Write(_cachedSpsPps, 0, _cachedSpsPps.Length);
                 }
+                _isRecording = true;
                 ShowSurfaceHud("已开始硬件 H.264 视频流录制");
                 MeldClientController.Instance.Log($"已开始零损耗硬件流录屏: {path}");
             }
             else
             {
+                _isRecording = false;
                 string saved = _recordingStream.Name;
                 _recordingStream.Flush();
                 _recordingStream.Dispose();
@@ -2388,34 +2461,7 @@ public sealed class AndroidStreamWindow : Window
     {
         if (!_isMeldVirtualApp || string.IsNullOrEmpty(_packageName)) return;
         _stageOverlay?.HideRelaunchVeil();
-        var vp = ComputeCurrentFusionViewport(out bool pinsDensity);
-        if (_displayId > 0)
-        {
-            _launchRecovery.BeginLaunch(_displayId, _packageName);
-            MeldClientController.Instance.SendControl(_serial, new
-            {
-                type = "launch_app",
-                package_name = _packageName,
-                in_meld_window = true,
-                display_id = _displayId,
-                width = vp.Width,
-                height = vp.Height,
-                dpi = vp.DensityDpi
-            });
-        }
-        else
-        {
-            MeldClientController.Instance.SendControl(_serial, new
-            {
-                type = "open_meld_app_display",
-                package_name = _packageName,
-                width = vp.Width,
-                height = vp.Height,
-                dpi = vp.DensityDpi,
-                bitrate_bps = 12_000_000,
-                pins_density = pinsDensity
-            });
-        }
+        OpenOrRebindFusionVirtualDisplay(_packageName, showLaunchingVeil: false);
         _streamHost.FocusNativeSurface();
     }
 
@@ -2472,28 +2518,22 @@ public sealed class AndroidStreamWindow : Window
             {
                 Dispatcher.BeginInvoke(() =>
                 {
-                    var vp = ComputeCurrentFusionViewport(out _);
                     MeldClientController.Instance.Log($"FusionLaunchRecovery: 检测到 {_packageName} 启动首屏回退，自动重拉起一次");
-                    MeldClientController.Instance.SendControl(_serial, new
+                    if (!string.IsNullOrEmpty(_packageName))
                     {
-                        type = "launch_app",
-                        package_name = _packageName,
-                        in_meld_window = true,
-                        display_id = _displayId,
-                        width = vp.Width,
-                        height = vp.Height,
-                        dpi = vp.DensityDpi
-                    });
+                        OpenOrRebindFusionVirtualDisplay(_packageName, showLaunchingVeil: false);
+                    }
                 });
             }
             else if (parsedState is MirrorDisplayTask.Home or MirrorDisplayTask.Empty
                      && (_appConfirmedOnVirtualDisplay || !_launchRecovery.IsLaunchInFlight))
             {
+                _appConfirmedOnVirtualDisplay = false;
                 Dispatcher.BeginInvoke(() =>
                 {
                     EnsureStageOverlay();
-                    SyncOverlayPosition();
                     _stageOverlay?.ShowRelaunchVeil(_friendlyAppLabel, _appIcon, RelaunchCurrentFusionApp);
+                    SyncOverlayPosition();
                 });
             }
         }
@@ -2533,8 +2573,10 @@ public sealed class AndroidStreamWindow : Window
                 bool isSecure = node["is_secure"]?.GetValue<bool>() ?? false;
                 Dispatcher.BeginInvoke(() =>
                 {
+                    if (!isSecure && _stageOverlay == null) return;
                     EnsureStageOverlay();
                     _stageOverlay?.SetSecureWindow(isSecure);
+                    SyncOverlayPosition();
                 });
             }
         }
@@ -2613,8 +2655,39 @@ public sealed class AndroidStreamWindow : Window
         _streamHost.FocusNativeSurface();
     }
 
+    private void OnFileTransferProgress(string serial, string fileName, long doneBytes, long totalBytes, bool completed)
+    {
+        if (serial != _serial || !completed) return;
+        // Surface HUD feedback is shown on drop completion; no extra per-chunk overlay wakeups so DirectFlip stays uninterrupted.
+    }
+
+    private void OnWindowPreviewDragOver(object sender, DragEventArgs e)
+    {
+        if (!e.Data.GetDataPresent(DataFormats.FileDrop)
+            || e.Data.GetData(DataFormats.FileDrop) is not string[] files
+            || files.Length == 0)
+        {
+            return;
+        }
+        bool isPkg = files.Any(f => Path.GetExtension(f).ToLowerInvariant() is ".apk" or ".apks" or ".apkm" or ".xapk");
+        string hint = isPkg
+            ? (files.Length > 1 ? $"松开打开批量安装队列 ({files.Length} 个安装包)" : "松开打开 APK / XAPK 安装包检查器")
+            : $"松开将 {files.Length} 个文件发送至手机 Download/OpenMeld";
+        EnsureStageOverlay();
+        _stageOverlay?.SetDropTargetHighlight(true, hint);
+        SyncOverlayPosition();
+        e.Effects = DragDropEffects.Copy;
+        e.Handled = true;
+    }
+
+    private void OnWindowDragLeave(object sender, DragEventArgs e)
+    {
+        _stageOverlay?.SetDropTargetHighlight(false);
+    }
+
     private void OnFileDroppedIntoWindow(object sender, DragEventArgs e)
     {
+        _stageOverlay?.SetDropTargetHighlight(false);
         if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
         if (e.Data.GetData(DataFormats.FileDrop) is not string[] files || files.Length == 0) return;
 
@@ -2687,7 +2760,9 @@ public sealed class AndroidStreamWindow : Window
         MeldClientController.Instance.UnregisterOpenMirrorWindow(this);
         MeldPreferences.Instance.CompatibilityChanged -= OnGlobalCompatibilityPreferenceChanged;
         MeldClientController.Instance.ControlMessageReceived -= OnControlEvent;
+        MeldClientController.Instance.FileTransferProgressChanged -= OnFileTransferProgress;
 
+        _isRecording = false;
         if (_stageOverlay != null)
         {
             try { _stageOverlay.Close(); } catch { }

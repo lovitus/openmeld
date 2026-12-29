@@ -206,7 +206,14 @@ pub async fn start_web_desktop_host(
         .route("/ws", get(ws_handler))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    let tcp_sock = if bind_addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    let _ = tcp_sock.set_nodelay(true);
+    tcp_sock.bind(bind_addr)?;
+    let listener = tcp_sock.listen(1024)?;
     let local_addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
@@ -233,7 +240,8 @@ async fn serve_index() -> Response {
     (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
+            (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+            (header::PRAGMA, "no-cache"),
         ],
         SELF_CONTAINED_INDEX_HTML,
     )
@@ -244,7 +252,8 @@ async fn serve_js() -> Response {
     (
         [
             (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
+            (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+            (header::PRAGMA, "no-cache"),
         ],
         SELF_CONTAINED_APP_JS,
     )
@@ -255,7 +264,8 @@ async fn serve_css() -> Response {
     (
         [
             (header::CONTENT_TYPE, "text/css; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
+            (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+            (header::PRAGMA, "no-cache"),
         ],
         SELF_CONTAINED_STYLES_CSS,
     )
@@ -496,7 +506,8 @@ async fn handle_browser_ws(socket: WebSocket, st: WebDesktopState, serial_pref: 
                 if bin.first().copied() == Some(0x0A) && bin.len() > 1 {
                     let _ = sess.send_call_audio_uplink(&bin[1..]);
                 } else if bin.first().copied() == Some(0x04) && bin.len() > 1 {
-                    if let Ok(inp) = FastInputEvent::parse(Bytes::copy_from_slice(&bin[1..])) {
+                    let zero_copy_payload = Bytes::from(bin).slice(1..);
+                    if let Ok(inp) = FastInputEvent::parse(zero_copy_payload) {
                         let _ = sess.send_fast_input(inp);
                     }
                 }
@@ -907,6 +918,31 @@ const SELF_CONTAINED_APP_JS: &str = r#"(() => {
     }
   }
 
+  // Reusable 44-byte binary FastInput packet ([0x04, ...43-byte Big-Endian FastInputEvent])
+  // eliminating JSON.stringify + Rust JSON parse overhead on every pointer/wheel/key event.
+  const fastInputScratch = new ArrayBuffer(44);
+  const fastInputBytes = new Uint8Array(fastInputScratch);
+  const fastInputView = new DataView(fastInputScratch);
+  fastInputBytes[0] = 0x04;
+
+  function sendFastInputBinary(kind, displayId, action, pointerCount, x1, y1, x2, y2, scrollX, scrollY, keycode, metaState, timingUs) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    fastInputBytes[1] = kind & 0xFF;
+    fastInputView.setInt32(2, displayId | 0, false);
+    fastInputBytes[6] = action & 0xFF;
+    fastInputBytes[7] = pointerCount & 0xFF;
+    fastInputView.setFloat32(8, x1, false);
+    fastInputView.setFloat32(12, y1, false);
+    fastInputView.setFloat32(16, x2, false);
+    fastInputView.setFloat32(20, y2, false);
+    fastInputView.setFloat32(24, scrollX, false);
+    fastInputView.setFloat32(28, scrollY, false);
+    fastInputView.setInt32(32, keycode | 0, false);
+    fastInputView.setInt32(36, metaState | 0, false);
+    fastInputView.setUint32(40, timingUs >>> 0, false);
+    ws.send(fastInputScratch);
+  }
+
   // Extract exact WebCodecs codec string (e.g. avc1.42C029 / avc1.64002A) from Annex-B SPS NAL (type 7)
   function deriveAvcCodecFromAnnexB(nal) {
     for (let i = 0; i + 7 < nal.length; i++) {
@@ -1034,9 +1070,13 @@ const SELF_CONTAINED_APP_JS: &str = r#"(() => {
       }
     });
     try {
-      wObj.decoder.configure({ codec: codecStr, optimizeForLatency: true });
+      wObj.decoder.configure({ codec: codecStr, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" });
     } catch (_) {
-      wObj.decoder.configure({ codec: "avc1.42E028", optimizeForLatency: true });
+      try {
+        wObj.decoder.configure({ codec: codecStr, optimizeForLatency: true });
+      } catch (_) {
+        wObj.decoder.configure({ codec: "avc1.42E028", optimizeForLatency: true });
+      }
     }
   }
 
@@ -1044,6 +1084,9 @@ const SELF_CONTAINED_APP_JS: &str = r#"(() => {
     if (bytes.length < 18 || bytes[0] !== 0x02) return;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const displayId = view.getInt32(1, false);
+    const ptsHi = view.getInt32(5, false);
+    const ptsLo = view.getUint32(9, false);
+    const ptsUs = ptsHi >= 0 ? (ptsHi * 4294967296 + ptsLo) : Math.trunc(performance.now() * 1000);
     const flags = bytes[13];
     const width = view.getUint16(14, false);
     const height = view.getUint16(16, false);
@@ -1095,7 +1138,7 @@ const SELF_CONTAINED_APP_JS: &str = r#"(() => {
     try {
       wObj.decoder.decode(new EncodedVideoChunk({
         type: isKey ? "key" : "delta",
-        timestamp: Math.trunc(performance.now() * 1000),
+        timestamp: ptsUs,
         data: chunkData
       }));
       if (isKey) wObj.awaitingKey = false;
@@ -1142,19 +1185,25 @@ const SELF_CONTAINED_APP_JS: &str = r#"(() => {
     windowsLayer.appendChild(winEl);
 
     const canvas = winEl.querySelector("canvas");
+    const canvasWrap = winEl.querySelector(".meld-canvas-wrap");
+    const ctx2d = canvas.getContext("2d", { alpha: false, desynchronized: true }) || canvas.getContext("2d");
     const wObj = {
       displayId,
       winEl,
       canvas,
-      ctx: canvas.getContext("2d"),
+      ctx: ctx2d,
       decoder: null,
       spsPps: bufferedConfigByDisplay.get(displayId) || null,
       codecStr: null,
       awaitingKey: true,
       hasRenderedFrame: false,
       fallbackTimer: null,
+      resizeTimer: null,
+      resizeObserver: null,
       remoteW: 1080,
       remoteH: 2340,
+      lastSentX: -1,
+      lastSentY: -1,
       downAtMs: 0
     };
 
@@ -1186,7 +1235,7 @@ const SELF_CONTAINED_APP_JS: &str = r#"(() => {
     });
     bar.addEventListener("pointerup", () => { dragging = false; });
 
-    let pointerDown = false;
+    let activePointerId = null;
     const mapPoint = (e) => {
       const r = canvas.getBoundingClientRect();
       const cw = r.width || 1;
@@ -1206,44 +1255,97 @@ const SELF_CONTAINED_APP_JS: &str = r#"(() => {
       return [nx * wObj.remoteW, ny * wObj.remoteH];
     };
 
+    const emitKeyTap = (kc) => {
+      const disp = Math.max(0, wObj.displayId);
+      sendFastInputBinary(2, disp, 0, 0, 0, 0, 0, 0, 0, 0, kc, 0, 0);
+      sendFastInputBinary(2, disp, 1, 0, 0, 0, 0, 0, 0, 0, kc, 0, 1000);
+    };
+
     const emitPointer = (kind, action, e) => {
       if (wObj.displayId < 0) return;
       const [x1, y1] = mapPoint(e);
+      if (kind === 5) {
+        if ((ws && ws.bufferedAmount > 65536) || (Math.abs(x1 - wObj.lastSentX) < 0.75 && Math.abs(y1 - wObj.lastSentY) < 0.75)) {
+          return;
+        }
+      }
+      wObj.lastSentX = x1;
+      wObj.lastSentY = y1;
       const timingUs = action === 0 ? 0 : Math.max(1, Math.trunc((performance.now() - wObj.downAtMs) * 1000));
-      sendJson({
-        kind, display_id: wObj.displayId, action, pointer_count: 1,
-        x1, y1, x2: 0, y2: 0, scroll_x: 0, scroll_y: 0, keycode: 0, meta_state: 0, timing_us: timingUs
-      });
+      sendFastInputBinary(kind, wObj.displayId, action, 1, x1, y1, 0, 0, 0, 0, 0, 0, timingUs);
     };
 
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
     canvas.addEventListener("pointerdown", (e) => {
-      pointerDown = true;
+      if (e.button === 2) {
+        e.preventDefault();
+        emitKeyTap(4); // Right-click -> Android Back
+        return;
+      }
+      if (e.button !== 0 && e.pointerType === "mouse") return;
+      activePointerId = e.pointerId;
       wObj.downAtMs = performance.now();
-      canvas.setPointerCapture(e.pointerId);
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
       emitPointer(0, 0, e);
     });
     canvas.addEventListener("pointermove", (e) => {
-      if (pointerDown) emitPointer(0, 2, e);
-      else emitPointer(5, 2, e);
+      if (activePointerId === e.pointerId) emitPointer(0, 2, e);
+      else if (activePointerId === null && e.pointerType === "mouse") emitPointer(5, 2, e);
     });
     canvas.addEventListener("pointerup", (e) => {
-      if (!pointerDown) return;
-      pointerDown = false;
+      if (activePointerId !== e.pointerId) return;
+      activePointerId = null;
       emitPointer(0, 1, e);
       if (!hasWebCodecs && wObj.displayId >= 0) {
-        setTimeout(() => sendJson({ web_op: "canvas_snapshot", display_id: wObj.displayId }), 250);
+        setTimeout(() => sendJson({ web_op: "canvas_snapshot", display_id: wObj.displayId }), 200);
       }
     });
+    const cancelPointer = (e) => {
+      if (activePointerId === null || (e && e.pointerId !== undefined && activePointerId !== e.pointerId)) return;
+      activePointerId = null;
+      if (wObj.displayId >= 0) {
+        const timingUs = Math.max(1, Math.trunc((performance.now() - wObj.downAtMs) * 1000));
+        sendFastInputBinary(0, wObj.displayId, 3, 1, wObj.lastSentX > 0 ? wObj.lastSentX : 0, wObj.lastSentY > 0 ? wObj.lastSentY : 0, 0, 0, 0, 0, 0, 0, timingUs);
+      }
+    };
+    canvas.addEventListener("pointercancel", cancelPointer);
+    canvas.addEventListener("lostpointercapture", cancelPointer);
+
     canvas.addEventListener("wheel", (e) => {
       e.preventDefault();
       if (wObj.displayId < 0) return;
       const [x1, y1] = mapPoint(e);
-      sendJson({
-        kind: 1, display_id: wObj.displayId, action: 2, pointer_count: 1,
-        x1, y1, x2: 0, y2: 0, scroll_x: -e.deltaX / 120, scroll_y: -e.deltaY / 120,
-        keycode: 0, meta_state: 0, timing_us: 0
-      });
+      const scale = e.deltaMode === 1 ? (1 / 3) : (e.deltaMode === 2 ? 1 : (1 / 120));
+      sendFastInputBinary(1, wObj.displayId, 2, 1, x1, y1, 0, 0, -e.deltaX * scale, -e.deltaY * scale, 0, 0, 0);
     }, { passive: false });
+
+    if (typeof ResizeObserver === "function" && canvasWrap) {
+      let lastReqW = 0, lastReqH = 0;
+      wObj.resizeObserver = new ResizeObserver((entries) => {
+        if (wObj.displayId <= 0 || !entries.length) return;
+        const cr = entries[0].contentRect;
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const targetW = Math.min(1600, Math.max(320, Math.round((cr.width * dpr) / 8) * 8));
+        const targetH = Math.min(1600, Math.max(320, Math.round((cr.height * dpr) / 8) * 8));
+        if (targetW === lastReqW && targetH === lastReqH) return;
+        if (wObj.resizeTimer) clearTimeout(wObj.resizeTimer);
+        wObj.resizeTimer = setTimeout(() => {
+          if (wObj.displayId > 0) {
+            lastReqW = targetW;
+            lastReqH = targetH;
+            sendJson({
+              type: "resize_virtual_display",
+              display_id: wObj.displayId,
+              width: targetW,
+              height: targetH,
+              dpi: 240,
+              pins_density: false
+            });
+          }
+        }, 90);
+      });
+      wObj.resizeObserver.observe(canvasWrap);
+    }
 
     const imeInput = winEl.querySelector(".ime-input");
     const commitIme = () => {
@@ -1260,9 +1362,7 @@ const SELF_CONTAINED_APP_JS: &str = r#"(() => {
     winEl.querySelectorAll("[data-key]").forEach((btn) => {
       btn.onclick = () => {
         const kc = parseInt(btn.getAttribute("data-key"), 10);
-        const disp = Math.max(0, wObj.displayId);
-        sendJson({ kind: 2, display_id: disp, action: 0, pointer_count: 0, x1: 0, y1: 0, x2: 0, y2: 0, scroll_x: 0, scroll_y: 0, keycode: kc, meta_state: 0, timing_us: 0 });
-        sendJson({ kind: 2, display_id: disp, action: 1, pointer_count: 0, x1: 0, y1: 0, x2: 0, y2: 0, scroll_x: 0, scroll_y: 0, keycode: kc, meta_state: 0, timing_us: 1000 });
+        emitKeyTap(kc);
       };
     });
 
@@ -1275,6 +1375,8 @@ const SELF_CONTAINED_APP_JS: &str = r#"(() => {
 
     winEl.querySelector(".close-win").onclick = () => {
       if (wObj.fallbackTimer) clearInterval(wObj.fallbackTimer);
+      if (wObj.resizeTimer) clearTimeout(wObj.resizeTimer);
+      if (wObj.resizeObserver) { try { wObj.resizeObserver.disconnect(); } catch (_) {} }
       if (wObj.displayId > 0) sendJson({ type: "close_display", display_id: wObj.displayId });
       if (wObj.displayId >= 0) windows.delete(wObj.displayId);
       if (wObj.decoder) { try { wObj.decoder.close(); } catch (_) {} }

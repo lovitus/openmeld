@@ -111,11 +111,8 @@ struct WasapiAudioPlayer {
     std::atomic<bool> endpointChanged{ false };
 
     std::mutex queueMtx;
-    struct PcmChunk {
-        std::vector<uint8_t> bytes;
-        size_t readOffset = 0;
-    };
-    std::deque<PcmChunk> queue;
+    std::vector<uint8_t> ringBuf;
+    size_t ringHead = 0;
     size_t queuedBytes = 0;
     bool buffering = true;
     ULONGLONG firstBufferedTickMs = 0;
@@ -134,10 +131,14 @@ struct WasapiAudioPlayer {
             1u,
             static_cast<uint32_t>((static_cast<uint64_t>(sampleRate) * 120ULL) / 1000ULL));
         primeBytes = primeFrames * bytesPerFrame;
-        // ~400 ms max buffered backlog (1:1 bounded low-latency queue)
+        // ~400 ms max buffered backlog (1:1 bounded low-latency queue, pre-allocated ring buffer for 0 runtime mallocs)
         maxQueuedBytes = (std::max)(
             primeBytes * 3u,
             static_cast<uint32_t>((static_cast<uint64_t>(sampleRate) * bytesPerFrame * 4ULL) / 10ULL));
+        maxQueuedBytes = (maxQueuedBytes / bytesPerFrame) * bytesPerFrame;
+        ringBuf.assign(maxQueuedBytes, 0u);
+        ringHead = 0;
+        queuedBytes = 0;
 
         float safeInit = (std::isnan(initialSafeVolume) || initialSafeVolume < 0.0f)
             ? kMandatoryInitialSafeVolumeCap
@@ -172,17 +173,31 @@ struct WasapiAudioPlayer {
 
         {
             std::lock_guard<std::mutex> lk(queueMtx);
+            const size_t cap = ringBuf.size();
+            if (cap == 0u) return -1;
             bool wasEmpty = (queuedBytes == 0u);
-            while (!queue.empty() && (queuedBytes + alignedBytes > maxQueuedBytes)) {
-                size_t frontRem = queue.front().bytes.size() - queue.front().readOffset;
-                queuedBytes = (queuedBytes >= frontRem) ? (queuedBytes - frontRem) : 0u;
-                queue.pop_front();
+
+            const uint8_t* src = pcm;
+            size_t toWrite = alignedBytes;
+            if (toWrite > cap) {
+                size_t skip = ((toWrite - cap) / bytesPerFrame) * bytesPerFrame;
+                src += skip;
+                toWrite -= skip;
             }
-            PcmChunk chunk{};
-            chunk.bytes.assign(pcm, pcm + alignedBytes);
-            chunk.readOffset = 0;
-            queuedBytes += alignedBytes;
-            queue.push_back(std::move(chunk));
+            if (queuedBytes + toWrite > cap) {
+                size_t drop = (queuedBytes + toWrite) - cap;
+                ringHead = (ringHead + drop) % cap;
+                queuedBytes -= drop;
+            }
+
+            size_t tail = (ringHead + queuedBytes) % cap;
+            size_t firstPart = (std::min)(toWrite, cap - tail);
+            std::memcpy(ringBuf.data() + tail, src, firstPart);
+            if (toWrite > firstPart) {
+                std::memcpy(ringBuf.data(), src + firstPart, toWrite - firstPart);
+            }
+            queuedBytes += toWrite;
+
             if (wasEmpty || firstBufferedTickMs == 0ULL) {
                 firstBufferedTickMs = GetTickCount64();
             }
@@ -210,7 +225,7 @@ struct WasapiAudioPlayer {
 
     void ClearQueue() {
         std::lock_guard<std::mutex> lk(queueMtx);
-        queue.clear();
+        ringHead = 0;
         queuedBytes = 0;
         buffering = true;
         firstBufferedTickMs = 0;
@@ -220,27 +235,27 @@ struct WasapiAudioPlayer {
         uint32_t written = 0;
         {
             std::lock_guard<std::mutex> lk(queueMtx);
+            const size_t cap = ringBuf.size();
             if (buffering) {
                 bool ready = (queuedBytes >= primeBytes)
                     || (queuedBytes >= bytesPerFrame && firstBufferedTickMs != 0ULL
                         && (GetTickCount64() - firstBufferedTickMs >= 140ULL));
-                if (!ready) {
+                if (!ready || cap == 0u) {
                     std::memset(dst, 0, maxBytes);
                     return 0u;
                 }
                 buffering = false;
             }
-            while (written < maxBytes && !queue.empty()) {
-                auto& front = queue.front();
-                size_t avail = front.bytes.size() - front.readOffset;
-                size_t take = (std::min)(avail, static_cast<size_t>(maxBytes - written));
-                std::memcpy(dst + written, front.bytes.data() + front.readOffset, take);
-                written += static_cast<uint32_t>(take);
-                front.readOffset += take;
-                queuedBytes = (queuedBytes >= take) ? (queuedBytes - take) : 0u;
-                if (front.readOffset >= front.bytes.size()) {
-                    queue.pop_front();
+            size_t take = (std::min)(queuedBytes, static_cast<size_t>(maxBytes));
+            if (take > 0u && cap > 0u) {
+                size_t firstPart = (std::min)(take, cap - ringHead);
+                std::memcpy(dst, ringBuf.data() + ringHead, firstPart);
+                if (take > firstPart) {
+                    std::memcpy(dst + firstPart, ringBuf.data(), take - firstPart);
                 }
+                ringHead = (ringHead + take) % cap;
+                queuedBytes -= take;
+                written = static_cast<uint32_t>(take);
             }
             if (written < maxBytes) {
                 // Re-arm 120ms prime cushion on underrun (1:1 AudioPlayer.Dequeue)
@@ -286,7 +301,16 @@ struct WasapiAudioPlayer {
         if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &out.device)) || !out.device) {
             return false;
         }
-        if (FAILED(out.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &out.client)) || !out.client) {
+        ComPtr<IAudioClient2> client2;
+        if (SUCCEEDED(out.device->Activate(__uuidof(IAudioClient2), CLSCTX_ALL, nullptr, &client2)) && client2) {
+            AudioClientProperties props{};
+            props.cbSize = sizeof(AudioClientProperties);
+            props.bIsOffload = FALSE;
+            props.eCategory = AudioCategory_Media;
+            props.Options = AUDCLNT_STREAMOPTIONS_NONE;
+            client2->SetClientProperties(&props);
+            out.client = client2;
+        } else if (FAILED(out.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &out.client)) || !out.client) {
             out.Close();
             return false;
         }
@@ -907,6 +931,7 @@ struct WasapiCallAudioEngine {
                 }
 
                 if (captureStream.active && (waitRc == WAIT_OBJECT_0 + 3 || waitRc == WAIT_TIMEOUT)) {
+                    std::vector<uint8_t> captureScratch;
                     while (true) {
                         UINT32 nextPacketFrames = 0;
                         if (FAILED(captureStream.capture->GetNextPacketSize(&nextPacketFrames))) {
@@ -922,15 +947,23 @@ struct WasapiCallAudioEngine {
                             needReopen = true;
                             break;
                         }
+                        uint32_t packetBytes = framesRead * 2u;
                         bool isSilent = ((capFlags & AUDCLNT_BUFFERFLAGS_SILENT) != 0) || (capData == nullptr);
-                        uplinkFramer.Append(
-                            isSilent ? nullptr : capData,
-                            framesRead * 2u,
-                            muted.load(),
-                            uplinkCb);
-                        if (FAILED(captureStream.capture->ReleaseBuffer(framesRead))) {
+                        if (!isSilent && packetBytes > 0u) {
+                            captureScratch.assign(capData, capData + packetBytes);
+                        }
+                        // Release WASAPI capture DMA buffer immediately BEFORE invoking external FFI uplinkCb!
+                        HRESULT hrRel = captureStream.capture->ReleaseBuffer(framesRead);
+                        if (FAILED(hrRel)) {
                             needReopen = true;
                             break;
+                        }
+                        if (packetBytes > 0u) {
+                            uplinkFramer.Append(
+                                isSilent ? nullptr : captureScratch.data(),
+                                packetBytes,
+                                muted.load(),
+                                uplinkCb);
                         }
                     }
                 }

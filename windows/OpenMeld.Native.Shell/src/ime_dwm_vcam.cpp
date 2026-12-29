@@ -11,33 +11,39 @@ OM_API void om_ime_set_caret_pos(HWND hwnd, int caret_x, int caret_y, int caret_
     HIMC himc = ImmGetContext(hwnd);
     if (!himc) return;
 
+    int safeX = (caret_x >= 0) ? caret_x : 0;
+    int safeY = (caret_y >= 0) ? caret_y : 0;
+    int safeH = (caret_height > 0) ? caret_height : 22;
+
     COMPOSITIONFORM cf{};
     cf.dwStyle = CFS_POINT;
-    cf.ptCurrentPos.x = caret_x;
-    cf.ptCurrentPos.y = caret_y;
+    cf.ptCurrentPos.x = safeX;
+    cf.ptCurrentPos.y = safeY;
     ImmSetCompositionWindow(himc, &cf);
 
     CANDIDATEFORM cand{};
     cand.dwIndex = 0;
     cand.dwStyle = CFS_EXCLUDE;
-    cand.ptCurrentPos.x = caret_x;
-    cand.ptCurrentPos.y = caret_y + (caret_height > 0 ? caret_height : 22);
-    cand.rcArea.left = caret_x;
-    cand.rcArea.top = caret_y;
-    cand.rcArea.right = caret_x + 4;
-    cand.rcArea.bottom = caret_y + (caret_height > 0 ? caret_height : 22);
+    cand.ptCurrentPos.x = safeX;
+    cand.ptCurrentPos.y = safeY + safeH;
+    cand.rcArea.left = safeX;
+    cand.rcArea.top = safeY;
+    cand.rcArea.right = safeX + 4;
+    cand.rcArea.bottom = safeY + safeH;
     ImmSetCandidateWindow(himc, &cand);
 
     ImmReleaseContext(hwnd, himc);
 }
 
 // Applies Windows 11 Mica backdrop + rounded window corners + dark/light titlebar
-// while remaining 100% safe (no-op for unsupported attributes) on Windows 10 19045.
+// while remaining 100% safe (with attribute 19 dark-titlebar fallback) on Windows 10 19041+.
 OM_API void om_window_apply_fluent_chrome(HWND hwnd, int dark_mode) {
     if (!hwnd) return;
     BOOL useDark = dark_mode ? TRUE : FALSE;
-    // DWMWA_USE_IMMERSIVE_DARK_MODE = 20
-    DwmSetWindowAttribute(hwnd, 20, &useDark, sizeof(useDark));
+    // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (fallback 19 on older Win10 builds)
+    if (FAILED(DwmSetWindowAttribute(hwnd, 20, &useDark, sizeof(useDark)))) {
+        DwmSetWindowAttribute(hwnd, 19, &useDark, sizeof(useDark));
+    }
 
     // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
     DWORD cornerPref = 2;

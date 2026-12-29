@@ -64,6 +64,12 @@ public final class MeldCameraController {
             fmt.setInteger(MediaFormat.KEY_BIT_RATE, 4_500_000);
             fmt.setInteger(MediaFormat.KEY_FRAME_RATE, targetFps);
             fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+            fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+            fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+            }
+            fmt.setInteger("vendor.qti-ext-enc-low-latency.enable", 1);
             encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
             encoder.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             inputSurface = encoder.createInputSurface();

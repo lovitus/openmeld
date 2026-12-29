@@ -86,11 +86,19 @@ impl WireFrame {
 
     pub fn encode(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(7 + self.payload.len());
-        buf.put_u16(WIRE_MAGIC);
-        buf.put_u8(self.frame_type as u8);
-        buf.put_u32(self.payload.len() as u32);
-        buf.extend_from_slice(&self.payload);
+        self.encode_into(&mut buf);
         buf.freeze()
+    }
+
+    /// Appends the 7-byte `0x4F4D` outer header and payload contiguously into `dst`
+    /// so callers can flush single or batched frames in a single atomic `write_all` syscall.
+    #[inline]
+    pub fn encode_into(&self, dst: &mut BytesMut) {
+        dst.reserve(7 + self.payload.len());
+        dst.put_u16(WIRE_MAGIC);
+        dst.put_u8(self.frame_type as u8);
+        dst.put_u32(self.payload.len() as u32);
+        dst.extend_from_slice(&self.payload);
     }
 
     pub async fn read_from<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self, ProtocolError> {
@@ -259,32 +267,59 @@ pub struct FastInputEvent {
 impl FastInputEvent {
     pub const LEGACY_PAYLOAD_LEN: usize = 39;
     pub const PAYLOAD_LEN: usize = 43;
+    pub const WIRE_FRAME_LEN: usize = 7 + Self::PAYLOAD_LEN; // 50-byte atomic wire packet
 
-    /// Returns true if this fast-input packet is a Move (`action == 2`) or Hover (`kind == 5`)
-    /// eligible for in-place coordinate coalescing when queued behind another un-flushed packet
-    /// with the same `(kind, display_id, pointer_count)`.
+    /// Returns true ONLY when this fast-input packet is an in-place coalesceable pointer/gesture
+    /// Move (`kind` in Touch=0, Pinch=3, SystemEdgeGesture=4 with `action == 2`) or Hover (`kind == 5`).
+    /// `Down` (`action == 0`), `Up` (`action == 1`), `Cancel` (`action == 3`), `Scroll` (`kind == 1`),
+    /// and `Key` (`kind == 2`) are NEVER coalesced or dropped.
+    #[inline]
     pub fn is_coalesceable_move_or_hover(&self) -> bool {
-        self.action == 2 || self.kind == 5
+        (matches!(self.kind, 0 | 3 | 4) && self.action == 2) || self.kind == 5
+    }
+
+    /// Encodes the 43-byte Big-Endian `InputFast` payload directly onto the stack with zero heap allocation.
+    #[inline]
+    pub fn to_payload_bytes(&self) -> [u8; Self::PAYLOAD_LEN] {
+        let mut out = [0u8; Self::PAYLOAD_LEN];
+        out[0] = self.kind;
+        out[1..5].copy_from_slice(&self.display_id.to_be_bytes());
+        out[5] = self.action;
+        out[6] = self.pointer_count;
+        out[7..11].copy_from_slice(&self.x1.to_be_bytes());
+        out[11..15].copy_from_slice(&self.y1.to_be_bytes());
+        out[15..19].copy_from_slice(&self.x2.to_be_bytes());
+        out[19..23].copy_from_slice(&self.y2.to_be_bytes());
+        out[23..27].copy_from_slice(&self.scroll_x.to_be_bytes());
+        out[27..31].copy_from_slice(&self.scroll_y.to_be_bytes());
+        out[31..35].copy_from_slice(&self.keycode.to_be_bytes());
+        out[35..39].copy_from_slice(&self.meta_state.to_be_bytes());
+        out[39..43].copy_from_slice(&self.timing_us.to_be_bytes());
+        out
+    }
+
+    /// Encodes the complete 50-byte `0x4F4D` outer header + 43-byte `InputFast` payload into a single
+    /// stack array (`[u8; 50]`) for zero-allocation, single-syscall socket transmission.
+    #[inline]
+    pub fn to_wire_bytes(&self) -> [u8; Self::WIRE_FRAME_LEN] {
+        let mut out = [0u8; Self::WIRE_FRAME_LEN];
+        out[0..2].copy_from_slice(&WIRE_MAGIC.to_be_bytes());
+        out[2] = FrameType::InputFast as u8;
+        out[3..7].copy_from_slice(&(Self::PAYLOAD_LEN as u32).to_be_bytes());
+        out[7..Self::WIRE_FRAME_LEN].copy_from_slice(&self.to_payload_bytes());
+        out
+    }
+
+    /// Appends the 50-byte atomic `InputFast` wire frame directly into `dst` without intermediate heap buffers.
+    #[inline]
+    pub fn encode_wire_into(&self, dst: &mut BytesMut) {
+        dst.extend_from_slice(&self.to_wire_bytes());
     }
 
     pub fn to_wire_frame(&self) -> WireFrame {
-        let mut buf = BytesMut::with_capacity(Self::PAYLOAD_LEN);
-        buf.put_u8(self.kind);
-        buf.put_i32(self.display_id);
-        buf.put_u8(self.action);
-        buf.put_u8(self.pointer_count);
-        buf.put_f32(self.x1);
-        buf.put_f32(self.y1);
-        buf.put_f32(self.x2);
-        buf.put_f32(self.y2);
-        buf.put_f32(self.scroll_x);
-        buf.put_f32(self.scroll_y);
-        buf.put_i32(self.keycode);
-        buf.put_i32(self.meta_state);
-        buf.put_u32(self.timing_us);
         WireFrame {
             frame_type: FrameType::InputFast,
-            payload: buf.freeze(),
+            payload: Bytes::copy_from_slice(&self.to_payload_bytes()),
         }
     }
 
@@ -1581,5 +1616,68 @@ mod tests {
         // Excluded symbols '0' and 'O' must be rejected
         assert!(ConnectCode::decode("0000-0000-0000").is_none());
         assert!(ConnectCode::decode("OOOO-OOOO-OOOO").is_none());
+    }
+
+    #[test]
+    fn fast_input_single_buffer_50_byte_stack_encoding_and_coalesce_classification() {
+        let touch_move = FastInputEvent {
+            kind: 0,
+            display_id: 3,
+            action: 2,
+            pointer_count: 1,
+            x1: 320.5,
+            y1: 640.25,
+            timing_us: 16_667,
+            ..Default::default()
+        };
+        assert!(touch_move.is_coalesceable_move_or_hover());
+
+        let wire_50 = touch_move.to_wire_bytes();
+        assert_eq!(wire_50.len(), 50);
+        assert_eq!(&wire_50[0..2], &[0x4F, 0x4D]);
+        assert_eq!(wire_50[2], FrameType::InputFast as u8);
+        assert_eq!(&wire_50[3..7], &(43u32.to_be_bytes()));
+        assert_eq!(wire_50.as_slice(), touch_move.to_wire_frame().encode().as_ref());
+
+        // Scroll (kind == 1, even when action == 2!), Down (action == 0), Up (action == 1),
+        // Cancel (action == 3), and Key (kind == 2) MUST NEVER be marked coalesceable!
+        let scroll = FastInputEvent {
+            kind: 1,
+            action: 2,
+            scroll_y: -1.5,
+            ..Default::default()
+        };
+        assert!(!scroll.is_coalesceable_move_or_hover());
+
+        let touch_down = FastInputEvent {
+            kind: 0,
+            action: 0,
+            ..Default::default()
+        };
+        assert!(!touch_down.is_coalesceable_move_or_hover());
+
+        let touch_up = FastInputEvent {
+            kind: 0,
+            action: 1,
+            ..Default::default()
+        };
+        assert!(!touch_up.is_coalesceable_move_or_hover());
+
+        let key_ev = FastInputEvent {
+            kind: 2,
+            action: 2,
+            keycode: 4,
+            ..Default::default()
+        };
+        assert!(!key_ev.is_coalesceable_move_or_hover());
+
+        let hover_ev = FastInputEvent {
+            kind: 5,
+            action: 2,
+            x1: 42.0,
+            y1: 84.0,
+            ..Default::default()
+        };
+        assert!(hover_ev.is_coalesceable_move_or_hover());
     }
 }

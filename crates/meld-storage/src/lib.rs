@@ -34,6 +34,18 @@ const OTP_KEYWORDS_EXACT: &[&str] = &[
     "随机码",
     "登录码",
     "短信码",
+    "口令",
+    "驗證碼",
+    "校驗碼",
+    "動態碼",
+    "確認碼",
+    "安全碼",
+    "認證碼",
+    "授權碼",
+    "登入碼",
+    "認証コード",
+    "確認コード",
+    "인증번호",
 ];
 
 const OTP_KEYWORDS_ASCII_LOWER: &[&str] = &[
@@ -349,8 +361,19 @@ impl BoundedVfsCache {
 
     pub fn put_dir(&self, path: String, entries: Vec<FsEntry>) {
         let mut g = self.inner.lock();
-        if g.dirs.len() >= 1024 {
-            g.dirs.clear();
+        if g.dirs.len() >= 1024 && !g.dirs.contains_key(&path) {
+            let ttl = self.dir_ttl;
+            g.dirs.retain(|_, v| v.inserted_at.elapsed() <= ttl);
+            if g.dirs.len() >= 1024 {
+                if let Some(oldest_key) = g
+                    .dirs
+                    .iter()
+                    .min_by_key(|(_, v)| v.inserted_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    g.dirs.remove(&oldest_key);
+                }
+            }
         }
         g.dirs.insert(
             path,
@@ -396,6 +419,17 @@ impl BoundedVfsCache {
             return;
         }
         let mut g = self.inner.lock();
+        let mut replaced_bytes = 0usize;
+        g.blocks.retain(|b| {
+            if b.key.0 == path && b.key.1 == offset {
+                replaced_bytes += b.data.len();
+                false
+            } else {
+                true
+            }
+        });
+        g.current_block_bytes = g.current_block_bytes.saturating_sub(replaced_bytes);
+
         while g.current_block_bytes + data.len() > self.max_block_bytes {
             if let Some(evicted) = g.blocks.pop_front() {
                 g.current_block_bytes = g.current_block_bytes.saturating_sub(evicted.data.len());
