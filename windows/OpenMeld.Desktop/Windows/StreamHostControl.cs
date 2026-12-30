@@ -18,6 +18,7 @@ public sealed class StreamHostControl : HwndHost
     private IntPtr _surfaceHandle = IntPtr.Zero;
     private IntPtr _hwnd = IntPtr.Zero;
     private NativeMethods.OmSurfaceEventCallback? _pinnedEventCb;
+    private bool _pcImeEnabled = true;
     private int _lastStreamWidth;
     private int _lastStreamHeight;
     private int _lastPhysicalClientWidth;
@@ -41,6 +42,10 @@ public sealed class StreamHostControl : HwndHost
         _pinnedEventCb = OnNativeSurfaceEvent;
         _surfaceHandle = NativeMethods.om_surface_create(hwndParent.Handle, 640, 960, _pinnedEventCb);
         _hwnd = NativeMethods.om_surface_get_hwnd(_surfaceHandle);
+        if (!_pcImeEnabled)
+        {
+            NativeMethods.SurfaceSetPcKeyboardModeSafe(_surfaceHandle, false);
+        }
         SetRightClickMode(MeldPreferences.Instance.RightClickMode);
         MeldPreferences.Instance.RightClickModeChanged += SetRightClickMode;
         return new HandleRef(this, _hwnd);
@@ -87,6 +92,7 @@ public sealed class StreamHostControl : HwndHost
 
     public void SetPcKeyboardMode(bool pcImeEnabled)
     {
+        _pcImeEnabled = pcImeEnabled;
         if (_surfaceHandle == IntPtr.Zero) return;
         NativeMethods.SurfaceSetPcKeyboardModeSafe(_surfaceHandle, pcImeEnabled);
     }

@@ -1,7 +1,9 @@
 package org.openmeld.helper;
 
+import android.app.KeyguardManager;
 import android.content.ClipData;
 import android.content.ClipDescription;
+import android.content.Context;
 import android.content.res.Configuration;
 import android.content.res.TypedArray;
 import android.graphics.Bitmap;
@@ -86,6 +88,7 @@ public final class MeldInputMethodService extends InputMethodService implements 
     }
 
     // Caret & binding deduplication state (`MirrorInputMethodService.java:1862-1872` parity)
+    private int activeBoundDisplayId = -1;
     private Boolean lastNotifiedBound = null;
     private int lastNotifiedBoundDisplayId = -1;
     private boolean lastCaretActive = false;
@@ -386,6 +389,7 @@ public final class MeldInputMethodService extends InputMethodService implements 
         // attribute == null or TYPE_MASK_CLASS == 0 (TYPE_NULL is used by WeChat custom views, search, mini-programs!)
         boolean bound = (ic != null);
         editorActive = bound;
+        activeBoundDisplayId = bound ? currentImeDisplayId() : -1;
         emitHelperImeState(bound, false);
         if (ic != null) {
             drainPendingCommitsToConnection(ic);
@@ -399,6 +403,12 @@ public final class MeldInputMethodService extends InputMethodService implements 
         InputConnection ic = getCurrentInputConnection();
         boolean bound = (ic != null);
         editorActive = bound;
+        int disp = currentImeDisplayId();
+        if (bound && disp > 0) {
+            activeBoundDisplayId = disp;
+        } else if (!bound) {
+            activeBoundDisplayId = -1;
+        }
         emitHelperImeState(bound, false);
         if (ic != null) {
             drainPendingCommitsToConnection(ic);
@@ -426,6 +436,7 @@ public final class MeldInputMethodService extends InputMethodService implements 
         super.onFinishInput();
         editorActive = false;
         composingActive = false;
+        activeBoundDisplayId = -1;
         emitHelperImeState(false, false);
         emitCaret(false, 0f, 0f, 0f, 0f, 0f, 0f, 0f);
     }
@@ -620,6 +631,10 @@ public final class MeldInputMethodService extends InputMethodService implements 
             float editorBottom) {
         try {
             int displayId = currentImeDisplayId();
+            if (active && displayId > 0 && activeBoundDisplayId != displayId) {
+                activeBoundDisplayId = displayId;
+                emitHelperImeState(true, false);
+            }
             boolean dark = resolveDarkAppearance();
             int rx = Math.round(x);
             int ry = Math.round(y);
@@ -684,14 +699,35 @@ public final class MeldInputMethodService extends InputMethodService implements 
         composingActive = false;
     }
 
+    private boolean isDeviceKeyguardLockedNow() {
+        try {
+            KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            return km != null && (km.isKeyguardLocked() || km.isDeviceLocked());
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private int resolveBoundDisplayId() {
+        int curDisp = currentImeDisplayId();
+        return (curDisp > 0) ? curDisp : activeBoundDisplayId;
+    }
+
     private void drainPendingCommitsToConnection(InputConnection ic) {
         if (ic == null || pendingCommits.isEmpty()) {
             return;
         }
+        boolean keyguardLocked = isDeviceKeyguardLockedNow();
+        int boundDisp = resolveBoundDisplayId();
         while (!pendingCommits.isEmpty()) {
             PendingCommit head = pendingCommits.pollFirst();
             if (head != null && head.text != null && !head.text.isEmpty()) {
-                commitTextAtomically(ic, head.text);
+                if ((head.displayId == 0 && keyguardLocked)
+                        || (boundDisp > 0 && head.displayId != boundDisp)) {
+                    sendFallbackInject(head.displayId, head.text);
+                } else {
+                    commitTextAtomically(ic, head.text);
+                }
             }
         }
     }
@@ -739,6 +775,30 @@ public final class MeldInputMethodService extends InputMethodService implements 
             }
 
             final int reqDisplayId = msg.optInt("display_id", 0);
+            KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            boolean keyguardLocked = (km != null && (km.isKeyguardLocked() || km.isDeviceLocked()));
+            int boundDisp = resolveBoundDisplayId();
+
+            if (reqDisplayId == 0 && keyguardLocked) {
+                if ("ime_commit_text".equals(type)) {
+                    final String txt = msg.optString("text", "");
+                    if (!txt.isEmpty()) {
+                        sendFallbackInject(0, txt);
+                    }
+                }
+                return;
+            }
+
+            if (boundDisp > 0 && reqDisplayId != boundDisp) {
+                if ("ime_commit_text".equals(type)) {
+                    final String txt = msg.optString("text", "");
+                    if (!txt.isEmpty()) {
+                        sendFallbackInject(reqDisplayId, txt);
+                    }
+                }
+                return;
+            }
+
             if ("ime_commit_text".equals(type)) {
                 final String txt = msg.optString("text", "");
                 if (txt.isEmpty()) {
@@ -757,7 +817,11 @@ public final class MeldInputMethodService extends InputMethodService implements 
                             return;
                         }
                         InputConnection retryIc = getCurrentInputConnection();
-                        if (retryIc != null) {
+                        int retryBoundDisp = resolveBoundDisplayId();
+                        boolean retryLocked = isDeviceKeyguardLockedNow();
+                        if (retryIc != null
+                                && !(reqDisplayId == 0 && retryLocked)
+                                && !(retryBoundDisp > 0 && reqDisplayId != retryBoundDisp)) {
                             drainPendingCommitsToConnection(retryIc);
                         } else {
                             while (!pendingCommits.isEmpty()) {
@@ -861,8 +925,11 @@ public final class MeldInputMethodService extends InputMethodService implements 
         InputConnection ic = getCurrentInputConnection();
         int targetDisp = msg.optInt("target_display_id", 0);
         if (ic == null) return;
-        int myDisp = currentImeDisplayId();
-        if (targetDisp > 0 && myDisp > 0 && targetDisp != myDisp) {
+        if (targetDisp == 0 && isDeviceKeyguardLockedNow()) {
+            return;
+        }
+        int myDisp = resolveBoundDisplayId();
+        if (myDisp > 0 && targetDisp != myDisp) {
             return;
         }
 

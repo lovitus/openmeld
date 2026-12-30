@@ -57,7 +57,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * - `asyncQueryExecutor` -> parallel background pool for `list_apps_request`, `fs_*`, `storage_analyze_request`, `mcp_observe_request`.
  */
 public final class OpenMeldServer {
-    public static final String SERVER_VERSION = "0.6.2";
+    public static final String SERVER_VERSION = "0.6.3";
     private static final String MELD_IME_ID = ImeWatchdogMain.MELD_IME_ID;
     private static final int SOCKET_RECV_BUF_BYTES = 256 * 1024;
     private static final int SOCKET_SEND_BUF_BYTES = 512 * 1024;
@@ -232,6 +232,9 @@ public final class OpenMeldServer {
             }
             helperAsyncExecutor.execute(() -> {
                 try {
+                    if (safeDisp == 0 && displayManager.isDeviceKeyguardLocked()) {
+                        return;
+                    }
                     JSONObject arm = new JSONObject();
                     arm.put("type", "ime_arm_drag_catcher");
                     arm.put("display_id", safeDisp);
@@ -1211,6 +1214,9 @@ public final class OpenMeldServer {
             }
             case "ime_set_composing": {
                 int compDisp = msg.optInt("display_id", 0);
+                if (compDisp == 0 && displayManager.isDeviceKeyguardLocked()) {
+                    break;
+                }
                 sendToImeHelper(compDisp, msg);
                 break;
             }
@@ -1218,6 +1224,10 @@ public final class OpenMeldServer {
                 int targetDisp = msg.optInt("display_id", 0);
                 String text = msg.optString("text", "");
                 if (text.isEmpty()) break;
+                if (targetDisp == 0 && displayManager.isDeviceKeyguardLocked()) {
+                    inputAndCall.tryInjectAsciiKeyEvents(0, text);
+                    break;
+                }
                 if (!sendToImeHelper(targetDisp, msg)) {
                     injectTextDirectFallback(targetDisp, text);
                 }
@@ -1225,6 +1235,10 @@ public final class OpenMeldServer {
             }
             case "ime_key_action": {
                 int keyDisp = msg.optInt("display_id", 0);
+                if (keyDisp == 0 && displayManager.isDeviceKeyguardLocked()) {
+                    inputAndCall.injectKeyTap(0, KeyEvent.KEYCODE_ENTER, 0);
+                    break;
+                }
                 if (!sendToImeHelper(keyDisp, msg)) {
                     inputAndCall.injectKeyTap(keyDisp, KeyEvent.KEYCODE_ENTER, 0);
                 }
@@ -1233,6 +1247,10 @@ public final class OpenMeldServer {
             case "ime_editor_command": {
                 int cmdDisp = msg.optInt("display_id", 0);
                 int command = msg.optInt("command", 0);
+                if (cmdDisp == 0 && displayManager.isDeviceKeyguardLocked()) {
+                    executeFallbackEditorKeyCommand(0, command);
+                    break;
+                }
                 if (!sendToImeHelper(cmdDisp, msg)) {
                     executeFallbackEditorKeyCommand(cmdDisp, command);
                 }
@@ -1522,6 +1540,10 @@ public final class OpenMeldServer {
 
     private void injectTextDirectFallback(int targetDisp, String text) {
         if (text == null || text.isEmpty()) return;
+        if (targetDisp == 0 && displayManager.isDeviceKeyguardLocked()) {
+            inputAndCall.tryInjectAsciiKeyEvents(0, text);
+            return;
+        }
         if (!inputAndCall.tryInjectAsciiKeyEvents(targetDisp, text)) {
             try {
                 String sha = sha256Hex(text.getBytes(StandardCharsets.UTF_8));

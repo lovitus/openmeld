@@ -1015,4 +1015,39 @@ public class CoreTests
         Assert.False(MeldClientController.IsPlausibleDeviceSerial(""));
         Assert.False(MeldClientController.IsPlausibleDeviceSerial("bad serial with spaces"));
     }
+
+    [Fact]
+    public void ResolveEffectivePcKeyboardMode_DetachesPhoneScreenLockscreenWhilePreservingFusionIme_AndVersionIs063()
+    {
+        // 1. PhoneScreen (!isVirtualApp) while deviceKeyguardLocked == true ALWAYS forces raw hardware key mode (false)
+        //    so 0-9, Numpad 0-9, Backspace, and Enter unlock scrcpy-style even when PC is in Chinese Pinyin IME!
+        Assert.False(AndroidStreamWindow.ResolveEffectivePcKeyboardMode(
+            userImeBridgeEnabled: true, isVirtualApp: false, deviceKeyguardLocked: true));
+        Assert.False(AndroidStreamWindow.ResolveEffectivePcKeyboardMode(
+            userImeBridgeEnabled: false, isVirtualApp: false, deviceKeyguardLocked: true));
+
+        // 2. PhoneScreen (!isVirtualApp) once unlocked (deviceKeyguardLocked == false) restores user preference
+        Assert.True(AndroidStreamWindow.ResolveEffectivePcKeyboardMode(
+            userImeBridgeEnabled: true, isVirtualApp: false, deviceKeyguardLocked: false));
+        Assert.False(AndroidStreamWindow.ResolveEffectivePcKeyboardMode(
+            userImeBridgeEnabled: false, isVirtualApp: false, deviceKeyguardLocked: false));
+
+        // 3. FusionWindow (isVirtualApp == true) keeps CJK PC IME preference intact even when device Display 0 is locked
+        Assert.True(AndroidStreamWindow.ResolveEffectivePcKeyboardMode(
+            userImeBridgeEnabled: true, isVirtualApp: true, deviceKeyguardLocked: true));
+        Assert.False(AndroidStreamWindow.ResolveEffectivePcKeyboardMode(
+            userImeBridgeEnabled: false, isVirtualApp: true, deviceKeyguardLocked: true));
+        Assert.True(AndroidStreamWindow.ResolveEffectivePcKeyboardMode(
+            userImeBridgeEnabled: true, isVirtualApp: true, deviceKeyguardLocked: false));
+        Assert.False(AndroidStreamWindow.ResolveEffectivePcKeyboardMode(
+            userImeBridgeEnabled: false, isVirtualApp: true, deviceKeyguardLocked: false));
+
+        // 4. Desktop assembly version is 0.6.3
+        Assert.Equal(new Version(0, 6, 3, 0), typeof(AndroidStreamWindow).Assembly.GetName().Version);
+        string? infoVer = System.Reflection.CustomAttributeExtensions
+            .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(AndroidStreamWindow).Assembly)
+            ?.InformationalVersion;
+        Assert.NotNull(infoVer);
+        Assert.StartsWith("0.6.3", infoVer, StringComparison.Ordinal);
+    }
 }

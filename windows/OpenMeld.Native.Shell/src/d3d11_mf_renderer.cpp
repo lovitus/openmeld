@@ -691,7 +691,7 @@ int32_t MapWin32VkToAndroidKeycode(WPARAM vk, bool mapPrintableRawKeys) {
         case VK_BACK:         return 67;  // KEYCODE_DEL
         case VK_DELETE:       return 112; // KEYCODE_FORWARD_DEL
         case VK_INSERT:       return 124; // KEYCODE_INSERT
-        case VK_RETURN:       return 66;  // KEYCODE_ENTER
+        case VK_RETURN:       return 66;  // KEYCODE_ENTER (both main Enter and extended Numpad Enter)
         case VK_ESCAPE:       return 4;   // KEYCODE_BACK (default Back shortcut)
         case VK_TAB:          return 61;  // KEYCODE_TAB
         case VK_UP:           return 19;  // KEYCODE_DPAD_UP
@@ -710,11 +710,36 @@ int32_t MapWin32VkToAndroidKeycode(WPARAM vk, bool mapPrintableRawKeys) {
     }
 }
 
-bool IsPrintableRawVk(WPARAM vk) {
+bool ShouldSuppressTranslatedCharVk(WPARAM vk) {
     return (vk >= 'A' && vk <= 'Z')
         || (vk >= '0' && vk <= '9')
         || (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9)
-        || (vk == VK_SPACE);
+        || (vk == VK_SPACE)
+        || (vk == VK_BACK)
+        || (vk == VK_RETURN)
+        || (vk == VK_TAB)
+        || (vk == VK_ESCAPE);
+}
+
+bool IsModifierOnlyVk(WPARAM vk) {
+    switch (vk) {
+        case VK_SHIFT:
+        case VK_LSHIFT:
+        case VK_RSHIFT:
+        case VK_CONTROL:
+        case VK_LCONTROL:
+        case VK_RCONTROL:
+        case VK_MENU:
+        case VK_LMENU:
+        case VK_RMENU:
+        case VK_CAPITAL:
+        case VK_NUMLOCK:
+        case VK_LWIN:
+        case VK_RWIN:
+            return true;
+        default:
+            return false;
+    }
 }
 
 // Android MetaState bitmask: includes BOTH generic AND left-side modifier bits!
@@ -861,6 +886,7 @@ struct OmStreamSurface {
     ULONGLONG lastImeGcsResultTickMs = 0;
     bool suppressNextEscapeKeyUp = false;
     bool suppressNextCharFromRawKey = false;
+    uint32_t lastSuppressedRawScanCode = 0;
     wchar_t pendingHighSurrogate = 0;
     std::unordered_map<uint32_t, std::pair<int32_t, int32_t>> pressedKeys;
 
@@ -1028,18 +1054,25 @@ struct OmStreamSurface {
             ImmAssociateContextEx(hwnd, nullptr, IACE_DEFAULT);
             SyncImeWindowToAndroidCaret();
         } else {
-            if (imeComposing) {
-                HIMC himc = ImmGetContext(hwnd);
-                if (himc) {
-                    ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
-                    ImmReleaseContext(hwnd, himc);
-                }
-                imeComposing = false;
-                if (eventCb) {
-                    eventCb(OM_SURFACE_EVENT_IME_COMPOSING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, L"");
-                }
+            bool wasComp = imeComposing;
+            imeComposing = false;
+            pendingHighSurrogate = 0;
+            suppressNextCharFromRawKey = false;
+            lastSuppressedRawScanCode = 0;
+            HIMC himc = ImmGetContext(hwnd);
+            if (himc) {
+                ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                ImmReleaseContext(hwnd, himc);
             }
             ImmAssociateContext(hwnd, nullptr);
+            imeComposing = false;
+            pendingHighSurrogate = 0;
+            lastImeActivityTickMs = 0;
+            lastImeGcsResultTickMs = 0;
+            suppressNextEscapeKeyUp = false;
+            if (wasComp && eventCb) {
+                eventCb(OM_SURFACE_EVENT_IME_COMPOSING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, L"");
+            }
         }
     }
 
@@ -2661,6 +2694,7 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 surf->imeComposing = false;
                 surf->suppressNextEscapeKeyUp = false;
                 surf->suppressNextCharFromRawKey = false;
+                surf->lastSuppressedRawScanCode = 0;
                 surf->pendingHighSurrogate = 0;
                 if (wasComp && surf->eventCb) {
                     surf->eventCb(OM_SURFACE_EVENT_IME_COMPOSING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, L"");
@@ -3156,6 +3190,10 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_IME_STARTCOMPOSITION:
             if (surf) {
+                if (surf->pcImeEnabled.load(std::memory_order_acquire) == 0) {
+                    surf->imeComposing = false;
+                    return 0;
+                }
                 surf->imeComposing = true;
                 surf->lastImeActivityTickMs = GetTickCount64();
                 surf->SyncImeWindowToAndroidCaret();
@@ -3164,6 +3202,10 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_IME_COMPOSITION:
             if (surf) {
+                if (surf->pcImeEnabled.load(std::memory_order_acquire) == 0) {
+                    surf->imeComposing = false;
+                    return 0;
+                }
                 surf->lastImeActivityTickMs = GetTickCount64();
                 surf->SyncImeWindowToAndroidCaret();
                 if (lParam == 0) {
@@ -3207,6 +3249,10 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_IME_CHAR: {
             if (surf && surf->eventCb) {
+                if (surf->pcImeEnabled.load(std::memory_order_acquire) == 0) {
+                    surf->pendingHighSurrogate = 0;
+                    return 0;
+                }
                 surf->lastImeActivityTickMs = GetTickCount64();
                 if (surf->lastImeGcsResultTickMs != 0
                     && surf->lastImeActivityTickMs >= surf->lastImeGcsResultTickMs
@@ -3238,6 +3284,10 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_IME_ENDCOMPOSITION:
             if (surf) {
+                if (surf->pcImeEnabled.load(std::memory_order_acquire) == 0) {
+                    surf->imeComposing = false;
+                    return DefWindowProcW(hwnd, msg, wParam, lParam);
+                }
                 surf->imeComposing = false;
                 surf->lastImeActivityTickMs = GetTickCount64();
                 if (surf->eventCb) {
@@ -3249,11 +3299,18 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
             if (!surf || !surf->eventCb) break;
-            surf->suppressNextCharFromRawKey = false;
+            bool pcIme = (surf->pcImeEnabled.load(std::memory_order_acquire) != 0);
+            if ((pcIme ? 1 : 0) != surf->lastAppliedImmMode) {
+                surf->ApplyImmAssociation();
+            }
+            if (!IsModifierOnlyVk(wParam)) {
+                surf->suppressNextCharFromRawKey = false;
+                surf->lastSuppressedRawScanCode = 0;
+            }
             bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool alt   = (GetKeyState(VK_MENU) & 0x8000) != 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            if (wParam == VK_ESCAPE && !ctrl && !alt && !shift) {
+            if (pcIme && wParam == VK_ESCAPE && !ctrl && !alt && !shift) {
                 ULONGLONG nowTick = GetTickCount64();
                 if (surf->imeComposing
                     || (surf->lastImeActivityTickMs != 0
@@ -3265,38 +3322,50 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 surf->suppressNextEscapeKeyUp = false;
             }
             // CRITICAL: Never intercept keys while CJK IME composition is active!
-            if (surf->imeComposing || wParam == VK_PROCESSKEY) {
+            if (pcIme && (surf->imeComposing || wParam == VK_PROCESSKEY)) {
                 UINT vsc = (static_cast<UINT>(lParam) >> 16) & 0xFFu;
                 if (vsc != 0u && MapVirtualKeyW(vsc, MAPVK_VSC_TO_VK) == VK_ESCAPE) {
                     surf->suppressNextEscapeKeyUp = true;
                 }
                 break;
             }
-            bool pcIme = (surf->pcImeEnabled.load(std::memory_order_acquire) != 0);
-            if (ctrl && !alt && !shift && wParam == 'V') {
+            WPARAM effectiveVk = wParam;
+            if (!pcIme && effectiveVk == VK_PROCESSKEY) {
+                UINT vsc = (static_cast<UINT>(lParam) >> 16) & 0xFFu;
+                if (vsc != 0u) {
+                    UINT mappedVk = MapVirtualKeyW(vsc, MAPVK_VSC_TO_VK_EX);
+                    if (mappedVk != 0u) {
+                        effectiveVk = static_cast<WPARAM>(mappedVk);
+                    }
+                }
+            }
+            if (ctrl && !alt && !shift && effectiveVk == 'V') {
                 surf->suppressNextCharFromRawKey = true;
+                surf->lastSuppressedRawScanCode = (static_cast<uint32_t>(lParam) >> 16) & 0x1FFu;
                 surf->eventCb(OM_SURFACE_EVENT_PASTE_REQUEST, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, nullptr);
                 return 0;
             }
-            if (ctrl && shift && !alt && (wParam == 'H' || wParam == 'R')) {
+            if (ctrl && shift && !alt && (effectiveVk == 'H' || effectiveVk == 'R')) {
                 surf->suppressNextCharFromRawKey = true;
-                int32_t navKc = (wParam == 'H') ? 3 : 187;
-                uint32_t physKey = ExtractPhysicalKeyId(wParam, lParam);
+                surf->lastSuppressedRawScanCode = (static_cast<uint32_t>(lParam) >> 16) & 0x1FFu;
+                int32_t navKc = (effectiveVk == 'H') ? 3 : 187;
+                uint32_t physKey = ExtractPhysicalKeyId(effectiveVk, lParam);
                 surf->pressedKeys[physKey] = { navKc, 0 };
                 surf->lastTimingUs.store(0u, std::memory_order_release);
                 surf->eventCb(OM_SURFACE_EVENT_FAST_INPUT, 2, 0, 0, 0, 0, 0, 0, 0, 0, navKc, 0, nullptr);
                 return 0;
             }
             bool mapPrintableRaw = (ctrl && !alt) || alt || !pcIme;
-            int32_t ak = (wParam == VK_ESCAPE && (ctrl || alt || shift))
+            int32_t ak = (effectiveVk == VK_ESCAPE && (ctrl || alt || shift))
                 ? 111
-                : MapWin32VkToAndroidKeycode(wParam, mapPrintableRaw);
+                : MapWin32VkToAndroidKeycode(effectiveVk, mapPrintableRaw);
             if (ak > 0) {
-                if (IsPrintableRawVk(wParam)) {
+                if (ShouldSuppressTranslatedCharVk(effectiveVk)) {
                     surf->suppressNextCharFromRawKey = true;
+                    surf->lastSuppressedRawScanCode = (static_cast<uint32_t>(lParam) >> 16) & 0x1FFu;
                 }
-                uint32_t physKey = ExtractPhysicalKeyId(wParam, lParam);
-                int32_t meta = (wParam == VK_ESCAPE && !ctrl && !alt && !shift) ? 0 : CurrentAndroidMetaState();
+                uint32_t physKey = ExtractPhysicalKeyId(effectiveVk, lParam);
+                int32_t meta = (effectiveVk == VK_ESCAPE && !ctrl && !alt && !shift) ? 0 : CurrentAndroidMetaState();
                 surf->pressedKeys[physKey] = { ak, meta };
                 surf->lastTimingUs.store(0u, std::memory_order_release);
                 surf->eventCb(OM_SURFACE_EVENT_FAST_INPUT, 2, 0, 0, 0, 0, 0, 0, 0, 0, ak, meta, nullptr);
@@ -3321,10 +3390,11 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 surf->eventCb(OM_SURFACE_EVENT_FAST_INPUT, 2, 1, 0, 0, 0, 0, 0, 0, 0, ak, meta, nullptr);
                 return 0;
             }
+            bool pcIme = (surf->pcImeEnabled.load(std::memory_order_acquire) != 0);
             bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool alt   = (GetKeyState(VK_MENU) & 0x8000) != 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            if (wParam == VK_ESCAPE && !ctrl && !alt && !shift) {
+            if (pcIme && wParam == VK_ESCAPE && !ctrl && !alt && !shift) {
                 ULONGLONG nowTick = GetTickCount64();
                 if (surf->suppressNextEscapeKeyUp
                     || surf->imeComposing
@@ -3335,10 +3405,9 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     return 0;
                 }
             }
-            if (surf->imeComposing || wParam == VK_PROCESSKEY) {
+            if (pcIme && (surf->imeComposing || wParam == VK_PROCESSKEY)) {
                 break;
             }
-            bool pcIme = (surf->pcImeEnabled.load(std::memory_order_acquire) != 0);
             if (ctrl && !alt && !shift && wParam == 'V') return 0;
             bool mapPrintableRaw = (ctrl && !alt) || alt || !pcIme;
             int32_t ak = (wParam == VK_ESCAPE && (ctrl || alt || shift))
@@ -3356,8 +3425,16 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_CHAR: {
             if (!surf || !surf->eventCb) break;
             if (surf->imeComposing) break;
+            uint32_t charScanExt = (static_cast<uint32_t>(lParam) >> 16) & 0x1FFu;
             if (surf->suppressNextCharFromRawKey) {
                 surf->suppressNextCharFromRawKey = false;
+                if (charScanExt == 0u || charScanExt == surf->lastSuppressedRawScanCode) {
+                    surf->lastSuppressedRawScanCode = 0;
+                }
+                return 0;
+            }
+            if (charScanExt != 0u && charScanExt == surf->lastSuppressedRawScanCode) {
+                surf->lastSuppressedRawScanCode = 0;
                 return 0;
             }
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -3365,7 +3442,10 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (ctrl && !alt) return 0; // Ctrl+key already handled in WM_KEYDOWN
 
             wchar_t ch = static_cast<wchar_t>(wParam);
-            if (surf->pcImeEnabled.load() == 0) {
+            if (ch < 0x20 || ch == 0x7F) {
+                return 0;
+            }
+            if (surf->pcImeEnabled.load(std::memory_order_acquire) == 0) {
                 if (ch == L' ' || (ch >= L'0' && ch <= L'9') || (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z')) {
                     return 0;
                 }
@@ -3381,12 +3461,9 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             surf->pendingHighSurrogate = 0;
-            if (ch >= 0x20 && ch != 0x7F) {
-                wchar_t single[2] = { ch, 0 };
-                surf->eventCb(OM_SURFACE_EVENT_IME_COMMIT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, single);
-                return 0;
-            }
-            break;
+            wchar_t single[2] = { ch, 0 };
+            surf->eventCb(OM_SURFACE_EVENT_IME_COMMIT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, single);
+            return 0;
         }
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -3516,7 +3593,7 @@ OM_API void om_surface_hold_presentation(void* handle, int hold) {
 OM_API void om_surface_set_pc_keyboard_mode(void* handle, int pc_ime_enabled) {
     if (!handle) return;
     auto* s = static_cast<OmStreamSurface*>(handle);
-    s->pcImeEnabled.store(pc_ime_enabled != 0 ? 1 : 0);
+    s->pcImeEnabled.store(pc_ime_enabled != 0 ? 1 : 0, std::memory_order_release);
     if (s->hwnd) {
         DWORD wndTid = GetWindowThreadProcessId(s->hwnd, nullptr);
         if (wndTid == GetCurrentThreadId()) {

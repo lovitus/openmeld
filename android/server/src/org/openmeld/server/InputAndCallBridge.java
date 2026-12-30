@@ -211,6 +211,8 @@ public final class InputAndCallBridge {
                     if (tdl != null) {
                         tdl.onTouchDown(displayId);
                     }
+                } else if (action == 1 && displayId == 0 && displayManager != null) {
+                    displayManager.scheduleKeyguardCheckAfterInputAsync(0);
                 }
                 break;
             }
@@ -227,6 +229,8 @@ public final class InputAndCallBridge {
                 inject(kev, displayId);
                 if (action == 0 && displayManager != null) {
                     displayManager.pokeDisplayInteractiveOnInput(displayId);
+                } else if (action == 1 && displayId == 0 && displayManager != null) {
+                    displayManager.scheduleKeyguardCheckAfterInputAsync(0);
                 }
                 break;
             }
@@ -242,6 +246,8 @@ public final class InputAndCallBridge {
                 handleSystemEdgeGesture(displayId, pointerCount, action, x1, y1, timingUs, now);
                 if (action == 0 && displayManager != null) {
                     displayManager.pokeDisplayInteractiveOnInput(displayId);
+                } else if (action == 1 && displayId == 0 && displayManager != null) {
+                    displayManager.scheduleKeyguardCheckAfterInputAsync(0);
                 }
                 break;
             case 5: // Mouse Hover (`ACTION_HOVER_MOVE`, `SOURCE_MOUSE`, `TOOL_TYPE_MOUSE`)
@@ -688,15 +694,31 @@ public final class InputAndCallBridge {
                 KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
         inject(down, displayId);
         inject(up, displayId);
+        if (displayId == 0 && displayManager != null) {
+            displayManager.pokeDisplayInteractiveOnInput(0);
+            displayManager.scheduleKeyguardCheckAfterInputAsync(0);
+        }
     }
 
     public boolean tryInjectAsciiKeyEvents(int displayId, String text) {
         if (text == null || text.isEmpty()) return true;
+        boolean allDigitsOrSpace = true;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
             if (c < 0x20 || c > 0x7E) {
                 return false;
             }
+            if (!((c >= '0' && c <= '9') || c == ' ')) {
+                allDigitsOrSpace = false;
+            }
+        }
+        if (allDigitsOrSpace) {
+            for (int i = 0; i < text.length(); i++) {
+                char c = text.charAt(i);
+                int kc = (c == ' ') ? KeyEvent.KEYCODE_SPACE : (KeyEvent.KEYCODE_0 + (c - '0'));
+                injectKeyTap(displayId, kc, 0);
+            }
+            return true;
         }
         try {
             KeyCharacterMap kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
@@ -706,6 +728,10 @@ public final class InputAndCallBridge {
             }
             for (KeyEvent ev : events) {
                 inject(ev, displayId);
+            }
+            if (displayId == 0 && displayManager != null) {
+                displayManager.pokeDisplayInteractiveOnInput(0);
+                displayManager.scheduleKeyguardCheckAfterInputAsync(0);
             }
             return true;
         } catch (Throwable t) {

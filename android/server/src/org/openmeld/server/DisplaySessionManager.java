@@ -1,6 +1,7 @@
 package org.openmeld.server;
 
 import android.app.ActivityOptions;
+import android.app.KeyguardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -119,11 +120,17 @@ public final class DisplaySessionManager {
     private final Object displayLifecycleLock = new Object();
     private final Object taskStackLock = new Object();
     private final Object monitorLock = new Object();
+    private final Object keyguardStateLock = new Object();
     private volatile EventSink eventSink;
     private volatile Runnable taskStackWakeListener;
     private Object iActivityTaskManager;
     private Object taskStackListenerProxy;
     private volatile boolean taskStackListenerRegistered = false;
+    private volatile KeyguardManager cachedKeyguardManager;
+    private volatile Object cachedWmServiceForKeyguard;
+    private volatile Method cachedWmsIsKeyguardLockedMethod;
+    private Boolean lastKeyguardLocked = null;
+    private Boolean lastKeyguardBouncerSecure = null;
     private volatile Boolean defaultFusionDarkMode = null;
     private volatile boolean windowTopologyDirty = true;
     private volatile long nextScheduledMonitorWakeUptimeMs = 0L;
@@ -135,6 +142,26 @@ public final class DisplaySessionManager {
     private volatile WireProtocol.Writer mainMirrorWriter;
     private int lastPhysicalW = 0;
     private int lastPhysicalH = 0;
+
+    private final Runnable keyguardCheck220Runnable = () -> {
+        if (!activeStreams.containsKey(0)) {
+            return;
+        }
+        synchronized (monitorLock) {
+            monitorLock.notifyAll();
+        }
+    };
+
+    private final Runnable keyguardCheck600Runnable = () -> {
+        if (!activeStreams.containsKey(0)) {
+            return;
+        }
+        synchronized (monitorLock) {
+            monitorLock.notifyAll();
+        }
+    };
+
+    private final Runnable keyguardPostInputArmRunnable = this::armPostInputKeyguardCheck;
 
     public DisplaySessionManager(Context systemContext) {
         this.systemContext = systemContext;
@@ -154,6 +181,289 @@ public final class DisplaySessionManager {
      */
     public void pokeDisplayInteractiveOnInput(int displayId) {
         keepAwakeController.pokeOnInputAsync(Math.max(0, displayId));
+    }
+
+    /**
+     * Non-blocking post-input Keyguard transition probe (+220ms & +600ms) for `Display 0`:
+     * Zero Binder IPC on the input thread, zero heap allocations, and zero steady-state polling when idle.
+     */
+    public void scheduleKeyguardCheckAfterInputAsync(int displayId) {
+        if (displayId != 0 || insetHandler == null || !activeStreams.containsKey(0)) {
+            return;
+        }
+        insetHandler.post(keyguardPostInputArmRunnable);
+    }
+
+    private void armPostInputKeyguardCheck() {
+        if (!activeStreams.containsKey(0) || insetHandler == null) {
+            return;
+        }
+        boolean locked;
+        synchronized (keyguardStateLock) {
+            locked = Boolean.TRUE.equals(lastKeyguardLocked);
+        }
+        if (!locked && !isDeviceKeyguardLocked()) {
+            return;
+        }
+        insetHandler.removeCallbacks(keyguardCheck220Runnable);
+        insetHandler.removeCallbacks(keyguardCheck600Runnable);
+        insetHandler.postDelayed(keyguardCheck220Runnable, 220L);
+        insetHandler.postDelayed(keyguardCheck600Runnable, 600L);
+    }
+
+    /**
+     * Fast in-process Keyguard lock check via `KeyguardManager` with reflection fallback on
+     * `WindowManagerGlobal.getWindowManagerService().isKeyguardLocked()` for 100% reliability in `app_process`.
+     */
+    public boolean isDeviceKeyguardLocked() {
+        KeyguardManager km = this.cachedKeyguardManager;
+        if (km == null && systemContext != null) {
+            try {
+                km = (KeyguardManager) systemContext.getSystemService(Context.KEYGUARD_SERVICE);
+                this.cachedKeyguardManager = km;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (km != null) {
+            try {
+                if (km.isKeyguardLocked() || km.isDeviceLocked()) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            Object wms = this.cachedWmServiceForKeyguard;
+            if (wms == null) {
+                try {
+                    Class<?> wmgCls = Class.forName("android.view.WindowManagerGlobal");
+                    wms = wmgCls.getMethod("getWindowManagerService").invoke(null);
+                } catch (Throwable ignored) {
+                }
+                if (wms == null) {
+                    Class<?> smCls = Class.forName("android.os.ServiceManager");
+                    IBinder wmBinder = (IBinder) smCls.getMethod("getService", String.class).invoke(null, "window");
+                    if (wmBinder != null) {
+                        wms = Class.forName("android.view.IWindowManager$Stub")
+                                .getMethod("asInterface", IBinder.class)
+                                .invoke(null, wmBinder);
+                    }
+                }
+                this.cachedWmServiceForKeyguard = wms;
+            }
+            if (wms != null) {
+                Method isLockedMethod = this.cachedWmsIsKeyguardLockedMethod;
+                if (isLockedMethod == null) {
+                    isLockedMethod = wms.getClass().getMethod("isKeyguardLocked");
+                    this.cachedWmsIsKeyguardLockedMethod = isLockedMethod;
+                }
+                Object res = isLockedMethod.invoke(wms);
+                if (res instanceof Boolean && ((Boolean) res).booleanValue()) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    /**
+     * Streams `wmBinder.dump(..., new String[]{"windows"})` line-by-line ONLY while `Display 0` is mirrored
+     * AND Keyguard is locked (0% overhead during normal unlocked use or Fusion-only use) to detect Samsung One UI /
+     * SystemUI `NotificationShade` / `Keyguard` / `Bouncer` PIN pad with `FLAG_SECURE` (`0x2000`) or
+     * `userActivityTimeout=10000` on `mDisplayId=0`.
+     */
+    private boolean isKeyguardBouncerSecureInProcess() {
+        if (!activeStreams.containsKey(0) || !isDeviceKeyguardLocked()) {
+            return false;
+        }
+        try {
+            Class<?> smCls = Class.forName("android.os.ServiceManager");
+            final IBinder wmBinder = (IBinder) smCls.getMethod("getService", String.class).invoke(null, "window");
+            if (wmBinder == null) {
+                return false;
+            }
+
+            ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
+            final ParcelFileDescriptor readSide = pipe[0];
+            final ParcelFileDescriptor writeSide = pipe[1];
+
+            Thread writerThread = new Thread(() -> {
+                try {
+                    wmBinder.dump(writeSide.getFileDescriptor(), new String[]{"windows"});
+                } catch (Throwable ignored) {
+                } finally {
+                    try { writeSide.close(); } catch (Throwable ignored) {}
+                }
+            }, "OpenMeld-WmKeyguardDump");
+            writerThread.setDaemon(true);
+            writerThread.start();
+
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(new ParcelFileDescriptor.AutoCloseInputStream(readSide), StandardCharsets.UTF_8))) {
+                boolean inCandidateWindow = false;
+                int curDisplayId = 0;
+                boolean sawViewVisZero = false;
+                boolean hiddenOrOffscreen = false;
+                boolean secureOrBouncerTimeout = false;
+                String line;
+                while ((line = br.readLine()) != null) {
+                    int leadingSpaces = 0;
+                    while (leadingSpaces < line.length() && line.charAt(leadingSpaces) == ' ') {
+                        leadingSpaces++;
+                    }
+                    String t = line.trim();
+                    if (t.isEmpty()) {
+                        continue;
+                    }
+                    if (t.startsWith("Window #") && t.contains("Window{")) {
+                        if (inCandidateWindow
+                                && curDisplayId == 0
+                                && sawViewVisZero
+                                && !hiddenOrOffscreen
+                                && secureOrBouncerTimeout) {
+                            return true;
+                        }
+                        String lower = t.toLowerCase(Locale.US);
+                        inCandidateWindow = lower.contains("notificationshade")
+                                || lower.contains("keyguard")
+                                || lower.contains("bouncer");
+                        curDisplayId = 0;
+                        sawViewVisZero = false;
+                        hiddenOrOffscreen = false;
+                        secureOrBouncerTimeout = false;
+                        continue;
+                    }
+                    if (leadingSpaces < 4) {
+                        if (inCandidateWindow
+                                && curDisplayId == 0
+                                && sawViewVisZero
+                                && !hiddenOrOffscreen
+                                && secureOrBouncerTimeout) {
+                            return true;
+                        }
+                        inCandidateWindow = false;
+                        continue;
+                    }
+                    if (!inCandidateWindow) {
+                        continue;
+                    }
+                    int dIdx = t.indexOf("mDisplayId=");
+                    if (dIdx >= 0) {
+                        curDisplayId = parseLeadingInt(t, dIdx + 11, 0);
+                    }
+                    if (hasExactTokenValue(t, "mViewVisibility=", "0x0")) {
+                        sawViewVisZero = true;
+                    }
+                    if (t.contains("mViewVisibility=0x4")
+                            || t.contains("mViewVisibility=0x8")
+                            || t.contains("isOnScreen=false")
+                            || t.contains("mHasSurface=false")) {
+                        hiddenOrOffscreen = true;
+                    }
+                    if (t.contains("FLAG_SECURE")
+                            || (t.contains("fl=") && (hasHexFlag(t, "fl=", 0x2000) || hasSymbolicSecureFlag(t)))) {
+                        secureOrBouncerTimeout = true;
+                    } else {
+                        int uaIdx = t.indexOf("userActivityTimeout=");
+                        if (uaIdx >= 0 && parseLeadingInt(t, uaIdx + 20, -1) == 10000) {
+                            secureOrBouncerTimeout = true;
+                        }
+                    }
+                }
+                return inCandidateWindow
+                        && curDisplayId == 0
+                        && sawViewVisZero
+                        && !hiddenOrOffscreen
+                        && secureOrBouncerTimeout;
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean hasExactTokenValue(String line, String prefix, String expected) {
+        int idx = line.indexOf(prefix);
+        if (idx < 0) {
+            return false;
+        }
+        int start = idx + prefix.length();
+        int end = start + expected.length();
+        if (end > line.length() || !line.regionMatches(start, expected, 0, expected.length())) {
+            return false;
+        }
+        if (end == line.length()) {
+            return true;
+        }
+        char next = line.charAt(end);
+        return Character.isWhitespace(next) || next == '}' || next == ',' || next == ';';
+    }
+
+    private static boolean hasSymbolicSecureFlag(String line) {
+        int idx = line.indexOf("fl=");
+        if (idx < 0) {
+            return false;
+        }
+        int pos = idx + 3;
+        while (pos < line.length()) {
+            int found = line.indexOf("SECURE", pos);
+            if (found < 0) {
+                return false;
+            }
+            boolean leftBoundary = (found == idx + 3)
+                    || !Character.isLetterOrDigit(line.charAt(found - 1));
+            int rightIdx = found + 6;
+            boolean rightBoundary = (rightIdx >= line.length())
+                    || (!Character.isLetterOrDigit(line.charAt(rightIdx)) && line.charAt(rightIdx) != '_');
+            if (leftBoundary && rightBoundary) {
+                return true;
+            }
+            pos = rightIdx;
+        }
+        return false;
+    }
+
+    public void emitKeyguardStateIfChanged(boolean force) {
+        EventSink sink = this.eventSink;
+        if (sink == null) {
+            return;
+        }
+        boolean locked = isDeviceKeyguardLocked();
+        boolean bouncerSecure = locked && activeStreams.containsKey(0) && isKeyguardBouncerSecureInProcess();
+        boolean shouldEmit;
+        synchronized (keyguardStateLock) {
+            boolean changed = (lastKeyguardLocked == null || lastKeyguardLocked.booleanValue() != locked)
+                    || (lastKeyguardBouncerSecure == null || lastKeyguardBouncerSecure.booleanValue() != bouncerSecure);
+            if (changed) {
+                lastKeyguardLocked = Boolean.valueOf(locked);
+                lastKeyguardBouncerSecure = Boolean.valueOf(bouncerSecure);
+            }
+            shouldEmit = force || changed;
+        }
+        if (!shouldEmit) {
+            return;
+        }
+        try {
+            JSONObject ev = new JSONObject();
+            ev.put("type", "keyguard_state_changed");
+            ev.put("display_id", 0);
+            ev.put("locked", locked);
+            ev.put("bouncer_secure", bouncerSecure);
+            sink.onControlEvent(ev);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void clearKeyguardMonitorStateOnMainClose() {
+        if (insetHandler != null) {
+            insetHandler.removeCallbacks(keyguardPostInputArmRunnable);
+            insetHandler.removeCallbacks(keyguardCheck220Runnable);
+            insetHandler.removeCallbacks(keyguardCheck600Runnable);
+        }
+        synchronized (keyguardStateLock) {
+            lastKeyguardLocked = null;
+            lastKeyguardBouncerSecure = null;
+        }
     }
 
     public void notifyForegroundPackageChanged() {
@@ -735,6 +1045,7 @@ public final class DisplaySessionManager {
             opened.put("is_virtual", false);
             opened.put("user_id", 0);
             writer.sendJson(opened);
+            emitKeyguardStateIfChanged(true);
             stream.requestSyncFrame();
             scheduleStartupSyncFrameNudges(0, stream);
         } catch (Throwable err) {
@@ -802,6 +1113,7 @@ public final class DisplaySessionManager {
             opened.put("is_virtual", false);
             opened.put("user_id", 0);
             writer.sendJson(opened);
+            emitKeyguardStateIfChanged(true);
 
             stream.requestSyncFrame();
             scheduleStartupSyncFrameNudges(0, stream);
@@ -1345,6 +1657,9 @@ public final class DisplaySessionManager {
         }
         if (!activeStreams.containsKey(displayId)) {
             keepAwakeController.releaseForDisplay(displayId, activeStreams.isEmpty());
+            if (displayId == 0) {
+                clearKeyguardMonitorStateOnMainClose();
+            }
         }
         if (old != null) {
             EventSink sink = this.eventSink;
@@ -1378,6 +1693,7 @@ public final class DisplaySessionManager {
         }
         if (activeStreams.isEmpty()) {
             keepAwakeController.releaseAll();
+            clearKeyguardMonitorStateOnMainClose();
         }
         EventSink sink = this.eventSink;
         if (sink != null) {
@@ -1412,6 +1728,9 @@ public final class DisplaySessionManager {
                                 keepAwakeController.maintainAwakeAsync(dispId);
                             }
                         }
+                    }
+                    if (activeStreams.containsKey(0)) {
+                        emitKeyguardStateIfChanged(false);
                     }
                     boolean taskChanged = pollFusionDisplayTasks();
                     long secureIntervalMs = taskStackListenerRegistered ? 20_000L : 8_000L;
@@ -3433,6 +3752,7 @@ public final class DisplaySessionManager {
         private final Object wakeLockMutex = new Object();
         private final Set<Integer> trackedDisplays = ConcurrentHashMap.newKeySet();
         private final Map<Integer, PowerManager.WakeLock> displayWakeLocks = new ConcurrentHashMap<>();
+        private final Map<Integer, Long> lastInputGateUptimeMs = new ConcurrentHashMap<>();
         private final Map<Integer, Long> lastInputPokeUptimeMs = new ConcurrentHashMap<>();
         private PowerManager.WakeLock sessionPartialWakeLock;
 
@@ -3585,6 +3905,7 @@ public final class DisplaySessionManager {
         }
 
         void releaseForDisplay(int displayId, boolean noRemainingStreams) {
+            lastInputGateUptimeMs.remove(displayId);
             lastInputPokeUptimeMs.remove(displayId);
             synchronized (wakeLockMutex) {
                 trackedDisplays.remove(displayId);
@@ -3597,6 +3918,7 @@ public final class DisplaySessionManager {
         }
 
         void releaseAll() {
+            lastInputGateUptimeMs.clear();
             lastInputPokeUptimeMs.clear();
             synchronized (wakeLockMutex) {
                 trackedDisplays.clear();
@@ -3627,22 +3949,36 @@ public final class DisplaySessionManager {
 
         /**
          * Zero-Binder-IPC realtime input poke: checks an in-memory timestamp map in <50ns and
-         * dispatches `IPowerManager` verification/wakeup onto `keepAwakeHandler` off the input thread.
+         * dispatches `PowerManager` / `IPowerManager` verification & wakeup onto `keepAwakeHandler` off the input thread.
+         * For `displayId == 0`, checks `PowerManager.isInteractive() == false -> wakeUp` asynchronously even on short
+         * sleep-to-touch intervals so touching a sleeping locked `Display 0` wakes Keyguard immediately.
          */
         void pokeOnInputAsync(final int displayId) {
-            if (displayId < 0 || !trackedDisplays.contains(displayId)) return;
+            if (displayId < 0 || (displayId > 0 && !trackedDisplays.contains(displayId))) return;
             long now = SystemClock.uptimeMillis();
-            Long prev = lastInputPokeUptimeMs.get(displayId);
-            if (prev != null && (now - prev.longValue()) < 1500L) {
+            long gateMs = (displayId == 0) ? 200L : 1500L;
+            Long prevGate = lastInputGateUptimeMs.get(displayId);
+            if (prevGate != null && (now - prevGate.longValue()) < gateMs) {
                 return;
             }
-            lastInputPokeUptimeMs.put(displayId, now);
+            lastInputGateUptimeMs.put(displayId, now);
             keepAwakeHandler.post(() -> {
-                if (!trackedDisplays.contains(displayId)) {
+                if (displayId > 0 && !trackedDisplays.contains(displayId)) {
                     return;
                 }
                 boolean interactive = isDisplayInteractive(displayId);
-                wakeAndTouchDisplay(displayId, !interactive);
+                long wakeNow = SystemClock.uptimeMillis();
+                if (!interactive) {
+                    lastInputPokeUptimeMs.put(displayId, wakeNow);
+                    wakeAndTouchDisplay(displayId, true);
+                    return;
+                }
+                Long prevUserAct = lastInputPokeUptimeMs.get(displayId);
+                if (prevUserAct != null && (wakeNow - prevUserAct.longValue()) < 1500L) {
+                    return;
+                }
+                lastInputPokeUptimeMs.put(displayId, wakeNow);
+                wakeAndTouchDisplay(displayId, false);
             });
         }
 
@@ -3738,6 +4074,14 @@ public final class DisplaySessionManager {
         }
 
         boolean isDisplayInteractive(int displayId) {
+            if (displayId == 0 && powerManager != null) {
+                try {
+                    if (!powerManager.isInteractive()) {
+                        return false;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
             // Also verify actual Display.getState() == STATE_ON so dozing secondary DisplayGroups wake immediately
             if (displayManager != null) {
                 try {
@@ -3821,6 +4165,12 @@ public final class DisplaySessionManager {
                                 powerManager, now, WAKE_REASON_APPLICATION, "OpenMeld display keep awake", displayId);
                         wokeTargetDisplay = true;
                     }
+                    if ((!wokeTargetDisplay || (displayId == 0 && powerManager != null && !powerManager.isInteractive()))
+                            && displayId == 0 && powerManager != null && pmWakeUpContextMethod != null) {
+                        pmWakeUpContextMethod.invoke(
+                                powerManager, now, WAKE_REASON_APPLICATION, "OpenMeld display keep awake");
+                        wokeTargetDisplay = true;
+                    }
                     if (!wokeTargetDisplay && displayId > 0 && displayManager != null && ctx != null && pmWakeUpContextMethod != null) {
                         Display d = displayManager.getDisplay(displayId);
                         if (d != null) {
@@ -3831,7 +4181,7 @@ public final class DisplaySessionManager {
                             }
                         }
                     }
-                    if ((!wokeTargetDisplay || (displayId > 0 && !isDisplayInteractive(displayId)))
+                    if ((!wokeTargetDisplay || !isDisplayInteractive(displayId))
                             && ipm != null && wakeUpDefaultMethod != null) {
                         wakeUpDefaultMethod.invoke(
                                 ipm, now, WAKE_REASON_APPLICATION, "OpenMeld display keep awake", "com.android.shell");

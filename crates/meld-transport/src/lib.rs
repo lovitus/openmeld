@@ -31,7 +31,7 @@ pub const REMOTE_APK_SHA256_PATH: &str = "/data/local/tmp/openmeld-helper.apk.sh
 pub const LEGACY_REMOTE_LOG_PATH: &str = "/data/local/tmp/openmeld-server.log";
 pub const LEGACY_REMOTE_ICON_CACHE_PATH: &str = "/data/local/tmp/OpenMeldLock/app_icons_96_v1.dat";
 pub const SERVER_MAIN_CLASS: &str = "org.openmeld.server.OpenMeldServer";
-pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.6.2";
+pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.6.3";
 /// Bulk `FileChunk` slice cap (`32 KiB`) so an in-flight chunk yields to `InputFast` in `< 0.5 ms`.
 pub const FILE_CHUNK_SLICE_BYTES: usize = 32 * 1024;
 
@@ -748,16 +748,16 @@ impl AdbBridge {
         Ok(())
     }
 
-    /// Ensures `openmeld-server.dex` and `openmeld-helper.apk` (`versionName == 0.6.2`) are up to date
+    /// Ensures `openmeld-server.dex` and `openmeld-helper.apk` (`versionName == 0.6.3`) are up to date
     /// and `@openmeld` abstract Unix socket is listening.
     ///
     /// Fast warm path (`< 50 ms`): performs a single combined SHA-256 + `versionName` + `/proc/net/unix`
-    /// readiness probe over `shell,v2,raw:`. When DEX SHA-256, APK SHA-256 + `versionName=0.6.2`, and
+    /// readiness probe over `shell,v2,raw:`. When DEX SHA-256, APK SHA-256 + `versionName=0.6.3`, and
     /// `@openmeld` all match and `!force_restart`, returns immediately without re-pushing DEX or restarting
     /// `OpenMeldServer`. Whenever `openmeld-server.dex` changed (or `force_restart` is true), cleanly
     /// terminates the older server (`pkill -f` + `pkill -9 -f`) + any legacy `openmeld_ime_watchdog`
     /// processes, waits for the old `@openmeld` socket to vanish, pushes the updated DEX + `.sha256`,
-    /// installs the `0.6.2` helper APK, and launches the updated DEX with `>/dev/null 2>&1` (`0` Android flash disk writes).
+    /// installs the `0.6.3` helper APK, and launches the updated DEX with `>/dev/null 2>&1` (`0` Android flash disk writes).
     pub async fn ensure_device_server_ready(
         &self,
         serial: &str,
@@ -975,7 +975,7 @@ impl AdbBridge {
         Ok(())
     }
 
-    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.6.2`)
+    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.6.3`)
     /// entirely over native ADB TCP smart-sockets, starts the UID 2000 server if needed, and forwards
     /// a local TCP port to `localabstract:openmeld`.
     pub async fn bootstrap_device_server(
@@ -4649,7 +4649,7 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
 
     #[test]
     fn mandatory_volume_safety_and_helper_version_constants() {
-        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.6.2");
+        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.6.3");
         assert_eq!(FILE_CHUNK_SLICE_BYTES, 32 * 1024);
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 3 --set 1"));
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 0 --set 1"));

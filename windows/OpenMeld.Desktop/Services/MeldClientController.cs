@@ -136,6 +136,7 @@ public sealed class MeldClientController : IDisposable
     public event Action<string>? McpActivityChanged;
     public event Action<string, string, long, long, bool>? FileTransferProgressChanged;
     public event Action<string, string, string, ImageSource?, Window?, int>? OpenFusionAppRequested;
+    public event Action<string, int, bool, bool>? KeyguardStateChanged;
 
     public string PayloadDir => Path.Combine(AppContext.BaseDirectory, "Payload");
     public string DexPath => Path.Combine(PayloadDir, "openmeld-server.dex");
@@ -1714,6 +1715,13 @@ public sealed class MeldClientController : IDisposable
                 {
                     _latestForegroundApps[serial] = (fgPkg, fgLbl, fgUid);
                 }
+            }
+            else if (type == "keyguard_state_changed")
+            {
+                int dispId = node["display_id"]?.GetValue<int>() ?? 0;
+                bool locked = node["locked"]?.GetValue<bool>() ?? false;
+                bool bouncerSecure = node["bouncer_secure"]?.GetValue<bool>() ?? false;
+                KeyguardStateChanged?.Invoke(serial, dispId, locked, bouncerSecure);
             }
             else if (type == "mcp_activity_step")
             {

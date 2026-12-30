@@ -107,12 +107,19 @@ public sealed class AndroidStreamWindow : Window
     private bool _wasdTouchDown;
     private readonly Dictionary<Key, byte> _activeTapKeySlots = new();
 
-    // IME caret & bridge state
+    // IME caret, keyguard & bridge state
+    private const string LockscreenBouncerSecureCaption = "已唤起锁屏密码盘（系统防截屏）· 请直接键盘输入密码并按回车";
+    private const string LockscreenBouncerReadyHud = "密码盘已就绪：请直接用键盘输入锁屏密码并按回车";
+    private const string PhoneScreenUnlockedHud = "手机主屏已解锁";
+
     private float _caretX;
     private float _caretY;
     private float _caretHeight = 24f;
     private bool _caretDarkAppearance = true;
     private bool _imeBridgeEnabled = true;
+    private bool _deviceKeyguardLocked;
+    private bool _deviceKeyguardBouncerSecure;
+    private bool _lastHostReportedSecure;
     private bool _isLocalImeComposing;
     private DateTime _lastLocalImeActivityUtc = DateTime.MinValue;
 
@@ -658,6 +665,7 @@ public sealed class AndroidStreamWindow : Window
                 SyncOverlayPosition();
             }
             ApplyGameControlsLiveMode();
+            _streamHost.SetPcKeyboardMode(IsEffectivePcKeyboardImeActive);
             SendInitialOpenRequestIfNeeded();
             Dispatcher.BeginInvoke(DispatcherPriority.Input, EnsureNativeSurfaceFocusIfInteractive);
         };
@@ -689,6 +697,7 @@ public sealed class AndroidStreamWindow : Window
 
         MeldPreferences.Instance.CompatibilityChanged += OnGlobalCompatibilityPreferenceChanged;
         MeldClientController.Instance.ControlMessageReceived += OnControlEvent;
+        MeldClientController.Instance.KeyguardStateChanged += OnKeyguardStateChanged;
         MeldClientController.Instance.FileTransferProgressChanged += OnFileTransferProgress;
         if (_displayId >= 0)
         {
@@ -1505,7 +1514,7 @@ public sealed class AndroidStreamWindow : Window
         if (!_isMeldVirtualApp) return;
         ReleaseAllHeldGameInputs();
         bool active = _gameProfile.Enabled;
-        _streamHost.SetPcKeyboardMode(!active && _imeBridgeEnabled);
+        _streamHost.SetPcKeyboardMode(IsEffectivePcKeyboardImeActive);
         MeldClientController.Instance.SendControl(_serial, new
         {
             type = "set_ime_bridge_enabled",
@@ -2451,11 +2460,18 @@ public sealed class AndroidStreamWindow : Window
         });
     }
 
+    public static bool ResolveEffectivePcKeyboardMode(bool userImeBridgeEnabled, bool isVirtualApp, bool deviceKeyguardLocked) =>
+        userImeBridgeEnabled && (isVirtualApp || !deviceKeyguardLocked);
+
+    private bool IsEffectivePcKeyboardImeActive =>
+        ResolveEffectivePcKeyboardMode(_imeBridgeEnabled, _isMeldVirtualApp, _deviceKeyguardLocked)
+        && !_gameProfile.Enabled;
+
     private void ToggleImeBridge()
     {
         _imeBridgeEnabled = !_imeBridgeEnabled;
         bool usePcIme = _imeBridgeEnabled && !_gameProfile.Enabled;
-        _streamHost.SetPcKeyboardMode(usePcIme);
+        _streamHost.SetPcKeyboardMode(IsEffectivePcKeyboardImeActive);
         MeldClientController.Instance.SendControl(_serial, new
         {
             type = "set_ime_bridge_enabled",
@@ -2627,7 +2643,11 @@ public sealed class AndroidStreamWindow : Window
 
     private void OnWindowFallbackTextInput(object sender, TextCompositionEventArgs e)
     {
-        if (_gameProfile.Enabled) return;
+        if (!IsEffectivePcKeyboardImeActive)
+        {
+            EnsureNativeSurfaceFocusIfInteractive();
+            return;
+        }
         if (_streamHost.IsNativeSurfaceFocused) return;
         if (_displayId >= 0 && !string.IsNullOrEmpty(e.Text))
         {
@@ -2705,6 +2725,14 @@ public sealed class AndroidStreamWindow : Window
             Key.Down => 20,
             Key.Left => 21,
             Key.Right => 22,
+            >= Key.D0 and <= Key.D9 when !IsEffectivePcKeyboardImeActive && (Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) == 0
+                => 7 + (key - Key.D0),
+            >= Key.NumPad0 and <= Key.NumPad9 when !IsEffectivePcKeyboardImeActive && (Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) == 0
+                => 7 + (key - Key.NumPad0),
+            >= Key.A and <= Key.Z when !IsEffectivePcKeyboardImeActive && (Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) == 0
+                => 29 + (key - Key.A),
+            Key.Space when !IsEffectivePcKeyboardImeActive && (Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) == 0
+                => 62,
             _ => 0
         };
         if (ak > 0)
@@ -2974,6 +3002,14 @@ public sealed class AndroidStreamWindow : Window
             }
             Dispatcher.BeginInvoke(() =>
             {
+                if (!_isMeldVirtualApp)
+                {
+                    _deviceKeyguardLocked = false;
+                    _deviceKeyguardBouncerSecure = false;
+                    _lastHostReportedSecure = false;
+                    _streamHost.SetPcKeyboardMode(IsEffectivePcKeyboardImeActive);
+                    RefreshEffectiveSecureOverlay();
+                }
                 _resBadgeText.Text = "重连中";
                 ResetFirstFrameAndArmWatchdog();
             });
@@ -3084,10 +3120,8 @@ public sealed class AndroidStreamWindow : Window
                 bool isSecure = node["is_secure"]?.GetValue<bool>() ?? false;
                 Dispatcher.BeginInvoke(() =>
                 {
-                    if (!isSecure && _stageOverlay == null) return;
-                    EnsureStageOverlay();
-                    _stageOverlay?.SetSecureWindow(isSecure);
-                    SyncOverlayPosition();
+                    _lastHostReportedSecure = isSecure;
+                    RefreshEffectiveSecureOverlay();
                 });
             }
         }
@@ -3156,6 +3190,77 @@ public sealed class AndroidStreamWindow : Window
                 });
             }
         }
+    }
+
+    private void OnKeyguardStateChanged(string serial, int displayId, bool locked, bool bouncerSecure)
+    {
+        if (!string.Equals(serial, _serial, StringComparison.Ordinal)) return;
+        if (_isMeldVirtualApp || _displayId != 0 || displayId != 0) return;
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_isMeldVirtualApp || _displayId != 0) return;
+
+            bool wasLocked = _deviceKeyguardLocked;
+            bool wasBouncerSecure = _deviceKeyguardBouncerSecure;
+
+            _deviceKeyguardLocked = locked;
+            _deviceKeyguardBouncerSecure = locked && bouncerSecure;
+
+            _streamHost.SetPcKeyboardMode(IsEffectivePcKeyboardImeActive);
+
+            if (_deviceKeyguardLocked)
+            {
+                if (_isLocalImeComposing)
+                {
+                    _isLocalImeComposing = false;
+                    _stageOverlay?.UpdateImeComposition("", default, 0, 0, 0, true, _remoteWidth, _remoteHeight);
+                }
+                RefreshEffectiveSecureOverlay();
+                if (!wasBouncerSecure && _deviceKeyguardBouncerSecure)
+                {
+                    ShowSurfaceHud(LockscreenBouncerReadyHud);
+                }
+            }
+            else if (wasLocked)
+            {
+                _lastHostReportedSecure = false;
+                RefreshEffectiveSecureOverlay();
+                ShowSurfaceHud(PhoneScreenUnlockedHud);
+                MeldClientController.Instance.SendControl(_serial, new { type = "request_sync_frame", display_id = 0 });
+            }
+            else
+            {
+                RefreshEffectiveSecureOverlay();
+            }
+        });
+    }
+
+    private void RefreshEffectiveSecureOverlay()
+    {
+        if (!_isMeldVirtualApp && _displayId == 0 && _deviceKeyguardLocked)
+        {
+            if (_deviceKeyguardBouncerSecure)
+            {
+                StopLaunchWatchdog();
+                EnsureStageOverlay();
+                _stageOverlay?.HideLaunchingVeil();
+                _stageOverlay?.HideRelaunchVeil();
+                _stageOverlay?.SetSecureWindow(true, LockscreenBouncerSecureCaption);
+                SyncOverlayPosition();
+            }
+            else if (_stageOverlay != null)
+            {
+                _stageOverlay.SetSecureWindow(false);
+                SyncOverlayPosition();
+            }
+            return;
+        }
+
+        if (!_lastHostReportedSecure && _stageOverlay == null) return;
+        EnsureStageOverlay();
+        _stageOverlay?.SetSecureWindow(_lastHostReportedSecure);
+        SyncOverlayPosition();
     }
 
     private void SendAndroidKey(int keycode)
@@ -3272,6 +3377,7 @@ public sealed class AndroidStreamWindow : Window
         MeldClientController.Instance.UnregisterOpenMirrorWindow(this);
         MeldPreferences.Instance.CompatibilityChanged -= OnGlobalCompatibilityPreferenceChanged;
         MeldClientController.Instance.ControlMessageReceived -= OnControlEvent;
+        MeldClientController.Instance.KeyguardStateChanged -= OnKeyguardStateChanged;
         MeldClientController.Instance.FileTransferProgressChanged -= OnFileTransferProgress;
 
         _isRecording = false;

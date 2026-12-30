@@ -32,10 +32,13 @@ internal sealed class StreamStageOverlayWindow : Window
     private readonly TextBlock _imeTextBlock;
     private readonly Border _imeCaretBar;
 
+    public const string DefaultSecureWindowCaption = "隐私保护界面 (FLAG_SECURE)";
+
     private readonly Border _rotationFrost;
     private readonly Border _resizeBadge;
     private readonly TextBlock _resizeBadgeText;
     private readonly Border _secureShieldBadge;
+    private readonly TextBlock _secureShieldText;
     private readonly Border _hudFeedbackPill;
     private readonly TextBlock _hudFeedbackText;
 
@@ -245,7 +248,24 @@ internal sealed class StreamStageOverlayWindow : Window
         };
         _rootGrid.Children.Add(_resizeBadge);
 
-        // 5. FLAG_SECURE Indicator (pure vector icon)
+        // 5. FLAG_SECURE Indicator (pure vector icon + customizable lockscreen bouncer caption)
+        _secureShieldText = new TextBlock
+        {
+            Text = DefaultSecureWindowCaption,
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = Brushes.White,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var secureShieldRow = new DockPanel { LastChildFill = true };
+        var secureShieldIcon = FluentTheme.Icon(FluentIconKind.Shield, 12.5, Brushes.White);
+        secureShieldIcon.Margin = new Thickness(0, 0, 5.5, 0);
+        secureShieldIcon.VerticalAlignment = VerticalAlignment.Center;
+        DockPanel.SetDock(secureShieldIcon, Dock.Left);
+        secureShieldRow.Children.Add(secureShieldIcon);
+        secureShieldRow.Children.Add(_secureShieldText);
+
         _secureShieldBadge = new Border
         {
             HorizontalAlignment = HorizontalAlignment.Right,
@@ -253,12 +273,12 @@ internal sealed class StreamStageOverlayWindow : Window
             Margin = new Thickness(10),
             CornerRadius = new CornerRadius(10),
             Padding = new Thickness(10, 4, 10, 4),
-            Background = new SolidColorBrush(Color.FromArgb(220, 127, 29, 29)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(90, 252, 165, 165)),
+            Background = new SolidColorBrush(Color.FromArgb(228, 127, 29, 29)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(105, 252, 165, 165)),
             BorderThickness = new Thickness(1),
             Visibility = Visibility.Collapsed,
             IsHitTestVisible = false,
-            Child = FluentTheme.IconLabel(FluentIconKind.Shield, "隐私保护界面 (FLAG_SECURE)", 12.5, Brushes.White, 5.0, 11.5)
+            Child = secureShieldRow
         };
         _rootGrid.Children.Add(_secureShieldBadge);
 
@@ -552,9 +572,22 @@ internal sealed class StreamStageOverlayWindow : Window
         RefreshVisibility();
     }
 
-    public void SetSecureWindow(bool isSecure)
+    public void SetSecureWindow(bool isSecure, string? customCaption = null)
     {
         _hasSecure = isSecure;
+        if (isSecure)
+        {
+            bool hasCustomCaption = !string.IsNullOrWhiteSpace(customCaption);
+            _secureShieldText.Text = hasCustomCaption ? customCaption! : DefaultSecureWindowCaption;
+            _secureShieldBadge.HorizontalAlignment = hasCustomCaption ? HorizontalAlignment.Center : HorizontalAlignment.Right;
+            _secureShieldBadge.Padding = hasCustomCaption ? new Thickness(12, 6, 12, 6) : new Thickness(10, 4, 10, 4);
+        }
+        else
+        {
+            _secureShieldText.Text = DefaultSecureWindowCaption;
+            _secureShieldBadge.HorizontalAlignment = HorizontalAlignment.Right;
+            _secureShieldBadge.Padding = new Thickness(10, 4, 10, 4);
+        }
         _secureShieldBadge.Visibility = isSecure ? Visibility.Visible : Visibility.Collapsed;
         RefreshVisibility();
     }
