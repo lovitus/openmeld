@@ -136,12 +136,30 @@ public final class InputAndCallBridge {
     }
 
     private boolean inject(InputEvent ev, int displayId) {
-        if (inputManager == null || injectInputEventMethod == null) {
+        return injectInternal(ev, displayId, false);
+    }
+
+    private boolean injectInternal(InputEvent ev, int displayId, boolean allowUnmirroredMain) {
+        if (inputManager == null || injectInputEventMethod == null || ev == null) {
             return false;
+        }
+        int targetDisplayId = Math.max(0, displayId);
+        if (targetDisplayId == 0
+                && !allowUnmirroredMain
+                && displayManager != null
+                && !displayManager.hasActiveStream(0)) {
+            boolean isExplicitSleepKey = false;
+            if (ev instanceof KeyEvent) {
+                int kc = ((KeyEvent) ev).getKeyCode();
+                isExplicitSleepKey = (kc == KeyEvent.KEYCODE_SLEEP || kc == KeyEvent.KEYCODE_SOFT_SLEEP);
+            }
+            if (!isExplicitSleepKey) {
+                return false;
+            }
         }
         try {
             if (setDisplayIdMethod != null && displayId >= 0) {
-                setDisplayIdMethod.invoke(ev, Math.max(0, displayId));
+                setDisplayIdMethod.invoke(ev, targetDisplayId);
             }
             Object res = injectInputEventMethod.invoke(inputManager, ev, injectModeAsync);
             return !(res instanceof Boolean) || ((Boolean) res).booleanValue();
@@ -696,9 +714,29 @@ public final class InputAndCallBridge {
                 KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
         KeyEvent up = new KeyEvent(now, now, KeyEvent.ACTION_UP, keycode, 0, metaState,
                 KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
-        inject(down, displayId);
-        inject(up, displayId);
-        if (displayId == 0 && displayManager != null) {
+        boolean injectedDown = inject(down, displayId);
+        boolean injectedUp = inject(up, displayId);
+        if ((injectedDown || injectedUp) && displayId == 0 && displayManager != null) {
+            if (keycode != KeyEvent.KEYCODE_SLEEP && keycode != KeyEvent.KEYCODE_SOFT_SLEEP) {
+                displayManager.pokeDisplayInteractiveOnInput(0);
+            }
+            displayManager.scheduleKeyguardCheckAfterInputAsync(0);
+        }
+    }
+
+    /**
+     * Explicit Display 0 key tap used ONLY by `lockMainDisplay`, `unlockPhysicalDisplayZero`, and
+     * `sleepPhysicalDisplayZero` when Main Mirror (`displayId == 0`) is not actively streaming.
+     */
+    public void injectKeyTapAllowingUnmirroredMain(int keycode) {
+        long now = SystemClock.uptimeMillis();
+        KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keycode, 0, 0,
+                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+        KeyEvent up = new KeyEvent(now, now, KeyEvent.ACTION_UP, keycode, 0, 0,
+                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+        injectInternal(down, 0, true);
+        injectInternal(up, 0, true);
+        if (displayManager != null) {
             if (keycode != KeyEvent.KEYCODE_SLEEP && keycode != KeyEvent.KEYCODE_SOFT_SLEEP) {
                 displayManager.pokeDisplayInteractiveOnInput(0);
             }
@@ -750,13 +788,19 @@ public final class InputAndCallBridge {
         switch (action) {
             case "answer":
                 if (pstnEngine == null || !pstnEngine.answerCall()) {
-                    WireProtocol.execShellCapture("cmd telecom accept-ringing-call || input keyevent 5");
+                    String out = WireProtocol.execShellCapture("cmd telecom accept-ringing-call && echo __OK__");
+                    if (!out.contains("__OK__")) {
+                        injectKeyTap(0, KeyEvent.KEYCODE_CALL, 0);
+                    }
                 }
                 break;
             case "decline":
             case "hangup":
                 if (pstnEngine == null || !pstnEngine.endCall()) {
-                    WireProtocol.execShellCapture("cmd telecom end-call || input keyevent 6");
+                    String out = WireProtocol.execShellCapture("cmd telecom end-call && echo __OK__");
+                    if (!out.contains("__OK__")) {
+                        injectKeyTap(0, KeyEvent.KEYCODE_ENDCALL, 0);
+                    }
                 }
                 break;
             case "dial":

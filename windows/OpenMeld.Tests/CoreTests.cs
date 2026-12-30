@@ -1017,7 +1017,7 @@ public class CoreTests
     }
 
     [Fact]
-    public void ResolveEffectivePcKeyboardMode_DetachesPhoneScreenLockscreenWhilePreservingFusionIme_AndVersionIs072()
+    public void ResolveEffectivePcKeyboardMode_DetachesPhoneScreenLockscreenWhilePreservingFusionIme_AndVersionIs073()
     {
         // 1. PhoneScreen (!isVirtualApp) while deviceKeyguardLocked == true ALWAYS forces raw hardware key mode (false)
         //    so 0-9, Numpad 0-9, Backspace, and Enter unlock scrcpy-style even when PC is in Chinese Pinyin IME!
@@ -1042,13 +1042,13 @@ public class CoreTests
         Assert.False(AndroidStreamWindow.ResolveEffectivePcKeyboardMode(
             userImeBridgeEnabled: false, isVirtualApp: true, deviceKeyguardLocked: false));
 
-        // 4. Desktop assembly version is 0.7.2
-        Assert.Equal(new Version(0, 7, 2, 0), typeof(AndroidStreamWindow).Assembly.GetName().Version);
+        // 4. Desktop assembly version is 0.7.3
+        Assert.Equal(new Version(0, 7, 3, 0), typeof(AndroidStreamWindow).Assembly.GetName().Version);
         string? infoVer = System.Reflection.CustomAttributeExtensions
             .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(AndroidStreamWindow).Assembly)
             ?.InformationalVersion;
         Assert.NotNull(infoVer);
-        Assert.StartsWith("0.7.2", infoVer, StringComparison.Ordinal);
+        Assert.StartsWith("0.7.3", infoVer, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1312,5 +1312,195 @@ public class CoreTests
         staThread.Start();
         staThread.Join();
         Assert.Null(staEx);
+    }
+
+    [Fact]
+    public void DeviceTelemetryState_MultiDeviceIsolation_ControlParsing_AndFluentVectorIcons_MatchV073Spec()
+    {
+        // 1. Default parameterless struct constructor sets BatteryLevel = -1 and HasData = false
+        var emptyState = new DeviceTelemetryState();
+        Assert.Equal(-1, emptyState.BatteryLevel);
+        Assert.False(emptyState.BatteryCharging);
+        Assert.False(emptyState.ScreenOn);
+        Assert.False(emptyState.KeyguardLocked);
+        Assert.False(emptyState.HasData);
+
+        // 2. Crisp vector geometries exist and parse cleanly for Sun, Moon, Lock, Unlock, Bolt, Battery, BatteryCharging
+        foreach (var kind in new[]
+        {
+            FluentIconKind.Sun,
+            FluentIconKind.Moon,
+            FluentIconKind.Lock,
+            FluentIconKind.Unlock,
+            FluentIconKind.Bolt,
+            FluentIconKind.Battery,
+            FluentIconKind.BatteryCharging
+        })
+        {
+            var geo = Geometry.Parse(FluentTheme.GetIconGeometryData(kind));
+            Assert.NotNull(geo);
+            Assert.False(geo.Bounds.IsEmpty);
+        }
+
+        // 3. Per-serial telemetry tracking in MeldClientController strictly isolates SM-X210 and M2101K9G
+        string smxSerial = $"TEST_SMX210_{Guid.NewGuid():N}";
+        string m21Serial = $"TEST_M2101K9G_{Guid.NewGuid():N}";
+        var events = new List<(string Serial, DeviceTelemetryState State)>();
+        void OnTelemetry(string ser, DeviceTelemetryState st)
+        {
+            if (ser == smxSerial || ser == m21Serial) events.Add((ser, st));
+        }
+
+        MeldClientController.Instance.DeviceTelemetryUpdated += OnTelemetry;
+        try
+        {
+            // Initial lookup before any packet returns BatteryLevel = -1, HasData = false
+            Assert.Equal(new DeviceTelemetryState(), MeldClientController.Instance.GetDeviceTelemetry(smxSerial));
+
+            // device_hello WITH telemetry fields populates SM-X210
+            Assert.True(MeldClientController.Instance.ProcessTelemetryControlNode(
+                smxSerial,
+                JsonNode.Parse("""{"type":"device_hello","model":"SM-X210","battery_level":73,"battery_charging":false,"screen_on":true,"keyguard_locked":false}""")!));
+            Assert.Equal(
+                new DeviceTelemetryState(73, false, true, false, true),
+                MeldClientController.Instance.GetDeviceTelemetry(smxSerial));
+
+            // device_telemetry_changed populates M2101K9G independently without mutating SM-X210
+            Assert.True(MeldClientController.Instance.ProcessTelemetryControlNode(
+                m21Serial,
+                JsonNode.Parse("""{"type":"device_telemetry_changed","battery_level":86,"battery_charging":true,"screen_on":false,"keyguard_locked":true}""")!));
+            Assert.Equal(
+                new DeviceTelemetryState(86, true, false, true, true),
+                MeldClientController.Instance.GetDeviceTelemetry(m21Serial));
+            Assert.Equal(
+                new DeviceTelemetryState(73, false, true, false, true),
+                MeldClientController.Instance.GetDeviceTelemetry(smxSerial));
+
+            // display_power_changed on display_id == 0 updates ScreenOn; display_id == 4 (Fusion VD) is ignored
+            Assert.False(MeldClientController.Instance.ProcessTelemetryControlNode(
+                smxSerial,
+                JsonNode.Parse("""{"type":"display_power_changed","display_id":4,"power_on":false}""")!));
+            Assert.True(MeldClientController.Instance.GetDeviceTelemetry(smxSerial).ScreenOn);
+
+            Assert.True(MeldClientController.Instance.ProcessTelemetryControlNode(
+                smxSerial,
+                JsonNode.Parse("""{"type":"display_power_changed","display_id":0,"power_on":false}""")!));
+            Assert.False(MeldClientController.Instance.GetDeviceTelemetry(smxSerial).ScreenOn);
+
+            // keyguard_state_changed on display_id == 0 updates KeyguardLocked; display_id == 4 is ignored
+            Assert.False(MeldClientController.Instance.ProcessTelemetryControlNode(
+                smxSerial,
+                JsonNode.Parse("""{"type":"keyguard_state_changed","display_id":4,"locked":true}""")!));
+            Assert.False(MeldClientController.Instance.GetDeviceTelemetry(smxSerial).KeyguardLocked);
+
+            Assert.True(MeldClientController.Instance.ProcessTelemetryControlNode(
+                smxSerial,
+                JsonNode.Parse("""{"type":"keyguard_state_changed","display_id":0,"locked":true}""")!));
+            Assert.True(MeldClientController.Instance.GetDeviceTelemetry(smxSerial).KeyguardLocked);
+
+            // M2101K9G remains untouched at (86%, charging=true, screenOn=false, locked=true)
+            Assert.Equal(
+                new DeviceTelemetryState(86, true, false, true, true),
+                MeldClientController.Instance.GetDeviceTelemetry(m21Serial));
+
+            // session_disconnected marks HasData = false for SM-X210 only
+            Assert.True(MeldClientController.Instance.ProcessTelemetryControlNode(
+                smxSerial,
+                JsonNode.Parse("""{"type":"session_disconnected","reason":"USB unplugged"}""")!));
+            Assert.False(MeldClientController.Instance.GetDeviceTelemetry(smxSerial).HasData);
+            Assert.True(MeldClientController.Instance.GetDeviceTelemetry(m21Serial).HasData);
+            Assert.Equal(5, events.Count);
+        }
+        finally
+        {
+            MeldClientController.Instance.DeviceTelemetryUpdated -= OnTelemetry;
+            MeldClientController.Instance.ClearDeviceTelemetry(smxSerial);
+            MeldClientController.Instance.ClearDeviceTelemetry(m21Serial);
+        }
+    }
+
+    [Fact]
+    public void HomepageTelemetryBarFormatting_And_ScreenLockActionRouting_CoverAllStates()
+    {
+        // 1. Disconnected or empty serial hides the 3-pill strip
+        var hiddenNoSerial = MainWindow.ResolveDeviceTelemetryBarSpec("", isSessionActive: true, new DeviceTelemetryState(80, false, true, false, true));
+        Assert.False(hiddenNoSerial.IsVisible);
+        var hiddenInactive = MainWindow.ResolveDeviceTelemetryBarSpec("R9TX405TZDP", isSessionActive: false, new DeviceTelemetryState(80, false, true, false, true));
+        Assert.False(hiddenInactive.IsVisible);
+
+        // 2. Active session before battery telemetry arrives shows "电量 --%"
+        var pendingTelemetry = MainWindow.ResolveDeviceTelemetryBarSpec("R9TX405TZDP", isSessionActive: true, new DeviceTelemetryState());
+        Assert.True(pendingTelemetry.IsVisible);
+        Assert.Equal("电量 --%", pendingTelemetry.BatteryPill.Text);
+        Assert.Equal(FluentIconKind.Battery, pendingTelemetry.BatteryPill.Icon);
+        Assert.Equal(TelemetryPillTone.Neutral, pendingTelemetry.BatteryPill.Tone);
+
+        // 3. SM-X210: Screen ON + Unlocked + 73% discharging
+        var smxState = new DeviceTelemetryState(BatteryLevel: 73, BatteryCharging: false, ScreenOn: true, KeyguardLocked: false, HasData: true);
+        var smxBar = MainWindow.ResolveDeviceTelemetryBarSpec("R9TX405TZDP", isSessionActive: true, smxState);
+        Assert.True(smxBar.IsVisible);
+        Assert.Equal(FluentIconKind.Sun, smxBar.ScreenPill.Icon);
+        Assert.Equal("屏幕开启", smxBar.ScreenPill.Text);
+        Assert.Equal(TelemetryPillTone.ScreenAwakeAmber, smxBar.ScreenPill.Tone);
+        Assert.Equal("手机物理屏幕当前已亮起 · 点击关闭物理屏幕（保护 OLED / 省电防窥）", smxBar.ScreenPill.ToolTip);
+
+        Assert.Equal(FluentIconKind.Unlock, smxBar.LockPill.Icon);
+        Assert.Equal("已解锁", smxBar.LockPill.Text);
+        Assert.Equal(TelemetryPillTone.UnlockedEmerald, smxBar.LockPill.Tone);
+        Assert.Equal("设备主屏幕当前已解锁 · 点击立即锁定物理主屏幕（融合应用可继续独立使用）", smxBar.LockPill.ToolTip);
+
+        Assert.Equal(FluentIconKind.Battery, smxBar.BatteryPill.Icon);
+        Assert.Equal("73% 电量", smxBar.BatteryPill.Text);
+        Assert.Equal(TelemetryPillTone.Neutral, smxBar.BatteryPill.Tone);
+        Assert.Equal("电池电量 73%（未充电）", smxBar.BatteryPill.ToolTip);
+
+        // 4. M2101K9G: Screen OFF + Locked + 86% charging
+        var m21State = new DeviceTelemetryState(BatteryLevel: 86, BatteryCharging: true, ScreenOn: false, KeyguardLocked: true, HasData: true);
+        var m21Bar = MainWindow.ResolveDeviceTelemetryBarSpec("192.168.234.135:5555", isSessionActive: true, m21State);
+        Assert.True(m21Bar.IsVisible);
+        Assert.Equal(FluentIconKind.Moon, m21Bar.ScreenPill.Icon);
+        Assert.Equal("屏幕已关", m21Bar.ScreenPill.Text);
+        Assert.Equal(TelemetryPillTone.ScreenOffAccent, m21Bar.ScreenPill.Tone);
+        Assert.Equal("手机物理屏幕当前已关闭（OLED 护屏省电中）· 点击点亮手机屏幕", m21Bar.ScreenPill.ToolTip);
+
+        Assert.Equal(FluentIconKind.Lock, m21Bar.LockPill.Icon);
+        Assert.Equal("已锁屏", m21Bar.LockPill.Text);
+        Assert.Equal(TelemetryPillTone.LockedAmber, m21Bar.LockPill.Tone);
+        Assert.Equal("设备主屏幕当前已锁屏 · 点击唤醒解锁（若设有锁屏密码将自动打开主屏供键盘输入密码）", m21Bar.LockPill.ToolTip);
+
+        Assert.Equal(FluentIconKind.Bolt, m21Bar.BatteryPill.Icon);
+        Assert.Equal("86% 充电", m21Bar.BatteryPill.Text);
+        Assert.Equal(TelemetryPillTone.ChargingEmerald, m21Bar.BatteryPill.Tone);
+        Assert.Equal("电池电量 86%（正在充电）", m21Bar.BatteryPill.ToolTip);
+
+        // 5. Low battery (<= 20%, not charging) switches to coral-red warning tone
+        var lowBattBar = MainWindow.ResolveDeviceTelemetryBarSpec(
+            "R9TX405TZDP",
+            isSessionActive: true,
+            new DeviceTelemetryState(BatteryLevel: 18, BatteryCharging: false, ScreenOn: true, KeyguardLocked: false, HasData: true));
+        Assert.Equal("18% 电量", lowBattBar.BatteryPill.Text);
+        Assert.Equal(TelemetryPillTone.BatteryLowRed, lowBattBar.BatteryPill.Tone);
+        Assert.Equal("电池电量 18%（未充电）", lowBattBar.BatteryPill.ToolTip);
+
+        // 6. Screen toggle & Lock/Unlock pill action routing + 260ms secure PIN bouncer fallback
+        Assert.False(MainWindow.ResolveNextScreenAwakeTarget(smxState)); // ScreenOn=true -> target awake=false
+        Assert.True(MainWindow.ResolveNextScreenAwakeTarget(m21State));  // ScreenOn=false -> target awake=true
+
+        Assert.Equal(LockPillClickAction.None, MainWindow.ResolveLockPillClickAction(isSessionActive: false, m21State));
+        Assert.Equal(LockPillClickAction.LockMainDisplay, MainWindow.ResolveLockPillClickAction(isSessionActive: true, smxState));
+        Assert.Equal(LockPillClickAction.UnlockMainDisplayWithBouncerFallback, MainWindow.ResolveLockPillClickAction(isSessionActive: true, m21State));
+
+        // Still locked after 260ms on active selected device -> auto-opens PhoneScreenWindow for PIN keyboard entry
+        Assert.True(MainWindow.ShouldOpenMainScreenAfterUnlockAttempt(
+            "192.168.234.135:5555", "192.168.234.135:5555", isSessionActive: true, m21State));
+        // Unlocked within 260ms (swipe-only / Smart Lock) -> does NOT open PhoneScreenWindow
+        Assert.False(MainWindow.ShouldOpenMainScreenAfterUnlockAttempt(
+            "192.168.234.135:5555", "192.168.234.135:5555", isSessionActive: true, m21State with { KeyguardLocked = false }));
+        // User switched selected device during 260ms delay -> does NOT hijack focus for background device
+        Assert.False(MainWindow.ShouldOpenMainScreenAfterUnlockAttempt(
+            "R9TX405TZDP", "192.168.234.135:5555", isSessionActive: true, m21State));
+        // Session dropped during 260ms delay -> does NOT open disconnected stream window
+        Assert.False(MainWindow.ShouldOpenMainScreenAfterUnlockAttempt(
+            "192.168.234.135:5555", "192.168.234.135:5555", isSessionActive: false, m21State));
     }
 }

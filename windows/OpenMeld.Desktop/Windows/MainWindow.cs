@@ -36,6 +36,36 @@ public enum HeaderStatusTone
 
 public readonly record struct HeaderStatusDotSpec(string Text, HeaderStatusTone Tone, string? ToolTip);
 
+public enum TelemetryPillTone
+{
+    Neutral,
+    ScreenAwakeAmber,
+    ScreenOffAccent,
+    UnlockedEmerald,
+    LockedAmber,
+    ChargingEmerald,
+    BatteryLowRed
+}
+
+public enum LockPillClickAction
+{
+    None,
+    LockMainDisplay,
+    UnlockMainDisplayWithBouncerFallback
+}
+
+public readonly record struct TelemetryPillSpec(
+    FluentIconKind Icon,
+    string Text,
+    TelemetryPillTone Tone,
+    string ToolTip);
+
+public readonly record struct DeviceTelemetryBarSpec(
+    bool IsVisible,
+    TelemetryPillSpec ScreenPill,
+    TelemetryPillSpec LockPill,
+    TelemetryPillSpec BatteryPill);
+
 public enum AppsEmptyStateKind
 {
     Hidden,
@@ -58,6 +88,30 @@ public sealed class MainWindow : Window
     private static readonly SolidColorBrush SuccessGreen = new(Color.FromRgb(34, 197, 94));
     private static readonly SolidColorBrush TextPrimary = new(Color.FromRgb(248, 250, 252));
     private static readonly SolidColorBrush TextSecondary = new(Color.FromRgb(148, 163, 184));
+    private static readonly SolidColorBrush PillAmberIcon = FreezeBrush(new SolidColorBrush(Color.FromRgb(251, 191, 36)));
+    private static readonly SolidColorBrush PillAmberText = FreezeBrush(new SolidColorBrush(Color.FromRgb(254, 243, 199)));
+    private static readonly SolidColorBrush PillAmberBg = FreezeBrush(new SolidColorBrush(Color.FromArgb(34, 245, 158, 11)));
+    private static readonly SolidColorBrush PillAmberBorder = FreezeBrush(new SolidColorBrush(Color.FromArgb(110, 245, 158, 11)));
+    private static readonly SolidColorBrush PillAmberSubtleBorder = FreezeBrush(new SolidColorBrush(Color.FromArgb(68, 251, 191, 36)));
+    private static readonly SolidColorBrush PillSkyIcon = FreezeBrush(new SolidColorBrush(Color.FromRgb(96, 165, 250)));
+    private static readonly SolidColorBrush PillSkyText = FreezeBrush(new SolidColorBrush(Color.FromRgb(219, 234, 254)));
+    private static readonly SolidColorBrush PillSkyBg = FreezeBrush(new SolidColorBrush(Color.FromArgb(40, 59, 130, 246)));
+    private static readonly SolidColorBrush PillSkyBorder = FreezeBrush(new SolidColorBrush(Color.FromArgb(115, 59, 130, 246)));
+    private static readonly SolidColorBrush PillEmeraldIcon = FreezeBrush(new SolidColorBrush(Color.FromRgb(52, 211, 153)));
+    private static readonly SolidColorBrush PillEmeraldText = FreezeBrush(new SolidColorBrush(Color.FromRgb(209, 250, 229)));
+    private static readonly SolidColorBrush PillEmeraldBg = FreezeBrush(new SolidColorBrush(Color.FromArgb(32, 16, 185, 129)));
+    private static readonly SolidColorBrush PillEmeraldBorder = FreezeBrush(new SolidColorBrush(Color.FromArgb(95, 52, 211, 153)));
+    private static readonly SolidColorBrush PillEmeraldSubtleBorder = FreezeBrush(new SolidColorBrush(Color.FromArgb(68, 52, 211, 153)));
+    private static readonly SolidColorBrush PillCoralIcon = FreezeBrush(new SolidColorBrush(Color.FromRgb(248, 113, 113)));
+    private static readonly SolidColorBrush PillCoralText = FreezeBrush(new SolidColorBrush(Color.FromRgb(254, 202, 202)));
+    private static readonly SolidColorBrush PillCoralBg = FreezeBrush(new SolidColorBrush(Color.FromArgb(34, 239, 68, 68)));
+    private static readonly SolidColorBrush PillCoralBorder = FreezeBrush(new SolidColorBrush(Color.FromArgb(105, 248, 113, 113)));
+
+    private static SolidColorBrush FreezeBrush(SolidColorBrush brush)
+    {
+        if (brush.CanFreeze) brush.Freeze();
+        return brush;
+    }
 
     private static readonly Color[] StoragePalette =
     {
@@ -97,6 +151,12 @@ public sealed class MainWindow : Window
     };
     private readonly TextBlock _statusDotText = new() { Text = "● 未连接", FontSize = 11, Foreground = TextSecondary, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly ContentControl _deviceRightAccessory = new() { VerticalAlignment = VerticalAlignment.Center };
+    private readonly Border _deviceTelemetryBar;
+    private readonly Button _screenStatePillBtn;
+    private readonly Button _lockStatePillBtn;
+    private readonly Border _batteryStatePillBorder;
+    private DeviceTelemetryBarSpec _lastRenderedTelemetrySpec;
+    private bool _hasRenderedTelemetrySpec;
     private readonly List<Button> _tabButtons = new();
     private readonly ContentControl _pageHost = new();
     private readonly FrameworkElement[] _pages;
@@ -253,7 +313,8 @@ public sealed class MainWindow : Window
         mainLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 0: Header
         mainLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 1: 5-Tab Strip
         mainLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 2: DeviceSwitcher
-        mainLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 3: PageHost
+        mainLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 3: Live Device Telemetry & Quick Control Strip
+        mainLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 4: PageHost
 
         // Row 0: Unified 40px Custom WindowChrome Header
         var headerBar = new Border
@@ -421,9 +482,73 @@ public sealed class MainWindow : Window
         Grid.SetRow(switcherBorder, 2);
         mainLayout.Children.Add(switcherBorder);
 
-        // Row 3: Active Tab Content Host
+        // Row 3: Compact 3-Pill Live Device Telemetry & Quick Control Strip (Screen | Lock | Battery)
+        _screenStatePillBtn = new Button
+        {
+            Height = 28,
+            Padding = new Thickness(6, 3, 6, 3),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Background = BgSurface,
+            BorderBrush = BorderSubtle,
+            BorderThickness = new Thickness(1),
+            Cursor = Cursors.Hand
+        };
+        _screenStatePillBtn.Click += (_, _) => OnScreenStatePillClicked();
+
+        _lockStatePillBtn = new Button
+        {
+            Height = 28,
+            Padding = new Thickness(6, 3, 6, 3),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Background = BgSurface,
+            BorderBrush = BorderSubtle,
+            BorderThickness = new Thickness(1),
+            Cursor = Cursors.Hand
+        };
+        _lockStatePillBtn.Click += (_, _) => _ = OnLockStatePillClickedAsync();
+
+        _batteryStatePillBorder = new Border
+        {
+            Height = 28,
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(6, 3, 6, 3),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Background = BgSurface,
+            BorderBrush = BorderSubtle,
+            BorderThickness = new Thickness(1),
+            SnapsToDevicePixels = true
+        };
+
+        var telemetryGrid = new Grid();
+        telemetryGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        telemetryGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(4, GridUnitType.Pixel) });
+        telemetryGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        telemetryGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(4, GridUnitType.Pixel) });
+        telemetryGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        Grid.SetColumn(_screenStatePillBtn, 0);
+        telemetryGrid.Children.Add(_screenStatePillBtn);
+        Grid.SetColumn(_lockStatePillBtn, 2);
+        telemetryGrid.Children.Add(_lockStatePillBtn);
+        Grid.SetColumn(_batteryStatePillBorder, 4);
+        telemetryGrid.Children.Add(_batteryStatePillBorder);
+
+        _deviceTelemetryBar = new Border
+        {
+            Margin = new Thickness(12, 0, 12, 6),
+            Visibility = Visibility.Collapsed,
+            Child = telemetryGrid
+        };
+        Grid.SetRow(_deviceTelemetryBar, 3);
+        mainLayout.Children.Add(_deviceTelemetryBar);
+
+        // Row 4: Active Tab Content Host
         _pageHost.Margin = new Thickness(12, 0, 12, 10);
-        Grid.SetRow(_pageHost, 3);
+        Grid.SetRow(_pageHost, 4);
         mainLayout.Children.Add(_pageHost);
 
         // Full-Window APK/XAPK Package Drop Overlay (pure-vector icon)
@@ -479,6 +604,7 @@ public sealed class MainWindow : Window
         SwitchTab(0);
         RenderAppsGrid();
         SyncHeaderStatusDotForSelectedDevice();
+        SyncDeviceTelemetryBarForSelectedDevice();
 
         MeldClientController.Instance.LogAppended += line =>
         {
@@ -500,10 +626,16 @@ public sealed class MainWindow : Window
             });
         };
         MeldClientController.Instance.ControlMessageReceived += OnDeviceControlMessage;
+        MeldClientController.Instance.DeviceTelemetryUpdated += (ser, _) => Dispatcher.BeginInvoke(() =>
+        {
+            if (!ShouldApplyDeviceScopedUiEvent(SelectedSerial, ser)) return;
+            SyncDeviceTelemetryBarForSelectedDevice();
+        });
         MeldClientController.Instance.ConnectedDevicesChanged += () => Dispatcher.BeginInvoke(() =>
         {
             RenderDeviceCardsFromCache();
             SyncHeaderStatusDotForSelectedDevice();
+            SyncDeviceTelemetryBarForSelectedDevice();
         });
         MeldClientController.Instance.AdbDevicesSnapshotChanged += arr => Dispatcher.BeginInvoke(() =>
         {
@@ -2900,6 +3032,215 @@ public sealed class MainWindow : Window
             HeaderStatusTone.Warning => Brushes.Salmon,
             _ => TextSecondary
         };
+        SyncDeviceTelemetryBarForSelectedDevice();
+    }
+
+    public static DeviceTelemetryBarSpec ResolveDeviceTelemetryBarSpec(
+        string? selectedSerial,
+        bool isSessionActive,
+        DeviceTelemetryState telemetry)
+    {
+        bool visible = !string.IsNullOrEmpty(selectedSerial) && isSessionActive;
+
+        var screenPill = telemetry.ScreenOn
+            ? new TelemetryPillSpec(
+                FluentIconKind.Sun,
+                "屏幕开启",
+                TelemetryPillTone.ScreenAwakeAmber,
+                "手机物理屏幕当前已亮起 · 点击关闭物理屏幕（保护 OLED / 省电防窥）")
+            : new TelemetryPillSpec(
+                FluentIconKind.Moon,
+                "屏幕已关",
+                TelemetryPillTone.ScreenOffAccent,
+                "手机物理屏幕当前已关闭（OLED 护屏省电中）· 点击点亮手机屏幕");
+
+        var lockPill = !telemetry.KeyguardLocked
+            ? new TelemetryPillSpec(
+                FluentIconKind.Unlock,
+                "已解锁",
+                TelemetryPillTone.UnlockedEmerald,
+                "设备主屏幕当前已解锁 · 点击立即锁定物理主屏幕（融合应用可继续独立使用）")
+            : new TelemetryPillSpec(
+                FluentIconKind.Lock,
+                "已锁屏",
+                TelemetryPillTone.LockedAmber,
+                "设备主屏幕当前已锁屏 · 点击唤醒解锁（若设有锁屏密码将自动打开主屏供键盘输入密码）");
+
+        TelemetryPillSpec batteryPill;
+        if (!telemetry.HasData || telemetry.BatteryLevel < 0)
+        {
+            batteryPill = new TelemetryPillSpec(
+                FluentIconKind.Battery,
+                "电量 --%",
+                TelemetryPillTone.Neutral,
+                "正在同步设备电池电量...");
+        }
+        else
+        {
+            int pct = Math.Clamp(telemetry.BatteryLevel, 0, 100);
+            if (telemetry.BatteryCharging)
+            {
+                batteryPill = new TelemetryPillSpec(
+                    FluentIconKind.Bolt,
+                    $"{pct}% 充电",
+                    TelemetryPillTone.ChargingEmerald,
+                    $"电池电量 {pct}%（正在充电）");
+            }
+            else
+            {
+                batteryPill = new TelemetryPillSpec(
+                    FluentIconKind.Battery,
+                    $"{pct}% 电量",
+                    pct <= 20 ? TelemetryPillTone.BatteryLowRed : TelemetryPillTone.Neutral,
+                    $"电池电量 {pct}%（未充电）");
+            }
+        }
+
+        return new DeviceTelemetryBarSpec(visible, screenPill, lockPill, batteryPill);
+    }
+
+    public static bool ResolveNextScreenAwakeTarget(DeviceTelemetryState currentTelemetry) =>
+        !currentTelemetry.ScreenOn;
+
+    public static LockPillClickAction ResolveLockPillClickAction(bool isSessionActive, DeviceTelemetryState currentTelemetry)
+    {
+        if (!isSessionActive) return LockPillClickAction.None;
+        return currentTelemetry.KeyguardLocked
+            ? LockPillClickAction.UnlockMainDisplayWithBouncerFallback
+            : LockPillClickAction.LockMainDisplay;
+    }
+
+    public static bool ShouldOpenMainScreenAfterUnlockAttempt(
+        string? currentSelectedSerial,
+        string? attemptedSerial,
+        bool isSessionActive,
+        DeviceTelemetryState postAttemptTelemetry) =>
+        isSessionActive
+        && ShouldApplyDeviceScopedUiEvent(currentSelectedSerial, attemptedSerial)
+        && postAttemptTelemetry.KeyguardLocked;
+
+    private static (Brush IconBrush, Brush TextBrush, Brush BgBrush, Brush BorderBrush) ResolveTelemetryPillPalette(
+        TelemetryPillTone tone,
+        bool mutedNeutralText = false) =>
+        tone switch
+        {
+            TelemetryPillTone.ScreenAwakeAmber => (PillAmberIcon, TextPrimary, BgSurface, PillAmberSubtleBorder),
+            TelemetryPillTone.ScreenOffAccent => (PillSkyIcon, PillSkyText, PillSkyBg, PillSkyBorder),
+            TelemetryPillTone.UnlockedEmerald => (PillEmeraldIcon, TextPrimary, BgSurface, PillEmeraldSubtleBorder),
+            TelemetryPillTone.LockedAmber => (PillAmberIcon, PillAmberText, PillAmberBg, PillAmberBorder),
+            TelemetryPillTone.ChargingEmerald => (PillEmeraldIcon, PillEmeraldText, PillEmeraldBg, PillEmeraldBorder),
+            TelemetryPillTone.BatteryLowRed => (PillCoralIcon, PillCoralText, PillCoralBg, PillCoralBorder),
+            _ => (TextSecondary, mutedNeutralText ? TextSecondary : TextPrimary, BgSurface, BorderSubtle)
+        };
+
+    private static StackPanel BuildTelemetryPillInnerContent(FluentIconKind icon, Brush iconBrush, string text, Brush textBrush)
+    {
+        var row = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var ic = FluentTheme.Icon(icon, 12.5, iconBrush);
+        ic.Margin = new Thickness(0, 0, 4.5, 0);
+        row.Children.Add(ic);
+        row.Children.Add(new TextBlock
+        {
+            Text = text,
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = textBrush,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
+        return row;
+    }
+
+    private void SyncDeviceTelemetryBarForSelectedDevice()
+    {
+        string sel = SelectedSerial;
+        bool isSessionActive = !string.IsNullOrEmpty(sel)
+            && MeldClientController.Instance.GetDeviceInfo(sel) is { IsSessionActive: true };
+        var telemetry = !string.IsNullOrEmpty(sel)
+            ? MeldClientController.Instance.GetDeviceTelemetry(sel)
+            : new DeviceTelemetryState();
+
+        var spec = ResolveDeviceTelemetryBarSpec(sel, isSessionActive, telemetry);
+        if (_hasRenderedTelemetrySpec && spec == _lastRenderedTelemetrySpec)
+        {
+            return;
+        }
+
+        _deviceTelemetryBar.Visibility = spec.IsVisible ? Visibility.Visible : Visibility.Collapsed;
+
+        if (!_hasRenderedTelemetrySpec || spec.ScreenPill != _lastRenderedTelemetrySpec.ScreenPill)
+        {
+            var (icBrush, txtBrush, bg, bd) = ResolveTelemetryPillPalette(spec.ScreenPill.Tone);
+            _screenStatePillBtn.Background = bg;
+            _screenStatePillBtn.BorderBrush = bd;
+            _screenStatePillBtn.ToolTip = spec.ScreenPill.ToolTip;
+            _screenStatePillBtn.Content = BuildTelemetryPillInnerContent(spec.ScreenPill.Icon, icBrush, spec.ScreenPill.Text, txtBrush);
+        }
+
+        if (!_hasRenderedTelemetrySpec || spec.LockPill != _lastRenderedTelemetrySpec.LockPill)
+        {
+            var (icBrush, txtBrush, bg, bd) = ResolveTelemetryPillPalette(spec.LockPill.Tone);
+            _lockStatePillBtn.Background = bg;
+            _lockStatePillBtn.BorderBrush = bd;
+            _lockStatePillBtn.ToolTip = spec.LockPill.ToolTip;
+            _lockStatePillBtn.Content = BuildTelemetryPillInnerContent(spec.LockPill.Icon, icBrush, spec.LockPill.Text, txtBrush);
+        }
+
+        if (!_hasRenderedTelemetrySpec || spec.BatteryPill != _lastRenderedTelemetrySpec.BatteryPill)
+        {
+            bool isPlaceholder = string.Equals(spec.BatteryPill.Text, "电量 --%", StringComparison.Ordinal);
+            var (icBrush, txtBrush, bg, bd) = ResolveTelemetryPillPalette(spec.BatteryPill.Tone, mutedNeutralText: isPlaceholder);
+            _batteryStatePillBorder.Background = bg;
+            _batteryStatePillBorder.BorderBrush = bd;
+            _batteryStatePillBorder.ToolTip = spec.BatteryPill.ToolTip;
+            _batteryStatePillBorder.Child = BuildTelemetryPillInnerContent(spec.BatteryPill.Icon, icBrush, spec.BatteryPill.Text, txtBrush);
+        }
+
+        _lastRenderedTelemetrySpec = spec;
+        _hasRenderedTelemetrySpec = true;
+    }
+
+    private void OnScreenStatePillClicked()
+    {
+        string sel = SelectedSerial;
+        if (string.IsNullOrEmpty(sel)) return;
+        if (MeldClientController.Instance.GetDeviceInfo(sel) is not { IsSessionActive: true }) return;
+
+        var cur = MeldClientController.Instance.GetDeviceTelemetry(sel);
+        bool targetAwake = ResolveNextScreenAwakeTarget(cur);
+        MeldClientController.Instance.SetPhysicalScreenAwake(sel, targetAwake);
+    }
+
+    private async Task OnLockStatePillClickedAsync()
+    {
+        string sel = SelectedSerial;
+        if (string.IsNullOrEmpty(sel)) return;
+        bool isActive = MeldClientController.Instance.GetDeviceInfo(sel) is { IsSessionActive: true };
+        var cur = MeldClientController.Instance.GetDeviceTelemetry(sel);
+
+        var action = ResolveLockPillClickAction(isActive, cur);
+        if (action == LockPillClickAction.LockMainDisplay)
+        {
+            LockMainScreenForSelectedDevice();
+            return;
+        }
+
+        if (action == LockPillClickAction.UnlockMainDisplayWithBouncerFallback)
+        {
+            MeldClientController.Instance.RequestUnlockMainDisplay(sel);
+            await Task.Delay(260);
+            bool stillActive = MeldClientController.Instance.GetDeviceInfo(sel) is { IsSessionActive: true };
+            var postTelemetry = MeldClientController.Instance.GetDeviceTelemetry(sel);
+            if (ShouldOpenMainScreenAfterUnlockAttempt(SelectedSerial, sel, stillActive, postTelemetry))
+            {
+                OpenMainScreenForSelectedDevice();
+            }
+        }
     }
 
     private async Task ConnectWirelessDeviceFromUiAsync(string rawHostPort, bool fetchApps)
@@ -3269,7 +3610,7 @@ public sealed class MainWindow : Window
             {
                 new TextBlock
                 {
-                    Text = "OpenMeld v0.7.2",
+                    Text = "OpenMeld v0.7.3",
                     FontSize = 14,
                     FontWeight = FontWeights.Bold,
                     Foreground = TextPrimary
@@ -3663,8 +4004,9 @@ public sealed class MainWindow : Window
         _activeRenderedSerial = newSerial;
         _deviceCombo.ToolTip = (_deviceCombo.SelectedItem as ComboBoxItem)?.ToolTip;
 
-        // 1. Update top header status dot strictly for SelectedSerial
+        // 1. Update top header status dot & homepage telemetry bar strictly for SelectedSerial
         SyncHeaderStatusDotForSelectedDevice();
+        SyncDeviceTelemetryBarForSelectedDevice();
 
         // 2. Immediately swap _cachedApps to newSerial's cache (never keep stale apps from previous device!)
         _cachedApps = string.IsNullOrEmpty(newSerial)

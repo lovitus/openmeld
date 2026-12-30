@@ -1,19 +1,24 @@
 package org.openmeld.server;
 
+import android.app.ActivityOptions;
 import android.content.ClipData;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.hardware.display.DisplayManager;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.net.Uri;
+import android.os.BatteryManager;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.os.UserHandle;
 import android.util.Log;
+import android.view.Display;
 import android.view.KeyEvent;
 
 import org.json.JSONObject;
@@ -57,7 +62,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * - `asyncQueryExecutor` -> parallel background pool for `list_apps_request`, `fs_*`, `storage_analyze_request`, `mcp_observe_request`.
  */
 public final class OpenMeldServer {
-    public static final String SERVER_VERSION = "0.7.2";
+    public static final String SERVER_VERSION = "0.7.3";
     private static final String MELD_IME_ID = ImeWatchdogMain.MELD_IME_ID;
     private static final int SOCKET_RECV_BUF_BYTES = 256 * 1024;
     private static final int SOCKET_SEND_BUF_BYTES = 512 * 1024;
@@ -65,6 +70,8 @@ public final class OpenMeldServer {
 
     private final Context systemContext;
     private final PowerManager powerManager;
+    private final BatteryManager batteryManager;
+    private final DisplayManager systemDisplayManager;
     private final DisplaySessionManager displayManager;
     private final InputAndCallBridge inputAndCall;
     private final AudioCaptureEngine audioEngine;
@@ -121,12 +128,58 @@ public final class OpenMeldServer {
     private final Set<Integer> enabledProfileImeUsers = ConcurrentHashMap.newKeySet();
     private final Object handoffWakeLock = new Object();
     private final Object imeStateLock = new Object();
+    private final Object telemetryStateLock = new Object();
     private final Map<Integer, float[]> activeDragCatchersByDisplay = new ConcurrentHashMap<>();
     private volatile boolean imeBridgeEnabled = true;
     private volatile String savedUserIme = null;
     private volatile String lastClipboardSha = "";
     private volatile boolean colorOsGrantBlocked = false;
+    private volatile int lastHelperBatteryLevel = -1;
+    private volatile Boolean lastHelperBatteryCharging = null;
+    private volatile DeviceTelemetrySnapshot lastEmittedTelemetry = null;
     private final AtomicLong lastDragCatcherArmUptimeMs = new AtomicLong(0L);
+
+    private static final class DeviceTelemetrySnapshot {
+        final int batteryLevel;
+        final boolean batteryCharging;
+        final boolean screenOn;
+        final boolean keyguardLocked;
+
+        DeviceTelemetrySnapshot(int batteryLevel, boolean batteryCharging, boolean screenOn, boolean keyguardLocked) {
+            this.batteryLevel = batteryLevel;
+            this.batteryCharging = batteryCharging;
+            this.screenOn = screenOn;
+            this.keyguardLocked = keyguardLocked;
+        }
+
+        boolean sameAs(DeviceTelemetrySnapshot other) {
+            return other != null
+                    && this.batteryLevel == other.batteryLevel
+                    && this.batteryCharging == other.batteryCharging
+                    && this.screenOn == other.screenOn
+                    && this.keyguardLocked == other.keyguardLocked;
+        }
+    }
+
+    private final Runnable delayedTelemetryCheck180 = () -> {
+        displayManager.emitKeyguardStateIfChanged(false);
+        emitDeviceTelemetryIfChanged(false);
+    };
+
+    private final Runnable delayedTelemetryCheck550 = () -> {
+        displayManager.emitKeyguardStateIfChanged(false);
+        emitDeviceTelemetryIfChanged(false);
+    };
+
+    private final Runnable delayedUnlockCheck220 = () -> {
+        displayManager.emitKeyguardStateIfChanged(false);
+        emitDeviceTelemetryIfChanged(false);
+    };
+
+    private final Runnable delayedUnlockCheck650 = () -> {
+        displayManager.emitKeyguardStateIfChanged(false);
+        emitDeviceTelemetryIfChanged(false);
+    };
 
     private static ExecutorService newSingleDaemonExecutor(final String name, final int priority) {
         return Executors.newSingleThreadExecutor(r -> {
@@ -185,14 +238,21 @@ public final class OpenMeldServer {
     public OpenMeldServer(Context systemContext, String preRecoveredUserIme) {
         this.systemContext = systemContext;
         PowerManager pm = null;
+        BatteryManager bm = null;
+        DisplayManager dm = null;
         if (systemContext != null) {
             try { pm = (PowerManager) systemContext.getSystemService(Context.POWER_SERVICE); } catch (Throwable ignored) {}
+            try { bm = (BatteryManager) systemContext.getSystemService(Context.BATTERY_SERVICE); } catch (Throwable ignored) {}
+            try { dm = (DisplayManager) systemContext.getSystemService(Context.DISPLAY_SERVICE); } catch (Throwable ignored) {}
         }
         this.powerManager = pm;
+        this.batteryManager = bm;
+        this.systemDisplayManager = dm;
         if (preRecoveredUserIme != null && !preRecoveredUserIme.isEmpty() && !MELD_IME_ID.equals(preRecoveredUserIme)) {
             this.savedUserIme = preRecoveredUserIme;
         }
         this.displayManager = new DisplaySessionManager(systemContext);
+        this.displayManager.setTelemetryStateWakeListener(() -> emitDeviceTelemetryIfChanged(false));
         this.displayManager.setTaskStackWakeListener(() -> {
             synchronized (handoffWakeLock) {
                 handoffWakeLock.notifyAll();
@@ -444,11 +504,8 @@ public final class OpenMeldServer {
                         }
                     }
 
-                    boolean isInteractive = true;
-                    if (powerManager != null) {
-                        try { isInteractive = powerManager.isInteractive(); } catch (Throwable ignored) {}
-                    }
-                    if (!desktopClients.isEmpty() && (isInteractive || displayManager.hasActiveStream(0))) {
+                    boolean mainScreenOn = isPhysicalDisplayZeroScreenOn();
+                    if (!desktopClients.isEmpty() && (mainScreenOn || displayManager.hasActiveStream(0))) {
                         TopTaskInfo top = queryTopTaskInProcess();
                         if (top != null && !top.packageName.isEmpty()) {
                             String sig = top.packageName + "#" + top.userId;
@@ -639,6 +696,30 @@ public final class OpenMeldServer {
                                 conn.boundDisplays.clear();
                                 conn.anyEditorBound = false;
                             }
+                            if (hObj.has("battery_level")) {
+                                int lvl = hObj.optInt("battery_level", -1);
+                                if (lvl >= 0) {
+                                    lastHelperBatteryLevel = Math.max(0, Math.min(100, lvl));
+                                }
+                            }
+                            if (hObj.has("battery_charging")) {
+                                lastHelperBatteryCharging = Boolean.valueOf(hObj.optBoolean("battery_charging", false));
+                            }
+                            emitDeviceTelemetryIfChanged(false);
+                            continue;
+                        } else if ("helper_telemetry_event".equals(hType)) {
+                            if (hObj.has("battery_level")) {
+                                int lvl = hObj.optInt("battery_level", -1);
+                                if (lvl >= 0) {
+                                    lastHelperBatteryLevel = Math.max(0, Math.min(100, lvl));
+                                }
+                            }
+                            if (hObj.has("battery_charging")) {
+                                lastHelperBatteryCharging = Boolean.valueOf(hObj.optBoolean("battery_charging", false));
+                            }
+                            displayManager.emitKeyguardStateIfChanged(false);
+                            emitDeviceTelemetryIfChanged(false);
+                            displayManager.rescheduleOnBackgroundHandler(delayedTelemetryCheck180, 180L);
                             continue;
                         } else if ("helper_ime_state".equals(hType)) {
                             if (hObj.has("user_id")) {
@@ -728,6 +809,106 @@ public final class OpenMeldServer {
         }
     }
 
+    private boolean isPhysicalDisplayZeroScreenOn() {
+        DisplayManager dm = this.systemDisplayManager;
+        if (dm == null) {
+            return !DisplayPowerController.isPhysicalDisplayPoweredOff();
+        }
+        try {
+            Display d0 = dm.getDisplay(Display.DEFAULT_DISPLAY);
+            return d0 != null
+                    && d0.getState() == Display.STATE_ON
+                    && !DisplayPowerController.isPhysicalDisplayPoweredOff();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Sub-0.1ms in-process telemetry snapshot (Battery %, Charging, Physical Display 0 Screen On, Keyguard Locked)
+     * with zero shell forks and zero periodic polling (`#138` Section 4 cross-ROM verified).
+     */
+    private DeviceTelemetrySnapshot readDeviceTelemetrySnapshot() {
+        int pct = -1;
+        int status = BatteryManager.BATTERY_STATUS_UNKNOWN;
+        boolean bmIsCharging = false;
+        BatteryManager bm = this.batteryManager;
+        if (bm != null) {
+            try {
+                int rawPct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                if (rawPct > 0) {
+                    pct = Math.min(100, rawPct);
+                } else if (lastHelperBatteryLevel >= 0) {
+                    pct = Math.max(0, Math.min(100, lastHelperBatteryLevel));
+                } else if (rawPct == 0) {
+                    pct = 0;
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                status = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_STATUS);
+            } catch (Throwable ignored) {
+            }
+            try {
+                bmIsCharging = bm.isCharging();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (pct < 0 && lastHelperBatteryLevel >= 0) {
+            pct = Math.max(0, Math.min(100, lastHelperBatteryLevel));
+        }
+
+        boolean charging;
+        if (status == BatteryManager.BATTERY_STATUS_CHARGING
+                || status == BatteryManager.BATTERY_STATUS_FULL
+                || bmIsCharging) {
+            charging = true;
+        } else if (status == BatteryManager.BATTERY_STATUS_DISCHARGING) {
+            charging = false;
+        } else if (lastHelperBatteryCharging != null) {
+            charging = lastHelperBatteryCharging.booleanValue();
+        } else {
+            charging = false;
+        }
+
+        boolean screenOn = isPhysicalDisplayZeroScreenOn();
+        boolean keyguardLocked = displayManager.isDeviceKeyguardLocked();
+        return new DeviceTelemetrySnapshot(pct, charging, screenOn, keyguardLocked);
+    }
+
+    private void emitDeviceTelemetryIfChanged(boolean force) {
+        if (desktopClients.isEmpty()) {
+            return;
+        }
+        DeviceTelemetrySnapshot snap = readDeviceTelemetrySnapshot();
+        boolean shouldEmit;
+        synchronized (telemetryStateLock) {
+            boolean changed = !snap.sameAs(lastEmittedTelemetry);
+            if (changed || force) {
+                lastEmittedTelemetry = snap;
+            }
+            shouldEmit = force || changed;
+        }
+        if (!shouldEmit) {
+            return;
+        }
+        try {
+            JSONObject ev = new JSONObject();
+            ev.put("type", "device_telemetry_changed");
+            ev.put("battery_level", snap.batteryLevel);
+            ev.put("battery_charging", snap.batteryCharging);
+            ev.put("screen_on", snap.screenOn);
+            ev.put("keyguard_locked", snap.keyguardLocked);
+            broadcastToDesktops(ev);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void scheduleTelemetryFollowUps() {
+        displayManager.rescheduleOnBackgroundHandler(delayedTelemetryCheck180, 180L);
+        displayManager.rescheduleOnBackgroundHandler(delayedTelemetryCheck550, 550L);
+    }
+
     /**
      * 100% in-process `device_hello` builder (<3ms, ZERO shell process forks on connect!).
      */
@@ -757,6 +938,11 @@ public final class OpenMeldServer {
             hasMultiDisplay = hasMultiDisplay || pm.hasSystemFeature("android.software.activities_on_secondary_displays");
         }
 
+        DeviceTelemetrySnapshot snap = readDeviceTelemetrySnapshot();
+        synchronized (telemetryStateLock) {
+            lastEmittedTelemetry = snap;
+        }
+
         JSONObject hello = new JSONObject();
         hello.put("type", "device_hello");
         hello.put("serial", serial);
@@ -773,6 +959,10 @@ public final class OpenMeldServer {
         hello.put("phone_density_dpi", phoneDensityDpi);
         hello.put("corner_radius_px", cornerRadiusPx);
         hello.put("supports_pstn_call_audio", supportsPstnAudio);
+        hello.put("battery_level", snap.batteryLevel);
+        hello.put("battery_charging", snap.batteryCharging);
+        hello.put("screen_on", snap.screenOn);
+        hello.put("keyguard_locked", snap.keyguardLocked);
         return hello;
     }
 
@@ -854,6 +1044,9 @@ public final class OpenMeldServer {
                 synchronized (handoffWakeLock) {
                     handoffWakeLock.notifyAll();
                 }
+                synchronized (telemetryStateLock) {
+                    lastEmittedTelemetry = null;
+                }
                 pendingResizesByDisplay.clear();
                 displayControlExecutor.execute(() -> {
                     audioEngine.stop();
@@ -921,7 +1114,9 @@ public final class OpenMeldServer {
             case "open_meld_app_display":
             case "close_display":
             case "lock_main_display":
+            case "unlock_main_display":
             case "set_display_power":
+            case "set_physical_screen_awake":
             case "set_display_night_mode":
             case "set_forwarded_insets":
             case "handoff_to_physical_display":
@@ -1137,6 +1332,8 @@ public final class OpenMeldServer {
                         msg.optInt("max_size", 1600),
                         msg.optInt("bitrate_bps", 8_000_000),
                         msg.optInt("max_fps", 60));
+                emitDeviceTelemetryIfChanged(true);
+                scheduleTelemetryFollowUps();
                 break;
             case "rotate_main_display":
                 rotateMainDisplay();
@@ -1168,13 +1365,34 @@ public final class OpenMeldServer {
                         writer);
                 break;
             case "close_display": {
+                int closeDispId = msg.getInt("display_id");
                 String closeMode = msg.optString("close_mode", "");
-                displayManager.closeDisplay(msg.getInt("display_id"), closeMode, writer, true);
+                displayManager.closeDisplay(closeDispId, closeMode, writer, true);
+                if (closeDispId == 0) {
+                    emitDeviceTelemetryIfChanged(true);
+                    scheduleTelemetryFollowUps();
+                }
                 break;
             }
             case "lock_main_display":
                 displayManager.lockMainDisplay(inputAndCall);
+                emitDeviceTelemetryIfChanged(false);
+                scheduleTelemetryFollowUps();
                 break;
+            case "unlock_main_display": {
+                DisplayPowerController.setPhysicalDisplayPower(true);
+                displayManager.unlockPhysicalDisplayZero(inputAndCall);
+                JSONObject pwr = new JSONObject();
+                pwr.put("type", "display_power_changed");
+                pwr.put("display_id", 0);
+                pwr.put("power_on", true);
+                broadcastToDesktops(pwr);
+                displayManager.emitKeyguardStateIfChanged(true);
+                emitDeviceTelemetryIfChanged(true);
+                displayManager.rescheduleOnBackgroundHandler(delayedUnlockCheck220, 220L);
+                displayManager.rescheduleOnBackgroundHandler(delayedUnlockCheck650, 650L);
+                break;
+            }
             case "frame_ack":
                 displayManager.handleFrameAck(
                         msg.optInt("display_id", 0),
@@ -1192,6 +1410,41 @@ public final class OpenMeldServer {
                 resp.put("display_id", dispId);
                 resp.put("power_on", applied ? powerOn : true);
                 writer.sendJson(resp);
+                if (dispId == 0) {
+                    emitDeviceTelemetryIfChanged(true);
+                    scheduleTelemetryFollowUps();
+                }
+                break;
+            }
+            case "set_physical_screen_awake": {
+                boolean awake = msg.optBoolean("awake", true);
+                if (awake) {
+                    DisplayPowerController.setPhysicalDisplayPower(true);
+                    displayManager.wakePhysicalDisplayZeroOnce();
+                    JSONObject resp = new JSONObject();
+                    resp.put("type", "display_power_changed");
+                    resp.put("display_id", 0);
+                    resp.put("power_on", true);
+                    broadcastToDesktops(resp);
+                    emitDeviceTelemetryIfChanged(true);
+                    scheduleTelemetryFollowUps();
+                } else if (displayManager.hasActiveStream(0)) {
+                    boolean applied = DisplayPowerController.setPhysicalDisplayPower(false);
+                    JSONObject resp = new JSONObject();
+                    resp.put("type", "display_power_changed");
+                    resp.put("display_id", 0);
+                    resp.put("power_on", !applied);
+                    broadcastToDesktops(resp);
+                    emitDeviceTelemetryIfChanged(true);
+                    scheduleTelemetryFollowUps();
+                } else {
+                    if (DisplayPowerController.isPhysicalDisplayPoweredOff()) {
+                        DisplayPowerController.setPhysicalDisplayPower(true);
+                    }
+                    displayManager.sleepPhysicalDisplayZero(inputAndCall);
+                    emitDeviceTelemetryIfChanged(false);
+                    scheduleTelemetryFollowUps();
+                }
                 break;
             }
             case "set_display_night_mode": {
@@ -1421,7 +1674,8 @@ public final class OpenMeldServer {
             case "uninstall_package_request": {
                 String pkg = msg.optString("package_name", "");
                 int userId = Math.max(0, msg.optInt("user_id", 0));
-                handleUninstallPackage(pkg, userId);
+                int dispId = Math.max(0, msg.optInt("display_id", 0));
+                handleUninstallPackage(pkg, userId, dispId);
                 break;
             }
             case "app_info":
@@ -1564,6 +1818,9 @@ public final class OpenMeldServer {
 
     private void injectTextDirectFallback(int targetDisp, String text) {
         if (text == null || text.isEmpty()) return;
+        if (targetDisp <= 0 && !displayManager.hasActiveStream(0)) {
+            return;
+        }
         if (targetDisp == 0 && displayManager.isDeviceKeyguardLocked()) {
             inputAndCall.tryInjectAsciiKeyEvents(0, text);
             return;
@@ -1587,7 +1844,7 @@ public final class OpenMeldServer {
         }
     }
 
-    private void handleUninstallPackage(String rawPkg, int userId) {
+    private void handleUninstallPackage(String rawPkg, int userId, int displayId) {
         if (rawPkg == null || rawPkg.isEmpty()) return;
         StringBuilder sb = new StringBuilder(rawPkg.length());
         for (int i = 0; i < rawPkg.length(); i++) {
@@ -1621,7 +1878,12 @@ public final class OpenMeldServer {
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     .putExtra(Intent.EXTRA_USER, uh);
             if (systemContext != null) {
-                systemContext.startActivity(del);
+                if (displayId > 0) {
+                    Bundle opts = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle();
+                    systemContext.startActivity(del, opts);
+                } else {
+                    systemContext.startActivity(del);
+                }
                 return;
             }
         } catch (Throwable ignored) {

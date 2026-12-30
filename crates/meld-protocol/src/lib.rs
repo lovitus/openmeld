@@ -11,6 +11,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_neg_one() -> i32 {
+    -1
+}
+
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + Deserialize<'de>,
@@ -584,6 +588,14 @@ pub enum ControlMessage {
         corner_radius_px: i32,
         #[serde(default)]
         supports_pstn_call_audio: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        battery_level: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        battery_charging: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screen_on: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keyguard_locked: Option<bool>,
     },
     // Multi-Window, Display & Flow Control
     OpenMainDisplay {
@@ -693,6 +705,21 @@ pub enum ControlMessage {
         #[serde(default)]
         power_on: bool,
     },
+    DeviceTelemetryChanged {
+        #[serde(default = "default_neg_one")]
+        battery_level: i32,
+        #[serde(default)]
+        battery_charging: bool,
+        #[serde(default)]
+        screen_on: bool,
+        #[serde(default)]
+        keyguard_locked: bool,
+    },
+    SetPhysicalScreenAwake {
+        #[serde(default = "default_true")]
+        awake: bool,
+    },
+    UnlockMainDisplay,
     SetForwardedInsets {
         #[serde(default)]
         display_id: i32,
@@ -1202,6 +1229,8 @@ impl ControlMessage {
                 | ControlMessage::SetAudioEnabled { .. }
                 | ControlMessage::SetAudioHeadphoneException { .. }
                 | ControlMessage::SetDisplayPower { .. }
+                | ControlMessage::SetPhysicalScreenAwake { .. }
+                | ControlMessage::UnlockMainDisplay
                 | ControlMessage::SetDisplayNightMode { .. }
                 | ControlMessage::SetForwardedInsets { .. }
                 | ControlMessage::ResizeVirtualDisplay { .. }
@@ -1441,19 +1470,32 @@ mod tests {
         // Legacy DeviceHello without new optional fields must deserialize cleanly
         let legacy_hello = r#"{"type":"device_hello","serial":"R58N123","manufacturer":"Samsung","model":"S24","android_release":"15","sdk_int":35,"rom_flavor":"OneUI","physical_width":1080,"physical_height":2340,"physical_dpi":450,"supports_multi_display":true,"supports_telephony":true}"#;
         let hello: ControlMessage = serde_json::from_str(legacy_hello).unwrap();
-        match hello {
+        match &hello {
             ControlMessage::DeviceHello {
                 phone_density_dpi,
                 corner_radius_px,
                 supports_pstn_call_audio,
+                battery_level,
+                battery_charging,
+                screen_on,
+                keyguard_locked,
                 ..
             } => {
-                assert_eq!(phone_density_dpi, 0);
-                assert_eq!(corner_radius_px, 0);
-                assert!(!supports_pstn_call_audio);
+                assert_eq!(*phone_density_dpi, 0);
+                assert_eq!(*corner_radius_px, 0);
+                assert!(!*supports_pstn_call_audio);
+                assert_eq!(*battery_level, None);
+                assert_eq!(*battery_charging, None);
+                assert_eq!(*screen_on, None);
+                assert_eq!(*keyguard_locked, None);
             }
             other => panic!("unexpected: {other:?}"),
         }
+        let legacy_hello_reencoded = serde_json::to_string(&hello).unwrap();
+        assert!(!legacy_hello_reencoded.contains("battery_level"));
+        assert!(!legacy_hello_reencoded.contains("battery_charging"));
+        assert!(!legacy_hello_reencoded.contains("screen_on"));
+        assert!(!legacy_hello_reencoded.contains("keyguard_locked"));
 
         // All 16 new variants serialize and deserialize with snake_case tag
         let samples = vec![
@@ -1470,6 +1512,15 @@ mod tests {
                 display_id: 0,
                 power_on: false,
             },
+            ControlMessage::DeviceTelemetryChanged {
+                battery_level: 73,
+                battery_charging: true,
+                screen_on: false,
+                keyguard_locked: true,
+            },
+            ControlMessage::SetPhysicalScreenAwake { awake: false },
+            ControlMessage::SetPhysicalScreenAwake { awake: true },
+            ControlMessage::UnlockMainDisplay,
             ControlMessage::SetForwardedInsets {
                 display_id: 3,
                 top_px: 44,
@@ -1920,5 +1971,108 @@ mod tests {
             ..Default::default()
         };
         assert!(hover_ev.is_coalesceable_move_or_hover());
+    }
+
+    #[test]
+    fn device_telemetry_and_physical_screen_controls_roundtrip() {
+        // 1) DeviceHello carrying live telemetry fields roundtrips all 4 Optional values cleanly
+        let telemetry_hello_json = r#"{"type":"device_hello","serial":"R9TX405TZDP","manufacturer":"samsung","model":"SM-X210","android_release":"14","sdk_int":34,"rom_flavor":"OneUI","physical_width":1600,"physical_height":1000,"physical_dpi":185,"supports_multi_display":true,"supports_telephony":false,"battery_level":73,"battery_charging":true,"screen_on":false,"keyguard_locked":true}"#;
+        let parsed_hello: ControlMessage = serde_json::from_str(telemetry_hello_json).unwrap();
+        match &parsed_hello {
+            ControlMessage::DeviceHello {
+                serial,
+                battery_level,
+                battery_charging,
+                screen_on,
+                keyguard_locked,
+                ..
+            } => {
+                assert_eq!(serial, "R9TX405TZDP");
+                assert_eq!(*battery_level, Some(73));
+                assert_eq!(*battery_charging, Some(true));
+                assert_eq!(*screen_on, Some(false));
+                assert_eq!(*keyguard_locked, Some(true));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        let reencoded_hello = serde_json::to_string(&parsed_hello).unwrap();
+        assert!(reencoded_hello.contains(r#""battery_level":73"#));
+        assert!(reencoded_hello.contains(r#""battery_charging":true"#));
+        assert!(reencoded_hello.contains(r#""screen_on":false"#));
+        assert!(reencoded_hello.contains(r#""keyguard_locked":true"#));
+        let roundtrip_hello: ControlMessage = serde_json::from_str(&reencoded_hello).unwrap();
+        assert_eq!(
+            serde_json::to_string(&roundtrip_hello).unwrap(),
+            reencoded_hello
+        );
+
+        // 2) DeviceTelemetryChanged exact wire JSON + partial payload resilience
+        let telemetry_ev = ControlMessage::DeviceTelemetryChanged {
+            battery_level: 86,
+            battery_charging: true,
+            screen_on: false,
+            keyguard_locked: true,
+        };
+        let ev_json = serde_json::to_string(&telemetry_ev).unwrap();
+        assert_eq!(
+            ev_json,
+            r#"{"type":"device_telemetry_changed","battery_level":86,"battery_charging":true,"screen_on":false,"keyguard_locked":true}"#
+        );
+        match serde_json::from_str::<ControlMessage>(&ev_json).unwrap() {
+            ControlMessage::DeviceTelemetryChanged {
+                battery_level,
+                battery_charging,
+                screen_on,
+                keyguard_locked,
+            } => {
+                assert_eq!(battery_level, 86);
+                assert!(battery_charging);
+                assert!(!screen_on);
+                assert!(keyguard_locked);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<ControlMessage>(r#"{"type":"device_telemetry_changed"}"#)
+            .unwrap()
+        {
+            ControlMessage::DeviceTelemetryChanged {
+                battery_level,
+                battery_charging,
+                screen_on,
+                keyguard_locked,
+            } => {
+                assert_eq!(battery_level, -1);
+                assert!(!battery_charging);
+                assert!(!screen_on);
+                assert!(!keyguard_locked);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // 3) SetPhysicalScreenAwake & UnlockMainDisplay wire tags + realtime priority
+        for awake in [false, true] {
+            let cmd = ControlMessage::SetPhysicalScreenAwake { awake };
+            assert!(cmd.is_realtime_priority());
+            let js = serde_json::to_string(&cmd).unwrap();
+            assert_eq!(
+                js,
+                format!(r#"{{"type":"set_physical_screen_awake","awake":{awake}}}"#)
+            );
+            match serde_json::from_str::<ControlMessage>(&js).unwrap() {
+                ControlMessage::SetPhysicalScreenAwake { awake: parsed } => {
+                    assert_eq!(parsed, awake);
+                }
+                other => panic!("unexpected variant: {other:?}"),
+            }
+        }
+
+        let unlock = ControlMessage::UnlockMainDisplay;
+        assert!(unlock.is_realtime_priority());
+        let unlock_js = serde_json::to_string(&unlock).unwrap();
+        assert_eq!(unlock_js, r#"{"type":"unlock_main_display"}"#);
+        assert!(matches!(
+            serde_json::from_str::<ControlMessage>(&unlock_js).unwrap(),
+            ControlMessage::UnlockMainDisplay
+        ));
     }
 }

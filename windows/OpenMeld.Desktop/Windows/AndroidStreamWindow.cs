@@ -547,6 +547,11 @@ public sealed class AndroidStreamWindow : Window
         }
         else
         {
+            var initialTelemetry = MeldClientController.Instance.GetDeviceTelemetry(_serial);
+            if (initialTelemetry.HasData)
+            {
+                _deviceKeyguardLocked = initialTelemetry.KeyguardLocked;
+            }
             _phoneWorkspaceGrid = new Grid();
             _phoneBezelFrame = new Border
             {

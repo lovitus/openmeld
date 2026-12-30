@@ -27,6 +27,16 @@ public sealed class VideoPacket
     public byte[] NalBytes { get; init; } = Array.Empty<byte>();
 }
 
+public readonly record struct DeviceTelemetryState(
+    int BatteryLevel,
+    bool BatteryCharging,
+    bool ScreenOn,
+    bool KeyguardLocked,
+    bool HasData)
+{
+    public DeviceTelemetryState() : this(-1, false, false, false, false) { }
+}
+
 public sealed class ConnectedDeviceInfo
 {
     public string Serial { get; init; } = "";
@@ -106,6 +116,7 @@ public sealed class MeldClientController : IDisposable
     private readonly ConcurrentDictionary<string, string> _mountedPaths = new();
     private readonly ConcurrentDictionary<string, BitmapSource> _iconCache = new();
     private readonly ConcurrentDictionary<string, ConnectedDeviceInfo> _connectedDevices = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DeviceTelemetryState> _telemetryBySerial = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _pendingExplorerWrites = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DeviceClipboardSnapshot> _latestDeviceClipboards = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, (string PackageName, string Label, int UserId)> _latestForegroundApps = new(StringComparer.Ordinal);
@@ -141,6 +152,7 @@ public sealed class MeldClientController : IDisposable
     public event Action<string, int, bool, bool>? KeyguardStateChanged;
     public event Action<string, int, bool>? PhysicalHandoffStateChanged;
     public event Action<JsonArray>? AdbDevicesSnapshotChanged;
+    public event Action<string, DeviceTelemetryState>? DeviceTelemetryUpdated;
 
     public string PayloadDir => Path.Combine(AppContext.BaseDirectory, "Payload");
     public string BundledAdbPath => Path.Combine(PayloadDir, "platform-tools", "adb.exe");
@@ -391,6 +403,115 @@ public sealed class MeldClientController : IDisposable
 
     public ConnectedDeviceInfo? GetDeviceInfo(string serial) =>
         !string.IsNullOrEmpty(serial) && _connectedDevices.TryGetValue(serial, out var info) ? info : null;
+
+    public DeviceTelemetryState GetDeviceTelemetry(string serial) =>
+        !string.IsNullOrEmpty(serial) && _telemetryBySerial.TryGetValue(serial, out var state)
+            ? state
+            : new DeviceTelemetryState();
+
+    public void ClearDeviceTelemetry(string serial)
+    {
+        if (!string.IsNullOrEmpty(serial))
+        {
+            _telemetryBySerial.TryRemove(serial, out _);
+        }
+    }
+
+    public void SetPhysicalScreenAwake(string serial, bool awake)
+    {
+        if (string.IsNullOrEmpty(serial)) return;
+        SendControl(serial, new { type = "set_physical_screen_awake", awake });
+        Log($"已向设备 {serial} 发送{(awake ? "点亮" : "关闭")}物理屏幕指令");
+    }
+
+    public void RequestUnlockMainDisplay(string serial)
+    {
+        if (string.IsNullOrEmpty(serial)) return;
+        SendControl(serial, new { type = "unlock_main_display" });
+        Log($"已向设备 {serial} 发送唤醒解锁主屏指令");
+    }
+
+    public bool ProcessTelemetryControlNode(string serial, JsonNode node)
+    {
+        if (string.IsNullOrEmpty(serial) || node == null) return false;
+        string type = node["type"]?.GetValue<string>() ?? "";
+
+        switch (type)
+        {
+            case "device_hello":
+            {
+                bool hasTelemetry = node["battery_level"] != null
+                    || node["battery_charging"] != null
+                    || node["screen_on"] != null
+                    || node["keyguard_locked"] != null;
+                if (!hasTelemetry) return false;
+
+                var prev = GetDeviceTelemetry(serial);
+                int batt = node["battery_level"]?.GetValue<int>() ?? (prev.HasData ? prev.BatteryLevel : -1);
+                if (batt > 100) batt = 100;
+                if (batt < -1) batt = -1;
+                bool charging = node["battery_charging"]?.GetValue<bool>() ?? (prev.HasData && prev.BatteryCharging);
+                bool screenOn = node["screen_on"]?.GetValue<bool>() ?? (prev.HasData && prev.ScreenOn);
+                bool keyguardLocked = node["keyguard_locked"]?.GetValue<bool>() ?? (prev.HasData && prev.KeyguardLocked);
+
+                var next = new DeviceTelemetryState(batt, charging, screenOn, keyguardLocked, HasData: true);
+                _telemetryBySerial[serial] = next;
+                DeviceTelemetryUpdated?.Invoke(serial, next);
+                return true;
+            }
+            case "device_telemetry_changed":
+            {
+                int batt = node["battery_level"]?.GetValue<int>() ?? -1;
+                if (batt > 100) batt = 100;
+                if (batt < -1) batt = -1;
+                bool charging = node["battery_charging"]?.GetValue<bool>() ?? false;
+                bool screenOn = node["screen_on"]?.GetValue<bool>() ?? false;
+                bool keyguardLocked = node["keyguard_locked"]?.GetValue<bool>() ?? false;
+
+                var next = new DeviceTelemetryState(batt, charging, screenOn, keyguardLocked, HasData: true);
+                _telemetryBySerial[serial] = next;
+                DeviceTelemetryUpdated?.Invoke(serial, next);
+                return true;
+            }
+            case "display_power_changed":
+            {
+                int dispId = node["display_id"]?.GetValue<int>() ?? 0;
+                if (dispId != 0 || !_telemetryBySerial.TryGetValue(serial, out var existing))
+                {
+                    return false;
+                }
+                bool powerOn = node["power_on"]?.GetValue<bool>() ?? existing.ScreenOn;
+                var next = existing with { ScreenOn = powerOn };
+                _telemetryBySerial[serial] = next;
+                DeviceTelemetryUpdated?.Invoke(serial, next);
+                return true;
+            }
+            case "keyguard_state_changed":
+            {
+                int dispId = node["display_id"]?.GetValue<int>() ?? 0;
+                if (dispId != 0 || !_telemetryBySerial.TryGetValue(serial, out var existing))
+                {
+                    return false;
+                }
+                bool locked = node["locked"]?.GetValue<bool>() ?? existing.KeyguardLocked;
+                var next = existing with { KeyguardLocked = locked };
+                _telemetryBySerial[serial] = next;
+                DeviceTelemetryUpdated?.Invoke(serial, next);
+                return true;
+            }
+            case "session_disconnected":
+            {
+                var next = _telemetryBySerial.TryGetValue(serial, out var existing)
+                    ? existing with { HasData = false }
+                    : new DeviceTelemetryState();
+                _telemetryBySerial[serial] = next;
+                DeviceTelemetryUpdated?.Invoke(serial, next);
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
 
     public DeviceClipboardSnapshot? GetLatestDeviceClipboard(string serial) =>
         !string.IsNullOrEmpty(serial) && _latestDeviceClipboards.TryGetValue(serial, out var snap) ? snap : null;
@@ -1930,6 +2051,7 @@ public sealed class MeldClientController : IDisposable
                 info.SupportsTelephony = node["supports_telephony"]?.GetValue<bool>() ?? true;
                 info.SupportsPstnCallAudio = node["supports_pstn_call_audio"]?.GetValue<bool>() ?? true;
 
+                ProcessTelemetryControlNode(serial, node);
                 ConnectedDevicesChanged?.Invoke();
                 SendControl(serial, new { type = "set_audio_headphone_exception", enabled = MeldPreferences.Instance.AudioHeadphoneYield });
             }
@@ -1942,12 +2064,17 @@ public sealed class MeldClientController : IDisposable
                 }
                 _lastReconnectOkTickMs.TryRemove(serial, out _);
                 DisplayClaims.ReleaseAllVirtualForDevice(serial);
+                ProcessTelemetryControlNode(serial, node);
                 Log($"设备会话连接已断开 ({serial}): {reason}");
                 ConnectedDevicesChanged?.Invoke();
                 if (HasOpenStreamWindow(serial))
                 {
                     _ = Task.Run(() => TryAutoReconnectDeviceAsync(serial));
                 }
+            }
+            else if (type == "device_telemetry_changed" || type == "display_power_changed")
+            {
+                ProcessTelemetryControlNode(serial, node);
             }
             else if (type == "list_apps_response")
             {
@@ -1993,6 +2120,7 @@ public sealed class MeldClientController : IDisposable
                 int dispId = node["display_id"]?.GetValue<int>() ?? 0;
                 bool locked = node["locked"]?.GetValue<bool>() ?? false;
                 bool bouncerSecure = node["bouncer_secure"]?.GetValue<bool>() ?? false;
+                ProcessTelemetryControlNode(serial, node);
                 KeyguardStateChanged?.Invoke(serial, dispId, locked, bouncerSecure);
             }
             else if (type == "physical_handoff_state_changed")
