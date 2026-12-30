@@ -2586,7 +2586,7 @@ public sealed class MainWindow : Window
             {
                 new TextBlock
                 {
-                    Text = "OpenMeld v0.6.1",
+                    Text = "OpenMeld v0.6.2",
                     FontSize = 14,
                     FontWeight = FontWeights.Bold,
                     Foreground = TextPrimary

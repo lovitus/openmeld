@@ -56,6 +56,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * - `asyncQueryExecutor` -> parallel background pool for `list_apps_request`, `fs_*`, `storage_analyze_request`, `mcp_observe_request`.
  */
 public final class OpenMeldServer {
+    public static final String SERVER_VERSION = "0.6.2";
     private static final String MELD_IME_ID = ImeWatchdogMain.MELD_IME_ID;
     private static final int SOCKET_RECV_BUF_BYTES = 256 * 1024;
     private static final int SOCKET_SEND_BUF_BYTES = 512 * 1024;
@@ -97,15 +98,29 @@ public final class OpenMeldServer {
         }
     }
 
+    private static final class HelperConnection {
+        final WireProtocol.Writer writer;
+        volatile int userId = 0;
+        volatile int uid = -1;
+        volatile int pid = -1;
+        volatile boolean imeServiceActive = false;
+        volatile boolean anyEditorBound = false;
+        volatile int lastImeDisplayId = 0;
+        final Set<Integer> boundDisplays = ConcurrentHashMap.newKeySet();
+
+        HelperConnection(WireProtocol.Writer writer) {
+            this.writer = writer;
+        }
+    }
+
     private final Map<Integer, PendingResizeRequest> pendingResizesByDisplay = new ConcurrentHashMap<>();
     private final List<WireProtocol.Writer> desktopClients = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<HelperConnection> helperConnections = new CopyOnWriteArrayList<>();
+    private final Map<Integer, String> savedProfileUserImes = new ConcurrentHashMap<>();
+    private final Set<Integer> enabledProfileImeUsers = ConcurrentHashMap.newKeySet();
     private final Object handoffWakeLock = new Object();
     private final Object imeStateLock = new Object();
-    private final Set<Integer> helperBoundImeDisplays = ConcurrentHashMap.newKeySet();
     private final Map<Integer, float[]> activeDragCatchersByDisplay = new ConcurrentHashMap<>();
-    private volatile WireProtocol.Writer helperClient = null;
-    private volatile boolean helperImeAnyBound = false;
-    private volatile int helperLastImeDisplayId = 0;
     private volatile boolean imeBridgeEnabled = true;
     private volatile String savedUserIme = null;
     private volatile String lastClipboardSha = "";
@@ -205,20 +220,21 @@ public final class OpenMeldServer {
 
         // Non-blocking async drag-catcher arming: NEVER blocks ACTION_DOWN on JSON allocation or helper socket locks!
         this.inputAndCall.setTouchDownListener(displayId -> {
-            final WireProtocol.Writer hc = helperClient;
-            if (!imeBridgeEnabled || hc == null) return;
+            if (!imeBridgeEnabled) return;
+            final int safeDisp = Math.max(0, displayId);
+            final HelperConnection hc = selectImeHelperConnection(safeDisp);
+            if (hc == null) return;
             long now = SystemClock.uptimeMillis();
             long prev = lastDragCatcherArmUptimeMs.get();
             if (now - prev < 600L || !lastDragCatcherArmUptimeMs.compareAndSet(prev, now)) {
                 return;
             }
-            final int safeDisp = Math.max(0, displayId);
             helperAsyncExecutor.execute(() -> {
                 try {
                     JSONObject arm = new JSONObject();
                     arm.put("type", "ime_arm_drag_catcher");
                     arm.put("display_id", safeDisp);
-                    hc.sendJson(arm);
+                    hc.writer.sendJson(arm);
                 } catch (Exception ignored) {
                 }
             });
@@ -418,7 +434,11 @@ public final class OpenMeldServer {
     }
 
     private void ensureHelperBridgeStartedBestEffort() {
-        if (helperClient != null) return;
+        for (HelperConnection c : helperConnections) {
+            if (c != null && c.userId == 0) {
+                return;
+            }
+        }
         try {
             if (systemContext != null) {
                 Intent svc = new Intent();
@@ -555,10 +575,11 @@ public final class OpenMeldServer {
 
     private void handleHelperStream(final InputStream rawIn, final OutputStream rawOut, final Closeable closeable) {
         Thread t = new Thread(() -> {
-            WireProtocol.Writer writer = null;
+            HelperConnection conn = null;
             try {
-                writer = new WireProtocol.Writer(rawOut);
-                helperClient = writer;
+                WireProtocol.Writer writer = new WireProtocol.Writer(rawOut);
+                conn = new HelperConnection(writer);
+                helperConnections.add(conn);
                 DataInputStream in = WireProtocol.wrapBufferedInput(rawIn);
                 WireProtocol.Frame frame;
                 while ((frame = WireProtocol.readFrame(in)) != null) {
@@ -566,16 +587,31 @@ public final class OpenMeldServer {
                         String txt = new String(frame.payload, StandardCharsets.UTF_8);
                         JSONObject hObj = new JSONObject(txt);
                         String hType = hObj.optString("type");
-                        if ("helper_ime_state".equals(hType)) {
+                        if ("helper_hello".equals(hType)) {
+                            conn.userId = Math.max(0, hObj.optInt("user_id", conn.userId));
+                            conn.uid = hObj.optInt("uid", conn.uid);
+                            conn.pid = hObj.optInt("pid", conn.pid);
+                            boolean imeActive = hObj.optBoolean("ime_service_active", false);
+                            conn.imeServiceActive = imeActive;
+                            if (!imeActive) {
+                                conn.boundDisplays.clear();
+                                conn.anyEditorBound = false;
+                            }
+                            continue;
+                        } else if ("helper_ime_state".equals(hType)) {
+                            if (hObj.has("user_id")) {
+                                conn.userId = Math.max(0, hObj.optInt("user_id", conn.userId));
+                            }
+                            conn.imeServiceActive = true;
                             boolean bound = hObj.optBoolean("bound", false);
                             int dId = Math.max(0, hObj.optInt("display_id", 0));
-                            helperLastImeDisplayId = dId;
+                            conn.lastImeDisplayId = dId;
                             if (bound) {
-                                helperBoundImeDisplays.add(dId);
-                                helperImeAnyBound = true;
+                                conn.boundDisplays.add(dId);
+                                conn.anyEditorBound = true;
                             } else {
-                                helperBoundImeDisplays.remove(dId);
-                                helperImeAnyBound = !helperBoundImeDisplays.isEmpty();
+                                conn.boundDisplays.remove(dId);
+                                conn.anyEditorBound = !conn.boundDisplays.isEmpty();
                             }
                             continue;
                         } else if ("helper_drag_started".equals(hType)) {
@@ -613,10 +649,8 @@ public final class OpenMeldServer {
                 }
             } catch (Exception ignored) {
             } finally {
-                if (writer != null && helperClient == writer) {
-                    helperClient = null;
-                    helperBoundImeDisplays.clear();
-                    helperImeAnyBound = false;
+                if (conn != null) {
+                    helperConnections.remove(conn);
                 }
                 try { closeable.close(); } catch (Exception ignored) {}
             }
@@ -937,14 +971,108 @@ public final class OpenMeldServer {
         return ("null".equals(v) || (v != null && v.isEmpty())) ? null : v;
     }
 
-    private boolean canRouteToHelperIme(int targetDisplayId) {
-        if (!imeBridgeEnabled || helperClient == null || !helperImeAnyBound) {
-            return false;
+    /**
+     * Selects the best connected helper hosting a live `MeldInputMethodService` (`imeServiceActive == true`)
+     * for `targetDisplayId`. NEVER selects a `MeldBridgeService`-only socket (`imeServiceActive == false`),
+     * and ALWAYS routes to an active IME socket even when Android 14 VirtualDisplay `mVisibleBound == false`
+     * causes `currentImeDisplayId()` to report `0` while `InputConnection` is live!
+     */
+    private HelperConnection selectImeHelperConnection(int targetDisplayId) {
+        if (!imeBridgeEnabled) {
+            return null;
         }
-        return helperBoundImeDisplays.contains(targetDisplayId)
-                || helperLastImeDisplayId == targetDisplayId
-                || helperBoundImeDisplays.contains(0)
-                || targetDisplayId == 0;
+        int streamUserId = displayManager.getStreamUserId(targetDisplayId);
+        HelperConnection best = null;
+        int bestScore = -1;
+        for (HelperConnection c : helperConnections) {
+            if (c == null || !c.imeServiceActive) {
+                continue;
+            }
+            int score = 1;
+            if (c.anyEditorBound) {
+                score += 2;
+            }
+            if (c.userId == streamUserId) {
+                score += 10;
+            }
+            if (c.boundDisplays.contains(targetDisplayId)) {
+                score += 100;
+            } else if (targetDisplayId > 0 && c.lastImeDisplayId == targetDisplayId) {
+                score += 40;
+            }
+            if (score >= bestScore) {
+                bestScore = score;
+                best = c;
+            }
+        }
+        return best;
+    }
+
+    private boolean sendToImeHelper(int targetDisplayId, JSONObject msg) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            HelperConnection conn = selectImeHelperConnection(targetDisplayId);
+            if (conn == null) {
+                return false;
+            }
+            try {
+                conn.writer.sendJson(msg);
+                return true;
+            } catch (Exception sendErr) {
+                helperConnections.remove(conn);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Selects the `HelperConnection` for non-IME bridge commands (`resolve_uri`, clipboard, widgets, camera, calls),
+     * preferring `preferredUserId` (defaulting to `userId == 0`, fallback to any active connection).
+     */
+    private HelperConnection selectBridgeHelperConnection(int preferredUserId) {
+        int targetUser = Math.max(0, preferredUserId);
+        HelperConnection userMatch = null;
+        HelperConnection userZeroMatch = null;
+        HelperConnection anyMatch = null;
+        for (HelperConnection c : helperConnections) {
+            if (c == null) continue;
+            anyMatch = c;
+            if (c.userId == 0) {
+                userZeroMatch = c;
+            }
+            if (c.userId == targetUser) {
+                userMatch = c;
+            }
+        }
+        if (userMatch != null) return userMatch;
+        if (userZeroMatch != null) return userZeroMatch;
+        return anyMatch;
+    }
+
+    private boolean sendToBridgeHelper(int preferredUserId, JSONObject msg) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            HelperConnection conn = selectBridgeHelperConnection(preferredUserId);
+            if (conn == null) {
+                return false;
+            }
+            try {
+                conn.writer.sendJson(msg);
+                return true;
+            } catch (Exception sendErr) {
+                helperConnections.remove(conn);
+            }
+        }
+        return false;
+    }
+
+    private void broadcastToAllHelpers(JSONObject msg) {
+        for (HelperConnection c : helperConnections) {
+            if (c == null) continue;
+            try {
+                c.writer.sendJson(msg);
+            } catch (Exception sendErr) {
+                helperConnections.remove(c);
+            }
+        }
     }
 
     private void dispatchControlMessage(JSONObject msg, WireProtocol.Writer writer) throws Exception {
@@ -962,7 +1090,11 @@ public final class OpenMeldServer {
             case "rotate_main_display":
                 rotateMainDisplay();
                 break;
-            case "open_meld_app_display":
+            case "open_meld_app_display": {
+                int fusionUserId = Math.max(0, msg.optInt("user_id", 0));
+                if (fusionUserId > 0 && imeBridgeEnabled && !desktopClients.isEmpty()) {
+                    ensureCollaborativeImeForProfileUserAsync(fusionUserId);
+                }
                 displayManager.openMeldAppDisplay(
                         writer,
                         msg.getString("package_name"),
@@ -972,8 +1104,9 @@ public final class OpenMeldServer {
                         msg.optInt("dpi", 220),
                         msg.optInt("bitrate_bps", 6_000_000),
                         msg.optBoolean("pins_density", false),
-                        msg.optInt("user_id", 0));
+                        fusionUserId);
                 break;
+            }
             case "resize_virtual_display":
                 displayManager.resizeVirtualDisplay(
                         msg.getInt("display_id"),
@@ -1038,34 +1171,26 @@ public final class OpenMeldServer {
                 } else {
                     restoreUserIme();
                 }
-                if (helperClient != null) {
-                    helperClient.sendJson(msg);
-                }
+                broadcastToAllHelpers(msg);
                 break;
             }
             case "ime_set_composing": {
                 int compDisp = msg.optInt("display_id", 0);
-                if (canRouteToHelperIme(compDisp)) {
-                    helperClient.sendJson(msg);
-                }
+                sendToImeHelper(compDisp, msg);
                 break;
             }
             case "ime_commit_text": {
                 int targetDisp = msg.optInt("display_id", 0);
                 String text = msg.optString("text", "");
                 if (text.isEmpty()) break;
-                if (canRouteToHelperIme(targetDisp)) {
-                    helperClient.sendJson(msg);
-                } else {
+                if (!sendToImeHelper(targetDisp, msg)) {
                     injectTextDirectFallback(targetDisp, text);
                 }
                 break;
             }
             case "ime_key_action": {
                 int keyDisp = msg.optInt("display_id", 0);
-                if (canRouteToHelperIme(keyDisp)) {
-                    helperClient.sendJson(msg);
-                } else {
+                if (!sendToImeHelper(keyDisp, msg)) {
                     inputAndCall.injectKeyTap(keyDisp, KeyEvent.KEYCODE_ENTER, 0);
                 }
                 break;
@@ -1073,9 +1198,7 @@ public final class OpenMeldServer {
             case "ime_editor_command": {
                 int cmdDisp = msg.optInt("display_id", 0);
                 int command = msg.optInt("command", 0);
-                if (canRouteToHelperIme(cmdDisp)) {
-                    helperClient.sendJson(msg);
-                } else {
+                if (!sendToImeHelper(cmdDisp, msg)) {
                     executeFallbackEditorKeyCommand(cmdDisp, command);
                 }
                 break;
@@ -1084,6 +1207,9 @@ public final class OpenMeldServer {
                 String sha = msg.optString("sha256", "");
                 boolean pasteNow = msg.optBoolean("paste_now", false);
                 int targetDisp = msg.optInt("target_display_id", 0);
+                int clipUserId = msg.has("user_id")
+                        ? Math.max(0, msg.optInt("user_id", 0))
+                        : displayManager.getStreamUserId(targetDisp);
                 boolean isNewClip = !sha.isEmpty() && !sha.equals(lastClipboardSha);
                 if (isNewClip || pasteNow) {
                     if (!sha.isEmpty()) {
@@ -1094,12 +1220,32 @@ public final class OpenMeldServer {
                     if (hasText && isNewClip) {
                         setDeviceClipboardText(msg.getString("text"));
                     }
-                    if (helperClient != null) {
-                        helperClient.sendJson(msg);
+                    HelperConnection bridgeConn = selectBridgeHelperConnection(clipUserId);
+                    HelperConnection imeConn = selectImeHelperConnection(targetDisp);
+                    boolean sentToBridge = false;
+                    boolean sentToIme = false;
+                    if (bridgeConn != null) {
+                        try {
+                            bridgeConn.writer.sendJson(msg);
+                            sentToBridge = true;
+                            if (bridgeConn == imeConn) {
+                                sentToIme = true;
+                            }
+                        } catch (Exception sendErr) {
+                            helperConnections.remove(bridgeConn);
+                        }
                     }
-                    if (pasteNow && hasText && !canRouteToHelperIme(targetDisp)) {
+                    if (imeConn != null && !sentToIme) {
+                        try {
+                            imeConn.writer.sendJson(msg);
+                            sentToIme = true;
+                        } catch (Exception sendErr) {
+                            helperConnections.remove(imeConn);
+                        }
+                    }
+                    if (pasteNow && hasText && !sentToIme) {
                         inputAndCall.injectKeyTap(targetDisp, KeyEvent.KEYCODE_PASTE, 0);
-                    } else if (pasteNow && hasImg && helperClient == null) {
+                    } else if (pasteNow && hasImg && !sentToBridge && !sentToIme) {
                         inputAndCall.injectKeyTap(targetDisp, KeyEvent.KEYCODE_PASTE, 0);
                     }
                 }
@@ -1108,57 +1254,65 @@ public final class OpenMeldServer {
             case "notification_reply": {
                 String key = msg.optString("key", "");
                 String replyText = msg.optString("reply_text", "");
-                if (!notificationEngine.handleInlineReply(key, replyText) && helperClient != null) {
-                    helperClient.sendJson(msg);
+                int reqUserId = Math.max(0, msg.optInt("user_id", 0));
+                if (!notificationEngine.handleInlineReply(key, replyText)) {
+                    sendToBridgeHelper(reqUserId, msg);
                 }
                 break;
             }
             case "notification_trigger_action": {
                 String key = msg.optString("key", "");
                 int idx = msg.optInt("action_index", -1);
-                if (!notificationEngine.handleTriggerAction(key, idx) && helperClient != null) {
-                    helperClient.sendJson(msg);
+                int reqUserId = Math.max(0, msg.optInt("user_id", 0));
+                if (!notificationEngine.handleTriggerAction(key, idx)) {
+                    sendToBridgeHelper(reqUserId, msg);
                 }
                 break;
             }
             case "notification_dismiss": {
                 String key = msg.optString("key", "");
-                if (!notificationEngine.handleDismiss(key) && helperClient != null) {
-                    helperClient.sendJson(msg);
+                int reqUserId = Math.max(0, msg.optInt("user_id", 0));
+                if (!notificationEngine.handleDismiss(key)) {
+                    sendToBridgeHelper(reqUserId, msg);
                 }
                 break;
             }
             case "notification_snooze": {
                 String key = msg.optString("key", "");
                 long durationMs = msg.optLong("duration_ms", 900_000L);
-                if (!notificationEngine.handleSnooze(key, durationMs) && helperClient != null) {
-                    helperClient.sendJson(msg);
+                int reqUserId = Math.max(0, msg.optInt("user_id", 0));
+                if (!notificationEngine.handleSnooze(key, durationMs)) {
+                    sendToBridgeHelper(reqUserId, msg);
                 }
                 break;
             }
-            case "bind_widget":
+            case "bind_widget": {
+                int reqUserId = Math.max(0, msg.optInt("user_id", 0));
                 WireProtocol.execShellCapture(
-                        "cmd appwidget grantbind --package " + ShellAttributionContext.HELPER_PACKAGE + " --user 0 >/dev/null 2>&1 || true");
-                if (helperClient != null) {
-                    helperClient.sendJson(msg);
-                }
+                        "cmd appwidget grantbind --package " + ShellAttributionContext.HELPER_PACKAGE
+                                + " --user " + reqUserId + " >/dev/null 2>&1 || true");
+                sendToBridgeHelper(reqUserId, msg);
                 break;
+            }
             case "camera_control":
             case "list_widgets_request":
             case "unbind_widget":
             case "widget_tap":
             case "open_url_result":
-                if (helperClient != null) {
-                    helperClient.sendJson(msg);
-                }
+            case "resolve_uri": {
+                int reqUserId = Math.max(0, msg.optInt("user_id", 0));
+                sendToBridgeHelper(reqUserId, msg);
                 break;
-            case "call_command":
+            }
+            case "call_command": {
+                HelperConnection callHelper = selectBridgeHelperConnection(msg.optInt("user_id", 0));
                 inputAndCall.executeCallCommand(
                         msg.optString("action", ""),
                         optNullable(msg, "argument"),
                         pstnCallEngine,
-                        helperClient);
+                        callHelper != null ? callHelper.writer : null);
                 break;
+            }
             case "list_apps_request":
                 fileEngine.handleListApps(msg.optBoolean("include_icons", false), writer);
                 break;
@@ -1167,6 +1321,9 @@ public final class OpenMeldServer {
                 String activityOpt = optNullable(msg, "activity");
                 int userId = Math.max(0, msg.optInt("user_id", 0));
                 if (msg.optBoolean("in_meld_window", false)) {
+                    if (userId > 0 && imeBridgeEnabled && !desktopClients.isEmpty()) {
+                        ensureCollaborativeImeForProfileUserAsync(userId);
+                    }
                     displayManager.openMeldAppDisplay(
                             writer,
                             pkg,
@@ -1239,11 +1396,14 @@ public final class OpenMeldServer {
                         msg.optString("root_path", "/storage/emulated/0"),
                         writer);
                 break;
-            case "drag_drop_received_on_android":
-                if (helperClient != null) {
-                    helperClient.sendJson(msg);
-                }
+            case "drag_drop_received_on_android": {
+                int dropDisp = Math.max(0, msg.optInt("display_id", 0));
+                int reqUserId = msg.has("user_id")
+                        ? Math.max(0, msg.optInt("user_id", 0))
+                        : displayManager.getStreamUserId(dropDisp);
+                sendToBridgeHelper(reqUserId, msg);
                 break;
+            }
             case "drag_out_drop_at_catcher": {
                 int dispId = Math.max(0, msg.optInt("display_id", 0));
                 float[] coords = activeDragCatchersByDisplay.remove(dispId);
@@ -1332,14 +1492,12 @@ public final class OpenMeldServer {
                 String sha = sha256Hex(text.getBytes(StandardCharsets.UTF_8));
                 lastClipboardSha = sha;
                 setDeviceClipboardText(text);
-                if (helperClient != null) {
-                    JSONObject cMsg = new JSONObject();
-                    cMsg.put("type", "clipboard_update");
-                    cMsg.put("mime", "text/plain");
-                    cMsg.put("text", text);
-                    cMsg.put("sha256", sha);
-                    helperClient.sendJson(cMsg);
-                }
+                JSONObject cMsg = new JSONObject();
+                cMsg.put("type", "clipboard_update");
+                cMsg.put("mime", "text/plain");
+                cMsg.put("text", text);
+                cMsg.put("sha256", sha);
+                sendToBridgeHelper(displayManager.getStreamUserId(targetDisp), cMsg);
             } catch (Exception ignored) {
                 setDeviceClipboardText(text);
             }
@@ -1416,17 +1574,64 @@ public final class OpenMeldServer {
         }
     }
 
+    private void ensureCollaborativeImeForProfileUserAsync(final int profileUserId) {
+        if (profileUserId <= 0 || !imeBridgeEnabled) {
+            return;
+        }
+        asyncQueryExecutor.execute(() -> {
+            if (!imeBridgeEnabled || desktopClients.isEmpty()) {
+                return;
+            }
+            try {
+                String checkPkg = WireProtocol.execShellCapture(
+                        "pm path --user " + profileUserId + " " + ShellAttributionContext.HELPER_PACKAGE);
+                if (!checkPkg.contains("package:")) {
+                    return;
+                }
+                String cur = WireProtocol.execShellCapture(
+                        "settings --user " + profileUserId + " get secure default_input_method").trim();
+                if (!cur.isEmpty() && !MELD_IME_ID.equals(cur) && !"null".equalsIgnoreCase(cur)) {
+                    savedProfileUserImes.putIfAbsent(profileUserId, cur);
+                }
+                enabledProfileImeUsers.add(profileUserId);
+                // Enable MELD_IME_ID for the profile user without touching User 0's lease file or savedUserIme
+                WireProtocol.execShellCapture(
+                        "ime enable --user " + profileUserId + " " + MELD_IME_ID + " >/dev/null 2>&1 || true");
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
     private void restoreUserIme() {
         final String prev;
+        final Map<Integer, String> profilePrevCopy;
+        final Set<Integer> profileUsersCopy;
         synchronized (imeStateLock) {
             prev = savedUserIme;
-            helperBoundImeDisplays.clear();
-            helperImeAnyBound = false;
+            profilePrevCopy = new java.util.HashMap<>(savedProfileUserImes);
+            profileUsersCopy = new java.util.HashSet<>(enabledProfileImeUsers);
+            savedProfileUserImes.clear();
+            enabledProfileImeUsers.clear();
         }
         new Thread(() -> {
             try {
                 ImeWatchdogMain.releaseLeaseAndRestore(prev);
             } catch (Throwable ignored) {
+            }
+            for (Integer uidObj : profileUsersCopy) {
+                if (uidObj == null || uidObj.intValue() <= 0) continue;
+                int uid = uidObj.intValue();
+                try {
+                    String profPrev = profilePrevCopy.get(uid);
+                    if (profPrev != null && !profPrev.isEmpty() && !MELD_IME_ID.equals(profPrev)) {
+                        String quoted = "'" + profPrev.replace("'", "'\"'\"'") + "'";
+                        WireProtocol.execShellCapture(
+                                "ime set --user " + uid + " " + quoted + " >/dev/null 2>&1 || true; "
+                                        + "settings --user " + uid + " put secure default_input_method " + quoted
+                                        + " >/dev/null 2>&1 || true");
+                    }
+                } catch (Throwable ignored) {
+                }
             }
         }, "OpenMeld-ImeRestore").start();
     }

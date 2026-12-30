@@ -42,26 +42,31 @@ public class CoreTests
     }
 
     [Fact]
-    public void MirrorViewport_ForWindow_MatchesAdaptiveFormulaAndCapsAt1600()
+    public void MirrorViewport_ForWindow_MatchesAdaptiveFormulaAndCapsDimensionsWithoutMutatingDpi()
     {
         // Default 323.08 x 700 DIP @ 125% DPI scale -> 403.85 x 875 physical px
-        var vp1 = MirrorViewport.ForWindow(403.85, 875.0, rasterizationScale: 1.25, zoom: 1.0, sessionMaxSize: 1600);
+        var vp1 = MirrorViewport.ForWindow(403.85, 875.0, rasterizationScale: 1.25, zoom: 1.0);
         Assert.Equal(404, vp1.Width);
         Assert.Equal(874, vp1.Height); // 875 & -2 == 874 (even macroblock-friendly)
         Assert.Equal(160, vp1.DensityDpi); // 160 * 1.25 * 0.8 * 1.0 = 160
 
-        // Oversized window 2400 x 1500 @ 150% scale -> scales both pixels & DPI proportionally so dp geometry stays invariant
+        // Oversized window 2400 x 1500 @ 150% scale -> downscales pixels to sessionMaxSize while keeping DensityDpi = baseDpi (192) invariant!
         var vp2 = MirrorViewport.ForWindow(2400.0, 1500.0, rasterizationScale: 1.5, zoom: 1.0, sessionMaxSize: 1600);
         Assert.Equal(1600, vp2.Width);
         Assert.Equal(1000, vp2.Height);
-        // baseDpi = 160 * 1.5 * 0.8 = 192; scaled by 1600/2400 (2/3) = 128
-        Assert.Equal(128, vp2.DensityDpi);
+        Assert.Equal(192, vp2.DensityDpi);
 
-        // Tiny window clamps to MinimumSide = 240 (even) and baseDpi clamps >= 120
-        var vpMin = MirrorViewport.ForWindow(100.0, 120.0, rasterizationScale: 1.0, zoom: 0.5, sessionMaxSize: 1600);
+        // Fallback when sessionMaxSize <= 0 defaults to 1920 and keeps DensityDpi = baseDpi
+        var vpFallback = MirrorViewport.ForWindow(2400.0, 1500.0, rasterizationScale: 1.5, zoom: 1.0, sessionMaxSize: 0);
+        Assert.Equal(1920, vpFallback.Width);
+        Assert.Equal(1200, vpFallback.Height);
+        Assert.Equal(192, vpFallback.DensityDpi);
+
+        // Tiny window clamps to MinimumSide = 240 (even) and baseDpi clamps >= 96
+        var vpMin = MirrorViewport.ForWindow(100.0, 120.0, rasterizationScale: 1.0, zoom: 0.5);
         Assert.Equal(240, vpMin.Width);
         Assert.Equal(240, vpMin.Height);
-        Assert.Equal(120, vpMin.DensityDpi);
+        Assert.Equal(96, vpMin.DensityDpi);
     }
 
     [Fact]
@@ -574,7 +579,7 @@ public class CoreTests
     }
 
     [Fact]
-    public void RelativeTimeFormatter_And_Fusion1440Supersampling_BehaveDeterministically()
+    public void RelativeTimeFormatter_And_Fusion1920DpiInvariantViewport_BehaveDeterministically()
     {
         var now = new DateTimeOffset(2026, 12, 29, 14, 30, 0, TimeSpan.FromHours(8));
         Assert.Equal("刚刚", RelativeTimeFormatter.FormatZh(now.AddSeconds(-15), now));
@@ -582,23 +587,79 @@ public class CoreTests
         Assert.Equal("3 小时前", RelativeTimeFormatter.FormatZh(now.AddHours(-3), now));
         Assert.StartsWith("昨天 ", RelativeTimeFormatter.FormatZh(now.AddDays(-1), now));
 
-        // 1.5x supersampled Fusion window (360 x 740 DIP @ 100% scale -> 540 x 1110 @ 1.5 effective scale) stays crisp <= 1440
-        var vpNormal = MirrorViewport.ForWindow(540, 1110, rasterizationScale: 1.5, zoom: 1.0, sessionMaxSize: 1440);
+        // Fusion window at 150% monitor DPI scale (540 x 1110 physical px) maps 1:1 with baseDpi = 192
+        var vpNormal = MirrorViewport.ForWindow(540, 1110, rasterizationScale: 1.5, zoom: 1.0, sessionMaxSize: 1920);
         Assert.Equal(540, vpNormal.Width);
         Assert.Equal(1110, vpNormal.Height);
-        Assert.Equal(192, vpNormal.DensityDpi); // 160 * 1.5 * 0.8 = 192 -> 540 / (192/160) = 450dp
+        Assert.Equal(192, vpNormal.DensityDpi);
 
-        // Maximized 1920 x 1040 @ 1.5x supersampling (2880 x 1560) caps cleanly to 1440 while scaling DensityDpi by 0.5
-        var vpMax = MirrorViewport.ForWindow(2880, 1560, rasterizationScale: 1.5, zoom: 1.0, sessionMaxSize: 1440);
-        Assert.Equal(1440, vpMax.Width);
-        Assert.Equal(780, vpMax.Height);
-        Assert.Equal(96, vpMax.DensityDpi); // 192 * (1440 / 2880) = 96 -> 1440 / (96/160) = 2400dp preserved!
+        // Maximized 2880 x 1560 @ 150% scale caps dimensions cleanly to 1920 x 1040 while keeping DensityDpi = 192 invariant (0 CONFIG_DENSITY relaunches!)
+        var vpMax = MirrorViewport.ForWindow(2880, 1560, rasterizationScale: 1.5, zoom: 1.0, sessionMaxSize: 1920);
+        Assert.Equal(1920, vpMax.Width);
+        Assert.Equal(1040, vpMax.Height);
+        Assert.Equal(192, vpMax.DensityDpi);
 
-        // Single-step resize from 360x722 surface -> 458x722 surface (460x760 window @ 100% scale, 1.5x supersample) produces 686x1082 edge-to-edge
-        var vpStep = MirrorViewport.ForWindow(458 * 1.5, 722 * 1.5, rasterizationScale: 1.5, zoom: 1.0, sessionMaxSize: 1440);
+        // Single-step resize to 687 x 1083 @ 150% scale rounds cleanly to even 686 x 1082 with identical DensityDpi = 192
+        var vpStep = MirrorViewport.ForWindow(458 * 1.5, 722 * 1.5, rasterizationScale: 1.5, zoom: 1.0, sessionMaxSize: 1920);
         Assert.Equal(686, vpStep.Width);
         Assert.Equal(1082, vpStep.Height);
         Assert.Equal(192, vpStep.DensityDpi);
+    }
+
+    [Fact]
+    public void MirrorViewport_ForWindow_KeepsDensityDpi100PercentInvariantAcrossWindowResizeAndPreservesAspectRatio()
+    {
+        const double scale = 1.25;
+        const double zoom = 1.0;
+        var windowSizes = new (int WidthPx, int HeightPx)[]
+        {
+            (360, 640),
+            (540, 1110),
+            (900, 1400),
+            (1600, 1000),
+            (2560, 1440)
+        };
+
+        int? expectedDpi = null;
+        foreach (var (rawW, rawH) in windowSizes)
+        {
+            var vpDefault = MirrorViewport.ForWindow(rawW, rawH, rasterizationScale: scale, zoom: zoom);
+            var vpFallback = MirrorViewport.ForWindow(rawW, rawH, rasterizationScale: scale, zoom: zoom, sessionMaxSize: 0);
+            Assert.Equal(vpDefault, vpFallback);
+
+            expectedDpi ??= vpDefault.DensityDpi;
+            Assert.Equal(160, vpDefault.DensityDpi);
+            Assert.Equal(expectedDpi.Value, vpDefault.DensityDpi);
+
+            // Macroblock-friendly even dimensions capped at 1920
+            Assert.Equal(0, vpDefault.Width % 2);
+            Assert.Equal(0, vpDefault.Height % 2);
+            Assert.True(Math.Max(vpDefault.Width, vpDefault.Height) <= MirrorViewport.DefaultSessionMaxSize);
+
+            // Aspect ratio preserved within <= 2px even-alignment rounding (0px black bars!)
+            double expectedWidthFromHeight = vpDefault.Height * ((double)rawW / rawH);
+            double expectedHeightFromWidth = vpDefault.Width * ((double)rawH / rawW);
+            Assert.True(
+                Math.Abs(vpDefault.Width - expectedWidthFromHeight) <= 2.0,
+                $"For ({rawW}x{rawH}), vp=({vpDefault.Width}x{vpDefault.Height}), |W - H*(rawW/rawH)| = {Math.Abs(vpDefault.Width - expectedWidthFromHeight):F3}");
+            Assert.True(
+                Math.Abs(vpDefault.Height - expectedHeightFromWidth) <= 2.0,
+                $"For ({rawW}x{rawH}), vp=({vpDefault.Width}x{vpDefault.Height}), |H - W*(rawH/rawW)| = {Math.Abs(vpDefault.Height - expectedHeightFromWidth):F3}");
+        }
+
+        // Verify exact 2560x1440 -> 1920x1080 downscale at invariant 160 DPI
+        var vpQhd = MirrorViewport.ForWindow(2560, 1440, rasterizationScale: scale, zoom: zoom);
+        Assert.Equal(1920, vpQhd.Width);
+        Assert.Equal(1080, vpQhd.Height);
+        Assert.Equal(160, vpQhd.DensityDpi);
+
+        // Verify WPF post-IME Escape guard suppresses Escape->Back while composing or within 500ms of IME activity
+        var t0 = new DateTime(2026, 12, 30, 2, 15, 0, DateTimeKind.Utc);
+        Assert.True(AndroidStreamWindow.ShouldSuppressEscapeAfterIme(isLocalImeComposing: true, DateTime.MinValue, t0));
+        Assert.True(AndroidStreamWindow.ShouldSuppressEscapeAfterIme(isLocalImeComposing: false, t0, t0.AddMilliseconds(120)));
+        Assert.True(AndroidStreamWindow.ShouldSuppressEscapeAfterIme(isLocalImeComposing: false, t0, t0.AddMilliseconds(499)));
+        Assert.False(AndroidStreamWindow.ShouldSuppressEscapeAfterIme(isLocalImeComposing: false, t0, t0.AddMilliseconds(500)));
+        Assert.False(AndroidStreamWindow.ShouldSuppressEscapeAfterIme(isLocalImeComposing: false, DateTime.MinValue, t0));
     }
 
     [Fact]

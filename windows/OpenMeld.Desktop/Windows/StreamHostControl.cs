@@ -73,7 +73,7 @@ public sealed class StreamHostControl : HwndHost
 
     public void FocusNativeSurface()
     {
-        if (_hwnd != IntPtr.Zero)
+        if (_hwnd != IntPtr.Zero && NativeMethods.GetFocus() != _hwnd)
         {
             NativeMethods.SetFocus(_hwnd);
         }

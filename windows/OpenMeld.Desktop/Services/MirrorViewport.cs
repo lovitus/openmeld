@@ -14,6 +14,7 @@ public readonly record struct MirrorViewport(int Width, int Height, int DensityD
     public const double MinimumZoom = 0.5;
     public const double MaximumZoom = 1.5;
     public const double ZoomStep = 0.1;
+    public const int DefaultSessionMaxSize = 1920;
     public const int PinnedDensityMaxSize = 2400;
 
     private const double CompatibleShortSideDp = 392.0;
@@ -24,17 +25,23 @@ public readonly record struct MirrorViewport(int Width, int Height, int DensityD
         double heightPixels,
         double rasterizationScale,
         double zoom = 1.0,
-        int sessionMaxSize = 1600)
+        int sessionMaxSize = DefaultSessionMaxSize)
     {
-        int baseDpi = (int)Math.Round(Math.Clamp(160.0 * rasterizationScale * TypographyMultiplier * zoom, 120.0, 640.0));
+        double rs = rasterizationScale > 0.1 ? rasterizationScale : 1.0;
+        double z = zoom > 0.1 ? zoom : 1.0;
+        int maxCap = sessionMaxSize > 0 ? sessionMaxSize : DefaultSessionMaxSize;
+        int baseDpi = Math.Clamp(
+            (int)Math.Round(160.0 * rs * TypographyMultiplier * z, MidpointRounding.AwayFromZero),
+            96,
+            640);
         int w = (int)Math.Round(widthPixels, MidpointRounding.AwayFromZero);
         int h = (int)Math.Round(heightPixels, MidpointRounding.AwayFromZero);
         int maxDim = Math.Max(w, h);
-        float scale = (maxDim > sessionMaxSize) ? ((float)sessionMaxSize / (float)maxDim) : 1f;
+        double scale = (maxDim > maxCap) ? ((double)maxCap / (double)maxDim) : 1.0;
         return new MirrorViewport(
             Side(w, scale),
             Side(h, scale),
-            (int)Math.Round((float)baseDpi * scale, MidpointRounding.AwayFromZero));
+            baseDpi);
     }
 
     public static MirrorViewport Compatible(
@@ -64,8 +71,8 @@ public readonly record struct MirrorViewport(int Width, int Height, int DensityD
             effectiveDensity);
     }
 
-    private static int Side(int side, float scale) =>
-        Math.Max(MinimumSide, (int)Math.Round((float)side * scale, MidpointRounding.AwayFromZero)) & -2;
+    private static int Side(int side, double scale) =>
+        Math.Max(MinimumSide, (int)Math.Round(side * scale, MidpointRounding.AwayFromZero)) & -2;
 
     private static int Even(double side) =>
         Math.Max((int)Math.Round(side, MidpointRounding.AwayFromZero), MinimumSide) & -2;

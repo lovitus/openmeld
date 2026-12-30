@@ -94,7 +94,7 @@ public final class DisplaySessionManager {
     private static final int VDM_STRIPPED_FLAGS_MASK                = 0x9A00;
 
     private static final int DISPLAY_IME_POLICY_LOCAL = 0;
-    private static final int SCALED_MAX_CAP = 1600;
+    private static final int SCALED_MAX_CAP = 1920;
     private static final int PINNED_COMPAT_MAX_CAP = 2400;
     private static final int MIN_DIMENSION = 240;
     private static final long MAX_UNACKED_BYTES = 3L * 1024L * 1024L; // 3 MB congestion gate
@@ -126,6 +126,7 @@ public final class DisplaySessionManager {
     private volatile boolean taskStackListenerRegistered = false;
     private volatile Boolean defaultFusionDarkMode = null;
     private volatile boolean windowTopologyDirty = true;
+    private volatile long nextScheduledMonitorWakeUptimeMs = 0L;
     private volatile long lastSecureCoverageCheckMs = 0L;
     private DisplayManager.DisplayListener rotationListener;
     private int lastMainMaxSize = 1920;
@@ -169,6 +170,14 @@ public final class DisplaySessionManager {
 
     public boolean hasActiveStream(int displayId) {
         return activeStreams.containsKey(displayId);
+    }
+
+    public int getStreamUserId(int displayId) {
+        if (displayId <= 0) {
+            return 0;
+        }
+        ActiveStream s = activeStreams.get(displayId);
+        return (s != null && s.isVirtual) ? Math.max(0, s.userId) : 0;
     }
 
     private void notifyStreamOpened() {
@@ -307,21 +316,21 @@ public final class DisplaySessionManager {
     }
 
     /**
-     * Fusion VirtualDisplay geometry calculation:
-     * - `pinsDensity == false`: caps max side to 1600 and scales DPI proportionally so layout size stays constant.
-     * - `pinsDensity == true`: Compatibility Resolution mode — caps max side to 2400 and preserves requested DPI verbatim.
+     * Fusion VirtualDisplay geometry calculation (1:1 parity with Desktop `MirrorViewport.ForWindow`):
+     * - `pinsDensity == false`: caps max side to 1920 while preserving requested `dpi` verbatim so
+     *   live window width/height resizes never trigger `CONFIG_DENSITY (0x1000)` activity relaunches.
+     * - `pinsDensity == true`: Compatibility Resolution mode — caps max side to 2400 and preserves `dpi`.
      */
     public static int[] computeFusionGeometry(int reqW, int reqH, int reqDpi, boolean pinsDensity) {
         int w = reqW > 0 ? reqW : 960;
         int h = reqH > 0 ? reqH : 1280;
-        int dpi = reqDpi > 0 ? reqDpi : 220;
+        int dpi = Math.max(72, reqDpi > 0 ? reqDpi : 220);
         int maxCap = pinsDensity ? PINNED_COMPAT_MAX_CAP : SCALED_MAX_CAP;
         int maxSide = Math.max(w, h);
         float scale = maxSide > maxCap ? ((float) maxCap / (float) maxSide) : 1.0f;
         int outW = alignEven2(Math.round(w * scale));
         int outH = alignEven2(Math.round(h * scale));
-        int outDpi = pinsDensity ? dpi : Math.max(72, Math.round(dpi * scale));
-        return new int[]{outW, outH, outDpi};
+        return new int[]{outW, outH, dpi};
     }
 
     public float mapStreamToDisplayX(int displayId, float x) {
@@ -1279,7 +1288,7 @@ public final class DisplaySessionManager {
                 resized.put("user_id", stream.userId);
                 writer.sendJson(resized);
             }
-            scheduleStartupSyncFrameNudges(displayId, stream);
+            scheduleResizeSyncFrameNudges(displayId, stream);
         } catch (Exception e) {
             Log.w(LOG_TAG, "resizeVirtualDisplay(" + displayId + ") failed", e);
         }
@@ -1424,6 +1433,133 @@ public final class DisplaySessionManager {
         monitor.start();
     }
 
+    private void scheduleResizeSyncFrameNudges(final int displayId, final ActiveStream expectedStream) {
+        if (insetHandler == null || expectedStream == null) {
+            return;
+        }
+        final long[] delaysMs = new long[]{45L, 160L};
+        for (final long delayMs : delaysMs) {
+            insetHandler.postDelayed(() -> {
+                if (activeStreams.get(displayId) != expectedStream || !expectedStream.running.get()) {
+                    return;
+                }
+                expectedStream.requestSyncFrame();
+            }, delayMs);
+        }
+    }
+
+    private void scheduleMonitorWakeAfter(long delayMs) {
+        long clampedDelay = Math.max(25L, delayMs);
+        if (insetHandler == null) {
+            notifyTopologyChanged();
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        long targetUptime = now + clampedDelay;
+        long existingTarget = nextScheduledMonitorWakeUptimeMs;
+        if (existingTarget > now && existingTarget <= targetUptime + 15L) {
+            return;
+        }
+        nextScheduledMonitorWakeUptimeMs = targetUptime;
+        insetHandler.postAtTime(() -> {
+            if (nextScheduledMonitorWakeUptimeMs <= SystemClock.uptimeMillis() + 15L) {
+                nextScheduledMonitorWakeUptimeMs = 0L;
+            }
+            windowTopologyDirty = true;
+            synchronized (monitorLock) {
+                monitorLock.notifyAll();
+            }
+        }, targetUptime);
+    }
+
+    private void moveTaskToDisplayIfExists(int taskId, Object taskTokenOpt, int targetDisplayId) {
+        if (taskId <= 0 || targetDisplayId <= 0) {
+            return;
+        }
+        // Reset any freeform windowing mode / bounds left by Samsung One UI Display 0 escape before/while reparenting
+        if (taskTokenOpt != null) {
+            try {
+                Class<?> wctCls = Class.forName("android.window.WindowContainerTransaction");
+                Class<?> tokenCls = Class.forName("android.window.WindowContainerToken");
+                Object wct = wctCls.getConstructor().newInstance();
+                try {
+                    // WINDOWING_MODE_FULLSCREEN = 1
+                    wctCls.getMethod("setWindowingMode", tokenCls, int.class).invoke(wct, taskTokenOpt, Integer.valueOf(1));
+                } catch (Throwable ignored) {
+                }
+                try {
+                    wctCls.getMethod("setBounds", tokenCls, Rect.class).invoke(wct, taskTokenOpt, (Rect) null);
+                } catch (Throwable ignored) {
+                }
+                Class<?> orgCls = Class.forName("android.window.WindowOrganizer");
+                Object org = orgCls.getConstructor().newInstance();
+                orgCls.getMethod("applyTransaction", wctCls).invoke(org, wct);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        boolean movedInProcess = false;
+        try {
+            Object atmSvc = this.iActivityTaskManager;
+            if (atmSvc == null) {
+                Class<?> atmCls = Class.forName("android.app.ActivityTaskManager");
+                Method getSvc = atmCls.getDeclaredMethod("getService");
+                getSvc.setAccessible(true);
+                atmSvc = getSvc.invoke(null);
+            }
+            if (atmSvc != null) {
+                try {
+                    Method moveRoot = atmSvc.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class);
+                    moveRoot.invoke(atmSvc, Integer.valueOf(taskId), Integer.valueOf(targetDisplayId));
+                    movedInProcess = true;
+                } catch (NoSuchMethodException nsme) {
+                    Method moveStack = atmSvc.getClass().getMethod("moveStackToDisplay", int.class, int.class);
+                    moveStack.invoke(atmSvc, Integer.valueOf(taskId), Integer.valueOf(targetDisplayId));
+                    movedInProcess = true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        if (!movedInProcess) {
+            WireProtocol.execShellCapture(
+                    "cmd activity display move-stack " + taskId + " " + targetDisplayId + " >/dev/null 2>&1 || true");
+        }
+    }
+
+    private static final class ScannedTaskInfo {
+        final int displayId;
+        final int taskId;
+        final int userId;
+        final int numActivities;
+        final boolean isVisible;
+        final ComponentName topActivity;
+        final String topPackage;
+        final boolean isSecondaryHome;
+        final Object token;
+
+        ScannedTaskInfo(
+                int displayId,
+                int taskId,
+                int userId,
+                int numActivities,
+                boolean isVisible,
+                ComponentName topActivity,
+                String topPackage,
+                boolean isSecondaryHome,
+                Object token) {
+            this.displayId = displayId;
+            this.taskId = taskId;
+            this.userId = Math.max(0, userId);
+            this.numActivities = numActivities;
+            this.isVisible = isVisible;
+            this.topActivity = topActivity;
+            this.topPackage = topPackage != null ? topPackage : "";
+            this.isSecondaryHome = isSecondaryHome;
+            this.token = token;
+        }
+    }
+
     private boolean pollFusionDisplayTasks() {
         EventSink sink = this.eventSink;
         if (sink == null) return false;
@@ -1437,6 +1573,7 @@ public final class DisplaySessionManager {
         if (!hasVirtual) return false;
 
         Map<Integer, TaskSnapshot> topByDisplay = new HashMap<>();
+        List<ScannedTaskInfo> allTasks = new ArrayList<>();
         try {
             Class<?> atmCls = Class.forName("android.app.ActivityTaskManager");
             Object atm = atmCls.getMethod("getInstance").invoke(null);
@@ -1445,10 +1582,12 @@ public final class DisplaySessionManager {
                 Field dispField = null;
                 Field taskIdField = null;
                 Field topActField = null;
+                Field numActField = null;
                 Field actTypeField = null;
                 Field visibleField = null;
                 Field userIdField = null;
                 Field effectiveUidField = null;
+                Field tokenField = null;
                 for (Object task : (List<?>) listObj) {
                     if (task == null) continue;
                     if (dispField == null) {
@@ -1456,16 +1595,16 @@ public final class DisplaySessionManager {
                         dispField = findField(tc, "displayId");
                         taskIdField = findField(tc, "taskId");
                         topActField = findField(tc, "topActivity");
+                        numActField = findField(tc, "numActivities");
                         actTypeField = findField(tc, "topActivityType");
                         visibleField = findField(tc, "isVisible");
                         userIdField = findField(tc, "userId");
                         effectiveUidField = findField(tc, "effectiveUid");
+                        tokenField = findField(tc, "token");
                     }
                     if (dispField == null) break;
                     int dId = dispField.getInt(task);
-                    if (dId <= 0 || topByDisplay.containsKey(dId)) continue;
                     boolean vis = visibleField == null || visibleField.getBoolean(task);
-                    if (!vis) continue;
                     int tId = taskIdField != null ? taskIdField.getInt(task) : -1;
                     int actType = actTypeField != null ? actTypeField.getInt(task) : 1;
                     int taskUserId = 0;
@@ -1474,45 +1613,145 @@ public final class DisplaySessionManager {
                     } else if (effectiveUidField != null) {
                         taskUserId = Math.max(0, effectiveUidField.getInt(task) / 100000);
                     }
+                    ComponentName topCn = null;
                     String pkg = "";
                     String clsName = "";
                     if (topActField != null) {
                         Object cn = topActField.get(task);
                         if (cn instanceof ComponentName) {
-                            pkg = ((ComponentName) cn).getPackageName();
-                            clsName = ((ComponentName) cn).getClassName();
+                            topCn = (ComponentName) cn;
+                            pkg = topCn.getPackageName();
+                            clsName = topCn.getClassName();
                         }
                     }
+                    int numAct = (numActField != null) ? numActField.getInt(task) : (topCn != null ? 1 : 0);
+                    Object tok = (tokenField != null) ? tokenField.get(task) : null;
                     boolean isSecondaryHome = (actType == 2 || actType == 3)
                             || (ShellAttributionContext.HELPER_PACKAGE.equals(pkg)
                                     && clsName.endsWith("FusionSecondaryHomeActivity"));
-                    String state = isSecondaryHome ? "home" : (pkg.isEmpty() ? "empty" : "app");
-                    topByDisplay.put(dId, new TaskSnapshot(state, pkg, tId, isSecondaryHome ? 0 : taskUserId));
+                    allTasks.add(new ScannedTaskInfo(
+                            dId, tId, taskUserId, numAct, vis, topCn, pkg, isSecondaryHome, tok));
+
+                    if (dId > 0 && vis && !topByDisplay.containsKey(dId)) {
+                        String state = isSecondaryHome ? "home" : (pkg.isEmpty() ? "empty" : "app");
+                        topByDisplay.put(dId, new TaskSnapshot(state, pkg, tId, isSecondaryHome ? 0 : taskUserId));
+                    }
                 }
             }
         } catch (Throwable ignored) {
             return false;
         }
 
+        long now = SystemClock.uptimeMillis();
         boolean anyChanged = false;
         for (ActiveStream s : activeStreams.values()) {
-            if (!s.isVirtual || s.displayId <= 0) continue;
+            if (!s.isVirtual || s.displayId <= 0 || !s.running.get()) continue;
             TaskSnapshot snap = topByDisplay.get(s.displayId);
-            long ageMs = SystemClock.uptimeMillis() - s.createdAtUptimeMs;
-            if (snap == null) {
-                if (ageMs < 2500L) {
+            long ageMs = now - s.createdAtUptimeMs;
+
+            if (snap != null && "app".equals(snap.state)) {
+                s.lastKnownTaskId = snap.taskId;
+                s.lastAppVisibleUptimeMs = now;
+                s.emptyCandidateSinceUptimeMs = 0L;
+                if (now - s.lastTaskReparentUptimeMs > 4000L) {
+                    s.recentReparentCount = 0;
+                }
+                if (s.pendingInsetRetry && s.forwardedTopInsetPx > 0) {
+                    s.scheduleForwardedTopInset(s.forwardedTopInsetPx);
+                }
+                s.lastTaskState = "app";
+                String sig = snap.state + "|" + snap.packageName + "|" + snap.taskId + "|" + snap.userId;
+                if (!sig.equals(s.lastTaskSignature)) {
+                    s.lastTaskSignature = sig;
+                    anyChanged = true;
+                    try {
+                        JSONObject ev = new JSONObject();
+                        ev.put("type", "display_task_changed");
+                        ev.put("display_id", s.displayId);
+                        ev.put("state", snap.state);
+                        ev.put("package_name", snap.packageName);
+                        ev.put("task_id", snap.taskId);
+                        ev.put("user_id", snap.userId);
+                        sink.onControlEvent(ev);
+                    } catch (Exception ignored) {
+                    }
+                }
+                continue;
+            }
+
+            // Task-Escape Auto-Reparent (e.g. WeChat ChattingUI -> LauncherUI FLAG_ACTIVITY_NEW_TASK moved to Display 0 freeform)
+            if ("app".equals(s.lastTaskState)
+                    && (now - s.lastAppVisibleUptimeMs) <= 2500L
+                    && (now - s.lastTaskReparentUptimeMs) >= 500L
+                    && s.recentReparentCount < 2) {
+                ScannedTaskInfo escaped = null;
+                for (ScannedTaskInfo candidate : allTasks) {
+                    if (candidate.displayId != 0 || candidate.isSecondaryHome) continue;
+                    if (candidate.numActivities <= 0 || candidate.topActivity == null) continue;
+                    if (s.lastKnownTaskId > 0 && candidate.taskId == s.lastKnownTaskId) {
+                        escaped = candidate;
+                        break;
+                    }
+                    if (escaped == null
+                            && candidate.isVisible
+                            && s.packageName != null
+                            && !s.packageName.isEmpty()
+                            && s.packageName.equals(candidate.topPackage)
+                            && candidate.userId == s.userId) {
+                        escaped = candidate;
+                    }
+                }
+                if (escaped != null && s.running.get()) {
+                    s.recentReparentCount++;
+                    s.lastTaskReparentUptimeMs = now;
+                    s.emptyCandidateSinceUptimeMs = 0L;
+                    Log.i(LOG_TAG, "Auto-reparenting escaped task " + escaped.taskId + " (" + s.packageName
+                            + ") from Display 0 back to VirtualDisplay " + s.displayId);
+                    moveTaskToDisplayIfExists(escaped.taskId, escaped.token, s.displayId);
+                    launchAppOnDisplay(s.packageName, null, s.displayId, s.userId);
+                    s.requestSyncFrame();
+                    scheduleMonitorWakeAfter(350L);
                     continue;
                 }
-                snap = new TaskSnapshot("empty", "", -1, s.userId);
-            } else if ("home".equals(snap.state) && ageMs < 1200L) {
-                // Suppress transient asynchronous `onDisplayAdded -> startHomeActivity` SecondaryLauncher blip during initial 1.2s settle
-                continue;
-            } else if (s.pendingInsetRetry && s.forwardedTopInsetPx > 0 && "app".equals(snap.state)) {
-                s.scheduleForwardedTopInset(s.forwardedTopInsetPx);
             }
+
+            // Initial VirtualDisplay launch grace before first app appearance
+            if (!"app".equals(s.lastTaskState)) {
+                if (snap == null && ageMs < 2500L) {
+                    scheduleMonitorWakeAfter(2500L - ageMs);
+                    continue;
+                }
+                if (snap != null && "home".equals(snap.state) && ageMs < 1200L) {
+                    scheduleMonitorWakeAfter(1200L - ageMs);
+                    continue;
+                }
+            }
+            if (snap == null) {
+                snap = new TaskSnapshot("empty", "", -1, s.userId);
+            }
+
+            // 1500ms Post-Resize Grace & 750ms Exit Debounce: NEVER emit "empty"/"home" instantaneously!
+            long sinceResizeMs = now - s.lastResizeUptimeMs;
+            if (s.lastResizeUptimeMs > 0L && sinceResizeMs < 1500L) {
+                s.emptyCandidateSinceUptimeMs = 0L;
+                scheduleMonitorWakeAfter((1500L - sinceResizeMs) + 30L);
+                continue;
+            }
+            if (s.emptyCandidateSinceUptimeMs == 0L) {
+                s.emptyCandidateSinceUptimeMs = now;
+                scheduleMonitorWakeAfter(780L);
+                continue;
+            }
+            long emptyElapsedMs = now - s.emptyCandidateSinceUptimeMs;
+            if (emptyElapsedMs < 750L) {
+                scheduleMonitorWakeAfter((750L - emptyElapsedMs) + 30L);
+                continue;
+            }
+
             String sig = snap.state + "|" + snap.packageName + "|" + snap.taskId + "|" + snap.userId;
             if (!sig.equals(s.lastTaskSignature)) {
                 s.lastTaskSignature = sig;
+                s.lastTaskState = snap.state;
                 anyChanged = true;
                 try {
                     JSONObject ev = new JSONObject();
@@ -2163,7 +2402,16 @@ public final class DisplaySessionManager {
         boolean vdmImeBound = false;
         FusionVirtualDeviceBridge vdmHandle = null;
         String lastTaskSignature = "";
+        volatile String lastTaskState = "";
         Boolean lastSecureCovered = null;
+
+        // Task-escape pinning & debounced exit detection state
+        volatile int lastKnownTaskId = -1;
+        volatile long lastAppVisibleUptimeMs = 0L;
+        volatile long lastResizeUptimeMs = 0L;
+        volatile long emptyCandidateSinceUptimeMs = 0L;
+        volatile int recentReparentCount = 0;
+        volatile long lastTaskReparentUptimeMs = 0L;
 
         // Forwarded top titlebar inset state (`X0.W1` 24 x 250ms retry; insetTaskToken confined to single insetHandler thread)
         final Binder insetsOwnerBinder = new Binder();
@@ -2293,7 +2541,9 @@ public final class DisplaySessionManager {
                 final int encBitrate,
                 final boolean enableLowLatencyKey,
                 final boolean enforceBaselineProfile,
-                final String explicitCodecName) throws Exception {
+                final String explicitCodecName,
+                final VirtualDisplay attachBeforeStartVd,
+                final Surface fallbackSurfaceOnFail) throws Exception {
             final boolean isExplicitSoftwareCodec = (explicitCodecName != null && !explicitCodecName.isEmpty());
             final MediaCodec codec = isExplicitSoftwareCodec
                     ? MediaCodec.createByCodecName(explicitCodecName)
@@ -2402,6 +2652,9 @@ public final class DisplaySessionManager {
 
                 codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                 surf = codec.createInputSurface();
+                if (attachBeforeStartVd != null) {
+                    attachBeforeStartVd.setSurface(surf);
+                }
                 encoder = codec;
                 encoderSurface = surf;
                 activeTierIndex = tierIndex;
@@ -2412,6 +2665,9 @@ public final class DisplaySessionManager {
                 running.set(false);
                 if (encoder == codec) encoder = null;
                 if (encoderSurface == surf) encoderSurface = null;
+                if (attachBeforeStartVd != null && surf != null) {
+                    try { attachBeforeStartVd.setSurface(fallbackSurfaceOnFail); } catch (Throwable ignored) {}
+                }
                 if (surf != null) {
                     try { surf.release(); } catch (Throwable ignored) {}
                 }
@@ -2441,9 +2697,8 @@ public final class DisplaySessionManager {
 
                 Surface newSurface = null;
                 try {
-                    newSurface = configureAndStartAsyncEncoderFromTier(writer, nextTierIndex);
+                    newSurface = configureAndStartAsyncEncoderFromTier(writer, nextTierIndex, virtualDisplay, oldSurface);
                     if (virtualDisplay != null) {
-                        virtualDisplay.setSurface(newSurface);
                         if (isVirtual) {
                             try { virtualDisplay.resize(this.width, this.height, this.dpi); } catch (Throwable ignored) {}
                         }
@@ -2452,7 +2707,7 @@ public final class DisplaySessionManager {
                     }
                     requestSyncFrame();
                 } catch (Throwable fallbackErr) {
-                    releaseEncoderOnly();
+                    releaseEncoderWithoutStoppingCallbackThread();
                     Log.e(LOG_TAG, "Async encoder hot-fallback failed on display " + displayId, fallbackErr);
                     System.err.println("[OpenMeld] Async encoder hot-fallback failed on display " + displayId + ": " + fallbackErr);
                 } finally {
@@ -2480,7 +2735,7 @@ public final class DisplaySessionManager {
         }
 
         private Surface configureAndStartAsyncEncoder(final WireProtocol.Writer writer) throws Exception {
-            return configureAndStartAsyncEncoderFromTier(writer, 0);
+            return configureAndStartAsyncEncoderFromTier(writer, 0, null, null);
         }
 
         /**
@@ -2488,7 +2743,11 @@ public final class DisplaySessionManager {
          * Supports both synchronous `configure()`/`start()` fallback AND asynchronous `Callback.onError`
          * (`CCodec` `NO_MEMORY` `0xfffffff4`) hot-fallback across concurrent multi-display sessions!
          */
-        private Surface configureAndStartAsyncEncoderFromTier(final WireProtocol.Writer writer, final int startTier) throws Exception {
+        private Surface configureAndStartAsyncEncoderFromTier(
+                final WireProtocol.Writer writer,
+                final int startTier,
+                final VirtualDisplay attachBeforeStartVd,
+                final Surface fallbackSurfaceOnFail) throws Exception {
             if (callbackThread == null || !callbackThread.isAlive() || callbackHandler == null) {
                 callbackThread = new HandlerThread("OpenMeld-Codec-" + (displayId >= 0 ? displayId : uniqueToken));
                 callbackThread.start();
@@ -2545,7 +2804,8 @@ public final class DisplaySessionManager {
 
                 try {
                     Surface surf = tryStartSingleEncoderAttempt(
-                            writer, i, candW, candH, candFps, candBitrate, lowLat, baselineProf, codecName);
+                            writer, i, candW, candH, candFps, candBitrate, lowLat, baselineProf, codecName,
+                            attachBeforeStartVd, fallbackSurfaceOnFail);
                     this.width = candW;
                     this.height = candH;
                     this.maxFps = candFps;
@@ -2568,7 +2828,7 @@ public final class DisplaySessionManager {
                     lastErr = e;
                 }
             }
-            releaseEncoderOnly();
+            releaseEncoderWithoutStoppingCallbackThread();
             throw (lastErr != null) ? lastErr : new IllegalStateException("All H.264 encoder tiers failed");
         }
 
@@ -2773,17 +3033,26 @@ public final class DisplaySessionManager {
         }
 
         /**
-         * Sub-15ms Seamless `VirtualDisplay` Live Resize (`MirrorServerMain.U0()` parity):
-         * Stops & releases `oldEncoder` while keeping `oldSurface` alive until `newSurface` is attached,
-         * starts `newEncoder` at `(newW, newH)`, atomically attaches `virtualDisplay.setSurface(newSurface)`
-         * and calls `virtualDisplay.resize(newW, newH, newDpi)`, then releases `oldSurface` and requests IDR!
-         * Ensures the running Android app's immediate `onConfigurationChanged` redraw lands directly on `newSurface`
-         * without ever hitting an abandoned BufferQueue or losing app focus.
+         * Sub-15ms Seamless `VirtualDisplay` Live Resize (`MirrorServerMain.java:3067-3090` parity):
+         * 1. Sets `lastResizeUptimeMs` and keeps `callbackThread` / `callbackHandler` ALIVE across resizes.
+         * 2. Calls `virtualDisplay.resize(newW, newH, newDpi)` FIRST while `oldSurface` is still attached.
+         * 3. Under `codecLock`: stops & releases `oldEncoder`, creates/configures `newEncoder` + `newSurface`,
+         *    calls `virtualDisplay.setSurface(newSurface)`, starts `newEncoder`, releases `oldSurface`,
+         *    and requests immediate IDR sync frame!
          */
         void resize(int newW, int newH, int newDpi, boolean newPinsDensity, WireProtocol.Writer writer) throws Exception {
+            this.lastResizeUptimeMs = SystemClock.uptimeMillis();
+            this.pinsDensity = newPinsDensity;
+            final VirtualDisplay vd = this.virtualDisplay;
+            if (vd == null || (newW == width && newH == height && newDpi == dpi)) {
+                requestSyncFrame();
+                return;
+            }
+            // Resize VirtualDisplay FIRST while oldSurface is still attached (`MirrorServerMain.java:3067`)
+            vd.resize(newW, newH, newDpi);
+
             synchronized (codecLock) {
-                this.pinsDensity = newPinsDensity;
-                if (virtualDisplay == null || (newW == width && newH == height && newDpi == dpi)) {
+                if (this.virtualDisplay == null) {
                     return;
                 }
                 final MediaCodec oldEncoder = this.encoder;
@@ -2796,7 +3065,6 @@ public final class DisplaySessionManager {
                     try { oldEncoder.reset(); } catch (Throwable ignored) {}
                     try { oldEncoder.release(); } catch (Throwable ignored) {}
                 }
-                stopCallbackThreadQuietly();
 
                 this.srcWidth = newW;
                 this.srcHeight = newH;
@@ -2805,12 +3073,10 @@ public final class DisplaySessionManager {
                 this.dpi = newDpi;
                 Surface newSurface = null;
                 try {
-                    newSurface = configureAndStartAsyncEncoder(writer);
-                    virtualDisplay.setSurface(newSurface);
-                    virtualDisplay.resize(this.width, this.height, this.dpi);
+                    newSurface = configureAndStartAsyncEncoderFromTier(writer, 0, this.virtualDisplay, oldSurface);
                     requestSyncFrame();
                 } catch (Exception resizeErr) {
-                    releaseEncoderOnly();
+                    releaseEncoderWithoutStoppingCallbackThread();
                     throw resizeErr;
                 } finally {
                     if (oldSurface != null && oldSurface != newSurface) {
@@ -3093,7 +3359,7 @@ public final class DisplaySessionManager {
             }
         }
 
-        private void releaseEncoderOnly() {
+        private void releaseEncoderWithoutStoppingCallbackThread() {
             running.set(false);
             MediaCodec mc = encoder;
             encoder = null;
@@ -3106,6 +3372,10 @@ public final class DisplaySessionManager {
                 try { encoderSurface.release(); } catch (Throwable ignored) {}
                 encoderSurface = null;
             }
+        }
+
+        private void releaseEncoderOnly() {
+            releaseEncoderWithoutStoppingCallbackThread();
             stopCallbackThreadQuietly();
         }
 
@@ -3159,11 +3429,22 @@ public final class DisplaySessionManager {
         private final DisplayManager displayManager;
         private final HandlerThread keepAwakeThread;
         private final Handler keepAwakeHandler;
-        // Pure leaf lock guarding ONLY sessionPartialWakeLock and displayWakeLocks mutations
+        // Pure leaf lock guarding ONLY trackedDisplays, sessionPartialWakeLock, and displayWakeLocks mutations
         private final Object wakeLockMutex = new Object();
+        private final Set<Integer> trackedDisplays = ConcurrentHashMap.newKeySet();
         private final Map<Integer, PowerManager.WakeLock> displayWakeLocks = new ConcurrentHashMap<>();
         private final Map<Integer, Long> lastInputPokeUptimeMs = new ConcurrentHashMap<>();
         private PowerManager.WakeLock sessionPartialWakeLock;
+
+        private static void releaseWakeLockQuietly(PowerManager.WakeLock wl) {
+            if (wl == null) return;
+            try {
+                if (wl.isHeld()) {
+                    wl.release();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
 
         private volatile Object iPowerManager;
         private volatile Object iWindowManager;
@@ -3268,6 +3549,7 @@ public final class DisplaySessionManager {
         void acquireForDisplay(int displayId) {
             if (displayId < 0) return;
             synchronized (wakeLockMutex) {
+                trackedDisplays.add(displayId);
                 ensureSessionPartialLockLocked();
                 ensureDisplayBrightLockLocked(displayId);
             }
@@ -3305,14 +3587,10 @@ public final class DisplaySessionManager {
         void releaseForDisplay(int displayId, boolean noRemainingStreams) {
             lastInputPokeUptimeMs.remove(displayId);
             synchronized (wakeLockMutex) {
+                trackedDisplays.remove(displayId);
                 PowerManager.WakeLock wl = displayWakeLocks.remove(displayId);
-                if (wl != null) {
-                    try {
-                        if (wl.isHeld()) wl.release();
-                    } catch (Throwable ignored) {
-                    }
-                }
-                if (noRemainingStreams) {
+                releaseWakeLockQuietly(wl);
+                if (noRemainingStreams || trackedDisplays.isEmpty()) {
                     releaseSessionPartialLockLocked();
                 }
             }
@@ -3321,11 +3599,9 @@ public final class DisplaySessionManager {
         void releaseAll() {
             lastInputPokeUptimeMs.clear();
             synchronized (wakeLockMutex) {
+                trackedDisplays.clear();
                 for (PowerManager.WakeLock wl : displayWakeLocks.values()) {
-                    try {
-                        if (wl != null && wl.isHeld()) wl.release();
-                    } catch (Throwable ignored) {
-                    }
+                    releaseWakeLockQuietly(wl);
                 }
                 displayWakeLocks.clear();
                 releaseSessionPartialLockLocked();
@@ -3333,13 +3609,16 @@ public final class DisplaySessionManager {
         }
 
         void maintainAwakeAsync(final int displayId) {
-            if (displayId < 0) return;
+            if (displayId < 0 || !trackedDisplays.contains(displayId)) return;
             keepAwakeHandler.post(() -> maintainAwake(displayId));
         }
 
         void maintainAwake(int displayId) {
             if (displayId < 0) return;
             synchronized (wakeLockMutex) {
+                if (!trackedDisplays.contains(displayId)) {
+                    return;
+                }
                 ensureDisplayBrightLockLocked(displayId);
             }
             boolean interactive = isDisplayInteractive(displayId);
@@ -3351,7 +3630,7 @@ public final class DisplaySessionManager {
          * dispatches `IPowerManager` verification/wakeup onto `keepAwakeHandler` off the input thread.
          */
         void pokeOnInputAsync(final int displayId) {
-            if (displayId < 0) return;
+            if (displayId < 0 || !trackedDisplays.contains(displayId)) return;
             long now = SystemClock.uptimeMillis();
             Long prev = lastInputPokeUptimeMs.get(displayId);
             if (prev != null && (now - prev.longValue()) < 1500L) {
@@ -3359,6 +3638,9 @@ public final class DisplaySessionManager {
             }
             lastInputPokeUptimeMs.put(displayId, now);
             keepAwakeHandler.post(() -> {
+                if (!trackedDisplays.contains(displayId)) {
+                    return;
+                }
                 boolean interactive = isDisplayInteractive(displayId);
                 wakeAndTouchDisplay(displayId, !interactive);
             });
@@ -3379,12 +3661,7 @@ public final class DisplaySessionManager {
         }
 
         private void releaseSessionPartialLockLocked() {
-            if (sessionPartialWakeLock != null) {
-                try {
-                    if (sessionPartialWakeLock.isHeld()) sessionPartialWakeLock.release();
-                } catch (Throwable ignored) {
-                }
-            }
+            releaseWakeLockQuietly(sessionPartialWakeLock);
         }
 
         private PowerManager.WakeLock createBrightWakeLockForDisplayLocked(int displayId, int flags, String tag) throws Exception {
@@ -3408,11 +3685,16 @@ public final class DisplaySessionManager {
         }
 
         private void ensureDisplayBrightLockLocked(int displayId) {
-            if (powerManager == null) return;
+            if (powerManager == null || !trackedDisplays.contains(displayId)) return;
             PowerManager.WakeLock existing = displayWakeLocks.get(displayId);
-            if (existing != null && existing.isHeld()) {
-                return;
+            if (existing != null) {
+                if (existing.isHeld()) {
+                    return;
+                }
+                displayWakeLocks.remove(displayId, existing);
+                releaseWakeLockQuietly(existing);
             }
+            PowerManager.WakeLock wl = null;
             try {
                 if (!newDisplayWakeLockProbed) {
                     newDisplayWakeLockProbed = true;
@@ -3424,7 +3706,6 @@ public final class DisplaySessionManager {
                     }
                 }
                 String tag = "OpenMeld:display:" + displayId;
-                PowerManager.WakeLock wl = null;
                 try {
                     wl = createBrightWakeLockForDisplayLocked(displayId, DISPLAY_BRIGHT_WAKEUP_FLAGS, tag);
                     if (wl != null) {
@@ -3432,6 +3713,7 @@ public final class DisplaySessionManager {
                         wl.acquire();
                     }
                 } catch (Throwable wakeupFlagRejected) {
+                    releaseWakeLockQuietly(wl);
                     wl = null;
                 }
                 if (wl == null) {
@@ -3442,9 +3724,16 @@ public final class DisplaySessionManager {
                     }
                 }
                 if (wl != null) {
-                    displayWakeLocks.put(displayId, wl);
+                    PowerManager.WakeLock replaced = displayWakeLocks.put(displayId, wl);
+                    if (replaced != null && replaced != wl) {
+                        releaseWakeLockQuietly(replaced);
+                    }
+                    wl = null; // Ownership transferred to displayWakeLocks
                 }
             } catch (Throwable ignored) {
+            } finally {
+                // Guarantee any partially-created WakeLock not stored in displayWakeLocks is released before GC!
+                releaseWakeLockQuietly(wl);
             }
         }
 

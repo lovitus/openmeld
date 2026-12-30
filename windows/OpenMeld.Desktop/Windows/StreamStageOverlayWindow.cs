@@ -86,6 +86,8 @@ internal sealed class StreamStageOverlayWindow : Window
     public bool HasActiveLayers =>
         _hasLaunching || _hasDropHint || _hasIme || _hasFrost || _hasResize || _hasSecure || _hasHud || _hasMcpHighlight || _hasRelaunchVeil || _hasGameOverlay;
 
+    public bool IsRelaunchVeilActive => _hasRelaunchVeil;
+
     public bool IsGameEditMode => _hasGameOverlay && _gameEditMode;
 
     public StreamStageOverlayWindow()

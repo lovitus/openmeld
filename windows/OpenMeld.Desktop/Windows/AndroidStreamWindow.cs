@@ -25,8 +25,8 @@ namespace OpenMeld.Desktop.Windows;
 ///   adaptive top-bar Luma tint (0.45 / 0.55 hysteresis), dark-mode sync (set_display_night_mode),
 ///   interactive Zoom Stepper (50%..150%), 3-scope Compatibility Resolution, In-Window App Switcher (AppListWindow),
 ///   Customizable NavigationShortcutsWindow, Game Controls Keymapper Overlay (WASD D-pad + custom tap markers),
-///   ClipboardPopoverWindow, Relaunch Veil on VirtualDisplay app exit, 1.5x dp-invariant HiDPI supersampling,
-///   and 12 Mbps low-latency H.264.
+///   ClipboardPopoverWindow, Relaunch Veil on VirtualDisplay app exit, DPI-locked resize stability (zero CONFIG_DENSITY relaunches),
+///   and 8 Mbps low-latency H.264.
 /// - PhoneScreenWindow mode (!_isMeldVirtualApp):
 ///   Adaptive Portrait (right 52px vertical vector rail) vs Landscape (bottom 48px horizontal vector rail:
 ///   Back, Home, Recents + tools) automatic rail morph on rotation, calling om_surface_hold_presentation
@@ -70,11 +70,13 @@ public sealed class AndroidStreamWindow : Window
 
     // FusionWindow state
     private const int LiveResizeThrottleMs = 85;
-    private const int FusionSessionMaxSize = 1440;
+    private const int InteractiveResizeThrottleMs = 160;
+    private const int FusionSessionMaxSize = 1920;
     private const int FusionBitrateBps = 8_000_000;
     private const int MainDisplayBitrateBps = 10_000_000;
 
     private double _zoom = 1.0;
+    private int _lockedFusionSessionDpi;
     private bool _darkModeSyncEnabled = true;
     private bool _appConfirmedOnVirtualDisplay;
     private readonly FusionLaunchRecovery _launchRecovery = new();
@@ -111,6 +113,8 @@ public sealed class AndroidStreamWindow : Window
     private float _caretHeight = 24f;
     private bool _caretDarkAppearance = true;
     private bool _imeBridgeEnabled = true;
+    private bool _isLocalImeComposing;
+    private DateTime _lastLocalImeActivityUtc = DateTime.MinValue;
 
     // Coalesced frame_ack flow control (0 timer ticks/sec when screen is static!)
     private ulong _cumulativeVideoBytes;
@@ -492,6 +496,10 @@ public sealed class AndroidStreamWindow : Window
         _streamHost = new StreamHostControl();
         _streamHost.FastInputGenerated += (kind, action, pointers, x1, y1, x2, y2, sx, sy, kc, meta, timingUs) =>
         {
+            if (kind == 0 && action == 0 && !_streamHost.IsNativeSurfaceFocused)
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.Input, EnsureNativeSurfaceFocusIfInteractive);
+            }
             if (!_isMeldVirtualApp && kind == 0 && action == 0 && MeldClientController.Instance.IsMcpActivelyRunning(_serial))
             {
                 // Supervised user takeover: clicking PhoneScreen while AI MCP is actively running pauses MCP
@@ -502,40 +510,8 @@ public sealed class AndroidStreamWindow : Window
                 MeldClientController.Instance.SendFastInputTimed(_serial, kind, _displayId, action, pointers, x1, y1, x2, y2, sx, sy, kc, meta, timingUs);
             }
         };
-        _streamHost.ImeComposingChanged += comp =>
-        {
-            Dispatcher.BeginInvoke(() =>
-            {
-                if (string.IsNullOrEmpty(comp))
-                {
-                    _stageOverlay?.UpdateImeComposition("", default, 0, 0, 0, true, _remoteWidth, _remoteHeight);
-                    return;
-                }
-                EnsureStageOverlay();
-                var vr = _streamHost.GetVideoRectDip();
-                _stageOverlay!.UpdateImeComposition(
-                    comp,
-                    vr,
-                    _caretX,
-                    _caretY,
-                    _caretHeight,
-                    _caretDarkAppearance,
-                    _remoteWidth,
-                    _remoteHeight);
-                _stageOverlay.SyncBoundsToHost(this, _streamHost, vr);
-            });
-        };
-        _streamHost.ImeTextCommitted += txt =>
-        {
-            Dispatcher.BeginInvoke(() =>
-            {
-                _stageOverlay?.UpdateImeComposition("", default, 0, 0, 0, true, _remoteWidth, _remoteHeight);
-            });
-            if (_displayId >= 0)
-            {
-                MeldClientController.Instance.SendControl(_serial, new { type = "ime_commit_text", display_id = _displayId, text = txt });
-            }
-        };
+        _streamHost.ImeComposingChanged += OnLocalImeComposingChanged;
+        _streamHost.ImeTextCommitted += OnLocalImeTextCommitted;
         _streamHost.PasteRequested += () =>
         {
             if (_displayId >= 0)
@@ -683,14 +659,19 @@ public sealed class AndroidStreamWindow : Window
             }
             ApplyGameControlsLiveMode();
             SendInitialOpenRequestIfNeeded();
-            Dispatcher.BeginInvoke(DispatcherPriority.Input, () => _streamHost.FocusNativeSurface());
+            Dispatcher.BeginInvoke(DispatcherPriority.Input, EnsureNativeSurfaceFocusIfInteractive);
         };
         Activated += (_, _) =>
         {
             SyncOverlayPosition();
-            Dispatcher.BeginInvoke(DispatcherPriority.Input, () => _streamHost.FocusNativeSurface());
+            EnsureNativeSurfaceFocusIfInteractive();
+            Dispatcher.BeginInvoke(DispatcherPriority.Input, EnsureNativeSurfaceFocusIfInteractive);
         };
-        Deactivated += (_, _) => ReleaseAllHeldGameInputs();
+        Deactivated += (_, _) =>
+        {
+            _isLocalImeComposing = false;
+            ReleaseAllHeldGameInputs();
+        };
         PreviewTextInput += OnWindowFallbackTextInput;
         PreviewKeyDown += OnWindowPreviewKeyDown;
         PreviewKeyUp += OnWindowPreviewKeyUp;
@@ -1179,6 +1160,7 @@ public sealed class AndroidStreamWindow : Window
         RefreshDynamicWindowIdentity();
 
         _zoom = MeldPreferences.Instance.GetFusionZoom(AppKey);
+        RefreshLockedFusionSessionDpi();
         _gameProfile = MeldPreferences.Instance.GetGameControlsProfile(AppKey);
         ApplyGameControlsLiveMode();
         _launchRecovery.ResetSession();
@@ -1703,6 +1685,7 @@ public sealed class AndroidStreamWindow : Window
         string? targetPkg = overridePkg ?? _packageName;
         if (_isMeldVirtualApp && !string.IsNullOrEmpty(targetPkg))
         {
+            RefreshLockedFusionSessionDpi();
             var vp = ComputeCurrentFusionViewport(out bool pinsDensity);
             _lastSentFusionViewport = (vp, pinsDensity);
             _resBadgeText.Text = $"{vp.Width}×{vp.Height}";
@@ -1824,9 +1807,32 @@ public sealed class AndroidStreamWindow : Window
         SyncOverlayPosition();
     }
 
+    private int RefreshLockedFusionSessionDpi(double? explicitScaleX = null)
+    {
+        double scaleX = explicitScaleX ?? VisualTreeHelper.GetDpi(this).DpiScaleX;
+        if (scaleX <= 0.1) scaleX = 1.0;
+        _lockedFusionSessionDpi = MirrorViewport.ForWindow(640.0, 960.0, scaleX, _zoom, FusionSessionMaxSize).DensityDpi;
+        return _lockedFusionSessionDpi;
+    }
+
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        if (Math.Abs(newDpi.DpiScaleX - oldDpi.DpiScaleX) > 0.001
+            || Math.Abs(newDpi.DpiScaleY - oldDpi.DpiScaleY) > 0.001)
+        {
+            RefreshLockedFusionSessionDpi(newDpi.DpiScaleX);
+            if (_isMeldVirtualApp && _displayId > 0 && IsLoaded && WindowState != WindowState.Minimized)
+            {
+                ScheduleThrottledFusionResize();
+            }
+        }
+        SyncOverlayPosition();
+    }
+
     /// <summary>
-    /// Computes exact Fusion VirtualDisplay dimensions &amp; densityDpi.
-    /// Applies dp-invariant 1.5x HiDPI supersampling when scaleX &lt; 1.5.
+    /// Computes exact Fusion VirtualDisplay dimensions &amp; locked session densityDpi
+    /// so window width/height resizing never triggers Android CONFIG_DENSITY (0x1000) activity relaunches.
     /// </summary>
     public MirrorViewport ComputeCurrentFusionViewport(out bool pinsDensity)
     {
@@ -1870,13 +1876,17 @@ public sealed class AndroidStreamWindow : Window
             return MirrorViewport.Compatible(physW, physH, phoneDpi, _zoom);
         }
 
-        double superSample = scaleX < 1.5 ? Math.Clamp(1.5 / scaleX, 1.0, 1.5) : 1.0;
-        return MirrorViewport.ForWindow(
-            physW * superSample,
-            physH * superSample,
-            scaleX * superSample,
+        var vp = MirrorViewport.ForWindow(
+            physW,
+            physH,
+            scaleX,
             _zoom,
             FusionSessionMaxSize);
+        if (_lockedFusionSessionDpi <= 0)
+        {
+            _lockedFusionSessionDpi = vp.DensityDpi;
+        }
+        return vp with { DensityDpi = _lockedFusionSessionDpi };
     }
 
     private void PlaceWindowInitially()
@@ -2244,35 +2254,38 @@ public sealed class AndroidStreamWindow : Window
     private void ScheduleThrottledFusionResize()
     {
         if (!_isMeldVirtualApp || _displayId <= 0 || WindowState == WindowState.Minimized) return;
+        int throttleMs = _userInteractiveResizing ? InteractiveResizeThrottleMs : LiveResizeThrottleMs;
         var elapsed = DateTimeOffset.UtcNow - _lastLiveResizeSentAt;
-        if (elapsed >= TimeSpan.FromMilliseconds(LiveResizeThrottleMs))
+        if (elapsed >= TimeSpan.FromMilliseconds(throttleMs))
         {
             _resizeThrottleTimer.Stop();
             RequestMeldDisplayResizeToMatchSurface();
             // Arm a lightweight trailing verification check so single-step MoveWindow / Aero Snap / Maximize
             // converges 100% to the settled post-LayoutUpdated Win32 HwndHost client rect with zero pillarbox bars.
-            _resizeThrottleTimer.Interval = TimeSpan.FromMilliseconds(LiveResizeThrottleMs);
+            _resizeThrottleTimer.Interval = TimeSpan.FromMilliseconds(throttleMs);
             _resizeThrottleTimer.Start();
         }
         else if (!_resizeThrottleTimer.IsEnabled)
         {
-            _resizeThrottleTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(16, LiveResizeThrottleMs - elapsed.TotalMilliseconds));
+            _resizeThrottleTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(16, throttleMs - elapsed.TotalMilliseconds));
             _resizeThrottleTimer.Start();
         }
     }
 
-    private void RequestMeldDisplayResizeToMatchSurface(bool force = false)
+    private void RequestMeldDisplayResizeToMatchSurface(bool force = false, bool exactSettle = false)
     {
         if (!_isMeldVirtualApp || _displayId <= 0 || WindowState == WindowState.Minimized || _streamHost.ActualWidth < 64 || _streamHost.ActualHeight < 64) return;
         var vp = ComputeCurrentFusionViewport(out bool pinsDensity);
 
         var baseline = _lastSentFusionViewport?.Viewport ?? new MirrorViewport(_remoteWidth, _remoteHeight, vp.DensityDpi);
         bool samePins = !_lastSentFusionViewport.HasValue || _lastSentFusionViewport.Value.PinsDensity == pinsDensity;
+        int tolPx = exactSettle ? 1 : 4;
+        int tolDpi = exactSettle ? 1 : 2;
         if (!force
             && samePins
-            && Math.Abs(vp.Width - baseline.Width) < 4
-            && Math.Abs(vp.Height - baseline.Height) < 4
-            && Math.Abs(vp.DensityDpi - baseline.DensityDpi) < 2)
+            && Math.Abs(vp.Width - baseline.Width) < tolPx
+            && Math.Abs(vp.Height - baseline.Height) < tolPx
+            && Math.Abs(vp.DensityDpi - baseline.DensityDpi) < tolDpi)
         {
             _stageOverlay?.HideResizeBadge();
             return;
@@ -2305,18 +2318,27 @@ public sealed class AndroidStreamWindow : Window
         {
             bool wasResizing = _userInteractiveResizing;
             _userInteractiveResizing = false;
-            if (wasResizing && !_isFullScreen && WindowState == WindowState.Normal)
+            if (wasResizing)
             {
                 if (_isMeldVirtualApp)
                 {
-                    if (_streamHost.ActualWidth >= 200 && _streamHost.ActualHeight >= 200)
+                    if (!_isFullScreen && WindowState == WindowState.Normal
+                        && _streamHost.ActualWidth >= 200 && _streamHost.ActualHeight >= 200)
                     {
                         MeldPreferences.Instance.SetFusionSize(AppKey, _streamHost.ActualWidth, _streamHost.ActualHeight);
                     }
                     _resizeThrottleTimer.Stop();
-                    RequestMeldDisplayResizeToMatchSurface(force: true);
+                    UpdateLayout();
+                    RequestMeldDisplayResizeToMatchSurface(exactSettle: true);
+                    Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+                    {
+                        if (!_userInteractiveResizing && _isMeldVirtualApp && _displayId > 0)
+                        {
+                            RequestMeldDisplayResizeToMatchSurface(exactSettle: true);
+                        }
+                    });
                 }
-                else if (_streamHost.ActualHeight >= 200)
+                else if (!_isFullScreen && WindowState == WindowState.Normal && _streamHost.ActualHeight >= 200)
                 {
                     MeldPreferences.Instance.SetPhoneVideoHeight(_serial, _landscape, _streamHost.ActualHeight);
                 }
@@ -2397,6 +2419,7 @@ public sealed class AndroidStreamWindow : Window
         if (Math.Abs(clamped - _zoom) < 0.001) return;
 
         _zoom = clamped;
+        RefreshLockedFusionSessionDpi();
         MeldPreferences.Instance.SetFusionZoom(AppKey, _zoom);
         double minDip = 288.0 * _zoom;
         MinWidth = minDip + 2.0;
@@ -2411,7 +2434,11 @@ public sealed class AndroidStreamWindow : Window
     private void OnGlobalCompatibilityPreferenceChanged()
     {
         if (!_isMeldVirtualApp) return;
-        Dispatcher.BeginInvoke(() => RequestMeldDisplayResizeToMatchSurface(force: true));
+        Dispatcher.BeginInvoke(() =>
+        {
+            RefreshLockedFusionSessionDpi();
+            RequestMeldDisplayResizeToMatchSurface(force: true);
+        });
     }
 
     private void ToggleImeBridge()
@@ -2533,27 +2560,100 @@ public sealed class AndroidStreamWindow : Window
         _streamHost.FocusNativeSurface();
     }
 
+    public static bool ShouldSuppressEscapeAfterIme(bool isLocalImeComposing, DateTime lastLocalImeActivityUtc, DateTime nowUtc) =>
+        isLocalImeComposing || (nowUtc - lastLocalImeActivityUtc).TotalMilliseconds < 500.0;
+
+    private void EnsureNativeSurfaceFocusIfInteractive()
+    {
+        if (_stageOverlay is { IsRelaunchVeilActive: true } or { IsGameEditMode: true })
+        {
+            return;
+        }
+        if (_streamHost.SurfaceHwnd != IntPtr.Zero && NativeMethods.GetFocus() != _streamHost.SurfaceHwnd)
+        {
+            _streamHost.FocusNativeSurface();
+        }
+    }
+
+    private void OnLocalImeComposingChanged(string composingText)
+    {
+        _isLocalImeComposing = !string.IsNullOrEmpty(composingText);
+        _lastLocalImeActivityUtc = DateTime.UtcNow;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (string.IsNullOrEmpty(composingText))
+            {
+                _stageOverlay?.UpdateImeComposition("", default, 0, 0, 0, true, _remoteWidth, _remoteHeight);
+                return;
+            }
+            EnsureStageOverlay();
+            var vr = _streamHost.GetVideoRectDip();
+            _stageOverlay!.UpdateImeComposition(
+                composingText,
+                vr,
+                _caretX,
+                _caretY,
+                _caretHeight,
+                _caretDarkAppearance,
+                _remoteWidth,
+                _remoteHeight);
+            _stageOverlay.SyncBoundsToHost(this, _streamHost, vr);
+        });
+    }
+
+    private void OnLocalImeTextCommitted(string committedText)
+    {
+        _isLocalImeComposing = false;
+        _lastLocalImeActivityUtc = DateTime.UtcNow;
+        Dispatcher.BeginInvoke(() =>
+        {
+            _stageOverlay?.UpdateImeComposition("", default, 0, 0, 0, true, _remoteWidth, _remoteHeight);
+        });
+        if (_displayId >= 0)
+        {
+            MeldClientController.Instance.SendControl(_serial, new { type = "ime_commit_text", display_id = _displayId, text = committedText });
+        }
+    }
+
     private void OnWindowFallbackTextInput(object sender, TextCompositionEventArgs e)
     {
         if (_gameProfile.Enabled) return;
         if (_streamHost.IsNativeSurfaceFocused) return;
         if (_displayId >= 0 && !string.IsNullOrEmpty(e.Text))
         {
+            _isLocalImeComposing = false;
+            _lastLocalImeActivityUtc = DateTime.UtcNow;
             MeldClientController.Instance.SendControl(_serial, new { type = "ime_commit_text", display_id = _displayId, text = e.Text });
             e.Handled = true;
         }
-        _streamHost.FocusNativeSurface();
+        EnsureNativeSurfaceFocusIfInteractive();
     }
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
         if (_stageOverlay is { IsGameEditMode: true }) return;
 
+        if (e.Key == Key.ImeProcessed)
+        {
+            _lastLocalImeActivityUtc = DateTime.UtcNow;
+            return;
+        }
+
         Key key = e.Key == Key.System ? e.SystemKey : e.Key;
         if (key == Key.F11 && Keyboard.Modifiers == ModifierKeys.None)
         {
             ToggleFullScreen();
             e.Handled = true;
+            return;
+        }
+
+        if (key == Key.Escape && ShouldSuppressEscapeAfterIme(_isLocalImeComposing, _lastLocalImeActivityUtc, DateTime.UtcNow))
+        {
+            if (!_streamHost.IsNativeSurfaceFocused)
+            {
+                e.Handled = true;
+                EnsureNativeSurfaceFocusIfInteractive();
+            }
             return;
         }
 
@@ -2604,7 +2704,7 @@ public sealed class AndroidStreamWindow : Window
         }
         else
         {
-            _streamHost.FocusNativeSurface();
+            EnsureNativeSurfaceFocusIfInteractive();
         }
     }
 
@@ -2619,7 +2719,18 @@ public sealed class AndroidStreamWindow : Window
 
     private void OnWindowPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
-        if (_displayId < 0 || !_streamHost.IsMouseOver) return;
+        Point pt = e.GetPosition(_streamHost);
+        bool insideStreamHost = _streamHost.IsMouseOver
+            || (_streamHost.IsVisible
+                && pt.X >= 0 && pt.Y >= 0
+                && pt.X < _streamHost.ActualWidth
+                && pt.Y < _streamHost.ActualHeight);
+        if (!insideStreamHost) return;
+
+        EnsureNativeSurfaceFocusIfInteractive();
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, EnsureNativeSurfaceFocusIfInteractive);
+
+        if (_displayId < 0) return;
         ShortcutMouseButton? mb = e.ChangedButton switch
         {
             MouseButton.Right => ShortcutMouseButton.Right,

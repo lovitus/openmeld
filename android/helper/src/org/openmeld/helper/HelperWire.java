@@ -1,5 +1,7 @@
 package org.openmeld.helper;
 
+import android.os.Process;
+
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
@@ -45,6 +47,37 @@ public final class HelperWire {
         return t;
     });
     private static volatile boolean loopStarted = false;
+    private static volatile boolean imeServiceActive = false;
+
+    public static void setImeServiceActive(boolean active) {
+        boolean changed = (imeServiceActive != active);
+        imeServiceActive = active;
+        if (changed && activeOut != null) {
+            JSONObject hello = buildHelperHello();
+            if (hello != null) {
+                sendJson(hello);
+            }
+        }
+    }
+
+    public static boolean isImeServiceActive() {
+        return imeServiceActive;
+    }
+
+    private static JSONObject buildHelperHello() {
+        try {
+            int uid = Process.myUid();
+            JSONObject hello = new JSONObject();
+            hello.put("type", "helper_hello");
+            hello.put("user_id", uid / 100000);
+            hello.put("uid", uid);
+            hello.put("pid", Process.myPid());
+            hello.put("ime_service_active", imeServiceActive);
+            return hello;
+        } catch (Exception e) {
+            return null;
+        }
+    }
 
     public static void addListener(MessageListener l) {
         if (!LISTENERS.contains(l)) {
@@ -77,8 +110,20 @@ public final class HelperWire {
                     sock.connect(new InetSocketAddress("127.0.0.1", HELPER_LOOPBACK_PORT), 1500);
                     sock.setTcpNoDelay(true);
                     retryDelayMs = 250L;
-                    activeOut = new DataOutputStream(
+                    DataOutputStream newOut = new DataOutputStream(
                             new BufferedOutputStream(sock.getOutputStream(), LOOPBACK_IO_BUF_BYTES));
+                    synchronized (WRITE_LOCK) {
+                        activeOut = newOut;
+                        JSONObject hello = buildHelperHello();
+                        if (hello != null) {
+                            byte[] helloBytes = hello.toString().getBytes(StandardCharsets.UTF_8);
+                            newOut.writeShort(WIRE_MAGIC);
+                            newOut.writeByte(FRAME_CONTROL_JSON);
+                            newOut.writeInt(helloBytes.length);
+                            newOut.write(helloBytes);
+                            newOut.flush();
+                        }
+                    }
                     JSONObject connectedEv = new JSONObject();
                     connectedEv.put("type", "_helper_wire_connected");
                     for (MessageListener l : LISTENERS) {

@@ -857,6 +857,9 @@ struct OmStreamSurface {
     LONGLONG pinchStartQpc = 0;
 
     bool imeComposing = false;
+    ULONGLONG lastImeActivityTickMs = 0;
+    ULONGLONG lastImeGcsResultTickMs = 0;
+    bool suppressNextEscapeKeyUp = false;
     bool suppressNextCharFromRawKey = false;
     wchar_t pendingHighSurrogate = 0;
     std::unordered_map<uint32_t, std::pair<int32_t, int32_t>> pressedKeys;
@@ -2654,9 +2657,14 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_KILLFOCUS:
             if (surf) {
+                bool wasComp = surf->imeComposing;
                 surf->imeComposing = false;
+                surf->suppressNextEscapeKeyUp = false;
                 surf->suppressNextCharFromRawKey = false;
                 surf->pendingHighSurrogate = 0;
+                if (wasComp && surf->eventCb) {
+                    surf->eventCb(OM_SURFACE_EVENT_IME_COMPOSING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, L"");
+                }
                 surf->ReleaseAllKeys();
                 surf->CancelAllTouchSlots();
                 surf->CancelActiveEdgeGesture();
@@ -3149,42 +3157,89 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_IME_STARTCOMPOSITION:
             if (surf) {
                 surf->imeComposing = true;
+                surf->lastImeActivityTickMs = GetTickCount64();
                 surf->SyncImeWindowToAndroidCaret();
             }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
 
         case WM_IME_COMPOSITION:
-            if (surf && surf->eventCb) {
-                surf->imeComposing = true;
+            if (surf) {
+                surf->lastImeActivityTickMs = GetTickCount64();
                 surf->SyncImeWindowToAndroidCaret();
-                HIMC himc = ImmGetContext(hwnd);
-                if (himc) {
-                    if ((lParam & GCS_RESULTSTR) != 0) {
-                        std::wstring res = ReadImmCompositionWString(himc, GCS_RESULTSTR);
-                        std::wstring comp = ((lParam & GCS_COMPSTR) != 0)
-                            ? ReadImmCompositionWString(himc, GCS_COMPSTR)
-                            : L"";
-                        ImmReleaseContext(hwnd, himc);
-                        if (!res.empty()) {
-                            surf->eventCb(OM_SURFACE_EVENT_IME_COMMIT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, res.c_str());
+                if (lParam == 0) {
+                    surf->imeComposing = false;
+                    if (surf->eventCb) {
+                        surf->eventCb(OM_SURFACE_EVENT_IME_COMPOSING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, L"");
+                    }
+                    return DefWindowProcW(hwnd, msg, wParam, lParam);
+                }
+                if (surf->eventCb) {
+                    HIMC himc = ImmGetContext(hwnd);
+                    if (himc) {
+                        if ((lParam & GCS_RESULTSTR) != 0) {
+                            std::wstring res = ReadImmCompositionWString(himc, GCS_RESULTSTR);
+                            std::wstring comp = ((lParam & GCS_COMPSTR) != 0)
+                                ? ReadImmCompositionWString(himc, GCS_COMPSTR)
+                                : L"";
+                            ImmReleaseContext(hwnd, himc);
+                            surf->imeComposing = !comp.empty();
+                            surf->lastImeGcsResultTickMs = GetTickCount64();
+                            surf->lastImeActivityTickMs = surf->lastImeGcsResultTickMs;
+                            if (!res.empty()) {
+                                surf->eventCb(OM_SURFACE_EVENT_IME_COMMIT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, res.c_str());
+                            }
+                            surf->eventCb(OM_SURFACE_EVENT_IME_COMPOSING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, comp.c_str());
+                            return 0; // Suppress duplicate WM_IME_CHAR / WM_CHAR synthesis
+                        } else if ((lParam & GCS_COMPSTR) != 0) {
+                            std::wstring comp = ReadImmCompositionWString(himc, GCS_COMPSTR);
+                            ImmReleaseContext(hwnd, himc);
+                            surf->imeComposing = !comp.empty();
+                            surf->lastImeActivityTickMs = GetTickCount64();
+                            surf->eventCb(OM_SURFACE_EVENT_IME_COMPOSING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, comp.c_str());
+                            return DefWindowProcW(hwnd, msg, wParam, lParam);
+                        } else {
+                            ImmReleaseContext(hwnd, himc);
                         }
-                        surf->eventCb(OM_SURFACE_EVENT_IME_COMPOSING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, comp.c_str());
-                        return 0; // Suppress duplicate WM_IME_CHAR / WM_CHAR synthesis
                     }
-                    if ((lParam & GCS_COMPSTR) != 0) {
-                        std::wstring comp = ReadImmCompositionWString(himc, GCS_COMPSTR);
-                        ImmReleaseContext(hwnd, himc);
-                        surf->eventCb(OM_SURFACE_EVENT_IME_COMPOSING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, comp.c_str());
-                        return DefWindowProcW(hwnd, msg, wParam, lParam);
-                    }
-                    ImmReleaseContext(hwnd, himc);
                 }
             }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
 
+        case WM_IME_CHAR: {
+            if (surf && surf->eventCb) {
+                surf->lastImeActivityTickMs = GetTickCount64();
+                if (surf->lastImeGcsResultTickMs != 0
+                    && surf->lastImeActivityTickMs >= surf->lastImeGcsResultTickMs
+                    && (surf->lastImeActivityTickMs - surf->lastImeGcsResultTickMs) < 20ULL) {
+                    return 0;
+                }
+                wchar_t ch = static_cast<wchar_t>(wParam);
+                if (IS_HIGH_SURROGATE(ch)) {
+                    surf->pendingHighSurrogate = ch;
+                    return 0;
+                }
+                if (IS_LOW_SURROGATE(ch)) {
+                    if (surf->pendingHighSurrogate != 0) {
+                        wchar_t pair[3] = { surf->pendingHighSurrogate, ch, 0 };
+                        surf->pendingHighSurrogate = 0;
+                        surf->eventCb(OM_SURFACE_EVENT_IME_COMMIT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, pair);
+                    }
+                    return 0;
+                }
+                surf->pendingHighSurrogate = 0;
+                if (ch >= 0x20 && ch != 0x7F) {
+                    wchar_t single[2] = { ch, 0 };
+                    surf->eventCb(OM_SURFACE_EVENT_IME_COMMIT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, single);
+                }
+                return 0;
+            }
+            break;
+        }
+
         case WM_IME_ENDCOMPOSITION:
             if (surf) {
                 surf->imeComposing = false;
+                surf->lastImeActivityTickMs = GetTickCount64();
                 if (surf->eventCb) {
                     surf->eventCb(OM_SURFACE_EVENT_IME_COMPOSING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, L"");
                 }
@@ -3195,13 +3250,28 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_SYSKEYDOWN: {
             if (!surf || !surf->eventCb) break;
             surf->suppressNextCharFromRawKey = false;
-            // CRITICAL: Never intercept keys while CJK IME composition is active!
-            if (surf->imeComposing || wParam == VK_PROCESSKEY) {
-                break;
-            }
             bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool alt   = (GetKeyState(VK_MENU) & 0x8000) != 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (wParam == VK_ESCAPE && !ctrl && !alt && !shift) {
+                ULONGLONG nowTick = GetTickCount64();
+                if (surf->imeComposing
+                    || (surf->lastImeActivityTickMs != 0
+                        && nowTick >= surf->lastImeActivityTickMs
+                        && (nowTick - surf->lastImeActivityTickMs) < 500ULL)) {
+                    surf->suppressNextEscapeKeyUp = true;
+                    return 0;
+                }
+                surf->suppressNextEscapeKeyUp = false;
+            }
+            // CRITICAL: Never intercept keys while CJK IME composition is active!
+            if (surf->imeComposing || wParam == VK_PROCESSKEY) {
+                UINT vsc = (static_cast<UINT>(lParam) >> 16) & 0xFFu;
+                if (vsc != 0u && MapVirtualKeyW(vsc, MAPVK_VSC_TO_VK) == VK_ESCAPE) {
+                    surf->suppressNextEscapeKeyUp = true;
+                }
+                break;
+            }
             bool pcIme = (surf->pcImeEnabled.load(std::memory_order_acquire) != 0);
             if (ctrl && !alt && !shift && wParam == 'V') {
                 surf->suppressNextCharFromRawKey = true;
@@ -3251,12 +3321,23 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 surf->eventCb(OM_SURFACE_EVENT_FAST_INPUT, 2, 1, 0, 0, 0, 0, 0, 0, 0, ak, meta, nullptr);
                 return 0;
             }
-            if (surf->imeComposing || wParam == VK_PROCESSKEY) {
-                break;
-            }
             bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool alt   = (GetKeyState(VK_MENU) & 0x8000) != 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (wParam == VK_ESCAPE && !ctrl && !alt && !shift) {
+                ULONGLONG nowTick = GetTickCount64();
+                if (surf->suppressNextEscapeKeyUp
+                    || surf->imeComposing
+                    || (surf->lastImeActivityTickMs != 0
+                        && nowTick >= surf->lastImeActivityTickMs
+                        && (nowTick - surf->lastImeActivityTickMs) < 500ULL)) {
+                    surf->suppressNextEscapeKeyUp = false;
+                    return 0;
+                }
+            }
+            if (surf->imeComposing || wParam == VK_PROCESSKEY) {
+                break;
+            }
             bool pcIme = (surf->pcImeEnabled.load(std::memory_order_acquire) != 0);
             if (ctrl && !alt && !shift && wParam == 'V') return 0;
             bool mapPrintableRaw = (ctrl && !alt) || alt || !pcIme;

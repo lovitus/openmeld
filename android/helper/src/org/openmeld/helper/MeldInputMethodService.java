@@ -17,6 +17,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.Process;
 import android.os.SystemClock;
 import android.util.Base64;
 import android.view.Display;
@@ -42,6 +43,7 @@ import java.io.FileOutputStream;
 import java.lang.reflect.Method;
 import java.text.Bidi;
 import java.text.BreakIterator;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -69,7 +71,19 @@ public final class MeldInputMethodService extends InputMethodService implements 
     private volatile boolean editorActive = false;
     private volatile boolean bridgeEnabled = true;
     private volatile boolean dragInProgress = false;
+    private boolean composingActive = false;
+    private final ArrayDeque<PendingCommit> pendingCommits = new ArrayDeque<>();
     private final Binder transientPermOwner = new Binder();
+
+    private static final class PendingCommit {
+        final int displayId;
+        final String text;
+
+        PendingCommit(int displayId, String text) {
+            this.displayId = displayId;
+            this.text = text;
+        }
+    }
 
     // Caret & binding deduplication state (`MirrorInputMethodService.java:1862-1872` parity)
     private Boolean lastNotifiedBound = null;
@@ -92,14 +106,26 @@ public final class MeldInputMethodService extends InputMethodService implements 
     @Override
     public void onCreate() {
         super.onCreate();
+        HelperWire.setImeServiceActive(true);
         HelperWire.ensureStarted();
         HelperWire.addListener(this);
+        if (HelperWire.isConnected()) {
+            mainHandler.post(() -> {
+                InputConnection ic = getCurrentInputConnection();
+                boolean bound = (ic != null);
+                editorActive = bound;
+                emitHelperImeState(bound, true);
+            });
+        }
     }
 
     @Override
     public void onDestroy() {
         dragInProgress = false;
+        composingActive = false;
+        pendingCommits.clear();
         HelperWire.removeListener(this);
+        HelperWire.setImeServiceActive(false);
         super.onDestroy();
     }
 
@@ -356,10 +382,13 @@ public final class MeldInputMethodService extends InputMethodService implements 
             return;
         }
         InputConnection ic = getCurrentInputConnection();
-        boolean bound = (ic != null && attribute != null && (attribute.inputType & EditorInfo.TYPE_MASK_CLASS) != 0);
+        // Match decompiled MirrorInputMethodService.java:1788 — treat ic != null as bound even when
+        // attribute == null or TYPE_MASK_CLASS == 0 (TYPE_NULL is used by WeChat custom views, search, mini-programs!)
+        boolean bound = (ic != null);
         editorActive = bound;
-        notifyBindingState(bound);
+        emitHelperImeState(bound, false);
         if (ic != null) {
+            drainPendingCommitsToConnection(ic);
             ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE | InputConnection.CURSOR_UPDATE_MONITOR);
         }
     }
@@ -368,10 +397,11 @@ public final class MeldInputMethodService extends InputMethodService implements 
     public void onStartInputView(EditorInfo info, boolean restarting) {
         super.onStartInputView(info, restarting);
         InputConnection ic = getCurrentInputConnection();
-        boolean bound = (ic != null && info != null && (info.inputType & EditorInfo.TYPE_MASK_CLASS) != 0);
+        boolean bound = (ic != null);
         editorActive = bound;
-        notifyBindingState(bound);
+        emitHelperImeState(bound, false);
         if (ic != null) {
+            drainPendingCommitsToConnection(ic);
             ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE | InputConnection.CURSOR_UPDATE_MONITOR);
         }
     }
@@ -395,7 +425,8 @@ public final class MeldInputMethodService extends InputMethodService implements 
     public void onFinishInput() {
         super.onFinishInput();
         editorActive = false;
-        notifyBindingState(false);
+        composingActive = false;
+        emitHelperImeState(false, false);
         emitCaret(false, 0f, 0f, 0f, 0f, 0f, 0f, 0f);
     }
 
@@ -471,10 +502,14 @@ public final class MeldInputMethodService extends InputMethodService implements 
     }
 
     private void notifyBindingState(boolean bound) {
-        notifyBindingState(bound, false);
+        emitHelperImeState(bound, false);
     }
 
     private void notifyBindingState(boolean bound, boolean force) {
+        emitHelperImeState(bound, force);
+    }
+
+    private void emitHelperImeState(boolean bound, boolean force) {
         int dispId = currentImeDisplayId();
         if (!force
                 && lastNotifiedBound != null
@@ -489,6 +524,7 @@ public final class MeldInputMethodService extends InputMethodService implements 
             st.put("type", "helper_ime_state");
             st.put("bound", bound);
             st.put("display_id", dispId);
+            st.put("user_id", Process.myUid() / 100000);
             HelperWire.sendJson(st);
         } catch (Exception ignored) {
         }
@@ -635,6 +671,31 @@ public final class MeldInputMethodService extends InputMethodService implements 
         }
     }
 
+    private void commitTextAtomically(InputConnection ic, String txt) {
+        if (ic == null || txt == null || txt.isEmpty()) {
+            return;
+        }
+        ic.beginBatchEdit();
+        try {
+            ic.commitText(txt, 1);
+        } finally {
+            ic.endBatchEdit();
+        }
+        composingActive = false;
+    }
+
+    private void drainPendingCommitsToConnection(InputConnection ic) {
+        if (ic == null || pendingCommits.isEmpty()) {
+            return;
+        }
+        while (!pendingCommits.isEmpty()) {
+            PendingCommit head = pendingCommits.pollFirst();
+            if (head != null && head.text != null && !head.text.isEmpty()) {
+                commitTextAtomically(ic, head.text);
+            }
+        }
+    }
+
     @Override
     public void onServerJson(final JSONObject msg) {
         final String type = msg.optString("type", "");
@@ -642,10 +703,9 @@ public final class MeldInputMethodService extends InputMethodService implements 
             mainHandler.post(() -> {
                 lastCaretDisplayId = -1;
                 InputConnection ic = getCurrentInputConnection();
-                EditorInfo ei = getCurrentInputEditorInfo();
-                boolean bound = (ic != null && ei != null && (ei.inputType & EditorInfo.TYPE_MASK_CLASS) != 0);
+                boolean bound = (ic != null);
                 editorActive = bound;
-                notifyBindingState(bound, true);
+                emitHelperImeState(bound, true);
             });
             return;
         }
@@ -678,40 +738,65 @@ public final class MeldInputMethodService extends InputMethodService implements 
                 return;
             }
 
-            InputConnection ic = getCurrentInputConnection();
-            int dispId = msg.optInt("display_id", 0);
-            if (ic == null) {
-                if ("ime_commit_text".equals(type)) {
-                    sendFallbackInject(dispId, msg.optString("text", ""));
+            final int reqDisplayId = msg.optInt("display_id", 0);
+            if ("ime_commit_text".equals(type)) {
+                final String txt = msg.optString("text", "");
+                if (txt.isEmpty()) {
+                    return;
+                }
+                InputConnection ic = getCurrentInputConnection();
+                if (ic != null) {
+                    drainPendingCommitsToConnection(ic);
+                    commitTextAtomically(ic, txt);
+                } else {
+                    // Retry ONCE after +30ms so clicking a WeChat input box and immediately typing never drops the first word
+                    final PendingCommit item = new PendingCommit(reqDisplayId, txt);
+                    pendingCommits.addLast(item);
+                    mainHandler.postDelayed(() -> {
+                        if (!pendingCommits.contains(item)) {
+                            return;
+                        }
+                        InputConnection retryIc = getCurrentInputConnection();
+                        if (retryIc != null) {
+                            drainPendingCommitsToConnection(retryIc);
+                        } else {
+                            while (!pendingCommits.isEmpty()) {
+                                PendingCommit expired = pendingCommits.pollFirst();
+                                if (expired != null) {
+                                    sendFallbackInject(expired.displayId, expired.text);
+                                }
+                                if (expired == item) {
+                                    break;
+                                }
+                            }
+                        }
+                    }, 30L);
                 }
                 return;
             }
+
+            InputConnection ic = getCurrentInputConnection();
+            if (ic == null) {
+                return;
+            }
+            drainPendingCommitsToConnection(ic);
             switch (type) {
                 case "ime_set_composing": {
                     String comp = msg.optString("text", "");
                     ic.beginBatchEdit();
                     try {
                         if (comp.isEmpty()) {
+                            if (composingActive) {
+                                ic.setComposingText("", 1);
+                            }
                             ic.finishComposingText();
+                            composingActive = false;
                         } else {
                             ic.setComposingText(comp, 1);
+                            composingActive = true;
                         }
                     } finally {
                         ic.endBatchEdit();
-                    }
-                    break;
-                }
-                case "ime_commit_text": {
-                    String txt = msg.optString("text", "");
-                    boolean ok;
-                    ic.beginBatchEdit();
-                    try {
-                        ok = ic.commitText(txt, 1);
-                    } finally {
-                        ic.endBatchEdit();
-                    }
-                    if (!ok) {
-                        sendFallbackInject(dispId, txt);
                     }
                     break;
                 }
