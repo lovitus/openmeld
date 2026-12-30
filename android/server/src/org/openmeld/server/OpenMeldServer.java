@@ -913,6 +913,8 @@ public final class OpenMeldServer {
             case "set_display_power":
             case "set_display_night_mode":
             case "set_forwarded_insets":
+            case "handoff_to_physical_display":
+            case "reclaim_from_physical_display":
             case "launch_app":
             case "app_info":
             case "open_app_info":
@@ -1188,6 +1190,12 @@ public final class OpenMeldServer {
                 displayManager.setForwardedInsets(
                         msg.optInt("display_id", 0),
                         msg.optInt("top_px", 0));
+                break;
+            case "handoff_to_physical_display":
+                displayManager.handoffToPhysicalDisplay(msg.optInt("display_id", -1));
+                break;
+            case "reclaim_from_physical_display":
+                displayManager.reclaimFromPhysicalDisplay(msg.optInt("display_id", -1));
                 break;
             case "set_audio_enabled":
                 audioEngine.setEnabled(msg.optBoolean("enabled", false), writer);

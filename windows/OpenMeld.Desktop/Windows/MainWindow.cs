@@ -2244,9 +2244,137 @@ public sealed class MainWindow : Window
 
         stack.Children.Add(_deviceCardsPanel);
 
+        // Manual Wireless ADB (WADB) Direct Connect Card (e.g. 192.168.234.135:5555 or 192.168.234.135)
+        var wadbCard = CreateCard(new Thickness(12));
+        wadbCard.Margin = new Thickness(0, 4, 0, 10);
+        var wadbStack = new StackPanel();
+        wadbStack.Children.Add(IconSectionTitle(FluentIconKind.Bolt, "无线 ADB 手动连接 (WADB)"));
+        wadbStack.Children.Add(new TextBlock
+        {
+            Text = "输入已开启无线调试或 TCP 5555 的设备 IP:端口（未填端口默认补全 :5555，支持回车直连）：",
+            FontSize = 11,
+            Foreground = TextSecondary,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 7)
+        });
+
+        var wadbInputHost = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+        var wadbHostBox = MakeStyledTextBox("");
+        wadbHostBox.FontFamily = new FontFamily("Consolas, Microsoft YaHei UI");
+        wadbHostBox.Padding = new Thickness(8, 5, 8, 5);
+        var wadbWatermark = new TextBlock
+        {
+            Text = "例如 192.168.234.135:5555 或 192.168.234.135",
+            Foreground = FluentTheme.TextMutedBrush,
+            FontSize = 11.5,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(10, 0, 8, 0),
+            IsHitTestVisible = false
+        };
+        wadbHostBox.TextChanged += (_, _) =>
+        {
+            wadbWatermark.Visibility = string.IsNullOrEmpty(wadbHostBox.Text)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        };
+        wadbHostBox.GotKeyboardFocus += (_, _) =>
+        {
+            if (!string.IsNullOrEmpty(wadbHostBox.Text))
+            {
+                wadbHostBox.SelectAll();
+            }
+        };
+        wadbInputHost.Children.Add(wadbHostBox);
+        wadbInputHost.Children.Add(wadbWatermark);
+        wadbStack.Children.Add(wadbInputHost);
+
+        var wadbStatusText = new TextBlock
+        {
+            FontSize = 11,
+            Foreground = TextSecondary,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 4, 0, 0),
+            Visibility = Visibility.Collapsed
+        };
+
+        Button wadbBtn = null!;
+        async Task TriggerWadbConnectAsync()
+        {
+            if (!wadbBtn.IsEnabled) return;
+            string normalized = MeldClientController.NormalizeWirelessAdbEndpoint(wadbHostBox.Text);
+            if (string.IsNullOrEmpty(normalized))
+            {
+                wadbStatusText.Foreground = Brushes.Salmon;
+                wadbStatusText.Text = "请输入设备 IP 或 IP:端口（例如 192.168.234.135:5555）";
+                wadbStatusText.Visibility = Visibility.Visible;
+                wadbHostBox.Focus();
+                return;
+            }
+
+            wadbHostBox.Text = normalized;
+            wadbHostBox.CaretIndex = normalized.Length;
+            wadbBtn.IsEnabled = false;
+            wadbBtn.Content = "正在连接无线 ADB...";
+            wadbStatusText.Foreground = AccentBlue;
+            wadbStatusText.Text = $"正在连接 {normalized} 并启动协同服务...";
+            wadbStatusText.Visibility = Visibility.Visible;
+            _statusDotText.Foreground = AccentBlue;
+            _statusDotText.Text = "● 连接中...";
+
+            try
+            {
+                var (ok, endpoint, message) = await MeldClientController.Instance.ConnectWirelessAdbAndBootstrapAsync(normalized);
+                await RefreshDevicesAsync(false);
+                if (!string.IsNullOrEmpty(endpoint))
+                {
+                    SelectDeviceInCombo(endpoint);
+                    RenderDeviceCardsFromCache();
+                }
+
+                if (ok)
+                {
+                    wadbStatusText.Foreground = SuccessGreen;
+                    wadbStatusText.Text = message;
+                    _statusDotText.Foreground = SuccessGreen;
+                    _statusDotText.Text = "● 已连接";
+                    RequestInstalledApps();
+                }
+                else
+                {
+                    wadbStatusText.Foreground = Brushes.Salmon;
+                    wadbStatusText.Text = message;
+                    if (MeldClientController.Instance.GetConnectedDevices().Count == 0)
+                    {
+                        _statusDotText.Foreground = Brushes.Salmon;
+                        _statusDotText.Text = "● 连接失败";
+                    }
+                }
+            }
+            finally
+            {
+                wadbBtn.IsEnabled = true;
+                wadbBtn.Content = "连接无线 ADB";
+            }
+        }
+
+        wadbHostBox.KeyDown += (_, ke) =>
+        {
+            if (ke.Key == Key.Enter)
+            {
+                ke.Handled = true;
+                _ = TriggerWadbConnectAsync();
+            }
+        };
+
+        wadbBtn = MakePrimaryButton("连接无线 ADB", () => _ = TriggerWadbConnectAsync());
+        wadbStack.Children.Add(wadbBtn);
+        wadbStack.Children.Add(wadbStatusText);
+        wadbCard.Child = wadbStack;
+        stack.Children.Add(wadbCard);
+
         // WifiConnectionCard (Scannable QR + 6-digit Wireless ADB Pairing)
         var wifiCard = CreateCard(new Thickness(12));
-        wifiCard.Margin = new Thickness(0, 4, 0, 10);
+        wifiCard.Margin = new Thickness(0, 0, 0, 10);
         var wifiStack = new StackPanel();
         wifiStack.Children.Add(IconSectionTitle(FluentIconKind.Bolt, "无线调试扫码与 6 位码配对"));
         wifiStack.Children.Add(new TextBlock
@@ -2294,18 +2422,56 @@ public sealed class MainWindow : Window
         pairGrid.Children.Add(pairCodeBox);
         wifiStack.Children.Add(pairGrid);
 
+        var pairStatusText = new TextBlock
+        {
+            FontSize = 11,
+            Foreground = TextSecondary,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 4, 0, 0),
+            Visibility = Visibility.Collapsed
+        };
+
         Button pairBtn = null!;
         pairBtn = MakePrimaryButton("执行 6 位码无线配对", async () =>
         {
             string hp = pairIpBox.Text.Trim();
             string code = pairCodeBox.Text.Trim();
-            if (string.IsNullOrEmpty(hp) || string.IsNullOrEmpty(code)) return;
+            if (string.IsNullOrEmpty(hp) || string.IsNullOrEmpty(code))
+            {
+                pairStatusText.Foreground = Brushes.Salmon;
+                pairStatusText.Text = "请填写配对 IP:端口 与 6 位配对码";
+                pairStatusText.Visibility = Visibility.Visible;
+                return;
+            }
             pairBtn.IsEnabled = false;
             pairBtn.Content = "正在无线配对...";
+            pairStatusText.Foreground = AccentBlue;
+            pairStatusText.Text = $"正在向 {hp} 发送 6 位无线配对请求...";
+            pairStatusText.Visibility = Visibility.Visible;
             try
             {
                 var res = await MeldClientController.Instance.PairWirelessAdbAsync(hp, code);
                 MeldClientController.Instance.Log($"无线配对结果: {res}");
+                bool ok = res?["ok"]?.GetValue<bool>() == true;
+                string outMsg = (res?["data"]?.GetValue<string>() ?? res?["error"]?.GetValue<string>() ?? "").Trim();
+                bool pairFailed = !ok
+                    || outMsg.Contains("failed", StringComparison.OrdinalIgnoreCase)
+                    || outMsg.Contains("cannot", StringComparison.OrdinalIgnoreCase)
+                    || outMsg.Contains("refused", StringComparison.OrdinalIgnoreCase)
+                    || outMsg.Contains("error", StringComparison.OrdinalIgnoreCase);
+
+                if (!pairFailed)
+                {
+                    pairStatusText.Foreground = SuccessGreen;
+                    pairStatusText.Text = string.IsNullOrEmpty(outMsg)
+                        ? "无线配对成功！请在上方输入「无线调试」主界面的 IP:端口并点击「连接无线 ADB」。"
+                        : $"配对成功：{outMsg}（请在上方输入无线调试 IP:端口点击连接）";
+                }
+                else
+                {
+                    pairStatusText.Foreground = Brushes.Salmon;
+                    pairStatusText.Text = $"配对失败：{(string.IsNullOrEmpty(outMsg) ? "请检查配对端口与 6 位码是否仍在有效期内" : outMsg)}";
+                }
                 await RefreshDevicesAsync(false);
             }
             finally
@@ -2315,6 +2481,7 @@ public sealed class MainWindow : Window
             }
         });
         wifiStack.Children.Add(pairBtn);
+        wifiStack.Children.Add(pairStatusText);
         wifiCard.Child = wifiStack;
         stack.Children.Add(wifiCard);
 

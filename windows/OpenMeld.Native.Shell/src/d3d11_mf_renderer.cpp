@@ -893,6 +893,7 @@ struct OmStreamSurface {
     // D3D11 + VideoProcessor + MediaFoundation Hardware/Software Decode Pipeline
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
+    ComPtr<ID3D11DeviceContext1> context1;
     ComPtr<ID3D11VideoDevice> videoDevice;
     ComPtr<ID3D11VideoContext> videoContext;
     ComPtr<ID3D11VideoContext1> videoContext1;
@@ -1196,6 +1197,7 @@ struct OmStreamSurface {
             context->Flush();
         }
         TrimDxgiDeviceLocked();
+        context1.Reset();
         context.Reset();
         device.Reset();
     }
@@ -1384,6 +1386,7 @@ struct OmStreamSurface {
         }
 
         device.As(&videoDevice);
+        context.As(&context1);
         context.As(&videoContext);
         context.As(&videoContext1);
 
@@ -2351,6 +2354,71 @@ struct OmStreamSurface {
         RequestPresent();
     }
 
+    // Zero-shader, zero-HWND, 0.0000%-idle-CPU Win11 6-dot lower-right resize grip (3x2x1 triangle `◢`)
+    // stamped via ID3D11DeviceContext1::ClearView onto the swapchain RTV before Present.
+    void StampResizeGripIfApplicableLocked() {
+        if (!ownsHwnd || !hwnd || !context1 || viewW < 120 || viewH < 120 || swapChainW < 120 || swapChainH < 120) {
+            return;
+        }
+        HWND rootHwnd = GetAncestor(hwnd, GA_ROOT);
+        if (!rootHwnd || rootHwnd == hwnd) {
+            return;
+        }
+        LONG_PTR style = GetWindowLongPtrW(rootHwnd, GWL_STYLE);
+        if ((style & WS_THICKFRAME) == 0 || (style & WS_MAXIMIZE) != 0) {
+            return;
+        }
+        if (!rtv && swapChain && device) {
+            ComPtr<ID3D11Texture2D> backBuf;
+            if (SUCCEEDED(swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuf))) && backBuf) {
+                device->CreateRenderTargetView(backBuf.Get(), nullptr, &rtv);
+            }
+        }
+        if (!rtv) {
+            return;
+        }
+
+        UINT dpi = GetDpiForWindow(rootHwnd);
+        float scale = (dpi > 0u) ? (static_cast<float>(dpi) / 96.0f) : 1.0f;
+        LONG dotPx     = (std::max)(2L, static_cast<LONG>(std::lround(2.0f * scale)));
+        LONG shadowOff = (scale >= 1.75f) ? (std::max)(1L, static_cast<LONG>(std::lround(1.0f * scale))) : 1L;
+        LONG stepPx    = dotPx * 2L;
+        LONG marginPx  = (std::max)(5L, static_cast<LONG>(std::lround(5.0f * scale)));
+
+        static constexpr int kGripDots[6][2] = {
+            { 0, 0 }, { 1, 0 }, { 2, 0 },
+            { 0, 1 }, { 1, 1 },
+            { 0, 2 }
+        };
+
+        D3D11_RECT shadowRects[6]{};
+        D3D11_RECT dotRects[6]{};
+        const LONG baseRight  = static_cast<LONG>(swapChainW) - marginPx;
+        const LONG baseBottom = static_cast<LONG>(swapChainH) - marginPx;
+
+        for (int i = 0; i < 6; ++i) {
+            LONG right  = baseRight  - kGripDots[i][0] * stepPx;
+            LONG bottom = baseBottom - kGripDots[i][1] * stepPx;
+            LONG left   = right  - dotPx;
+            LONG top    = bottom - dotPx;
+            if (left < 0 || top < 0 || right > static_cast<LONG>(swapChainW) || bottom > static_cast<LONG>(swapChainH)) {
+                return;
+            }
+            dotRects[i] = D3D11_RECT{ left, top, right, bottom };
+            shadowRects[i] = D3D11_RECT{
+                left + shadowOff,
+                top + shadowOff,
+                (std::min)(static_cast<LONG>(swapChainW), right + shadowOff),
+                (std::min)(static_cast<LONG>(swapChainH), bottom + shadowOff)
+            };
+        }
+
+        const FLOAT shadowColor[4] = { 0.14f, 0.16f, 0.19f, 1.0f };
+        const FLOAT dotColor[4]    = { 0.70f, 0.73f, 0.78f, 1.0f };
+        context1->ClearView(rtv.Get(), shadowColor, shadowRects, 6u);
+        context1->ClearView(rtv.Get(), dotColor, dotRects, 6u);
+    }
+
     bool PrepareBackBufferForPresentLocked() {
         if (!swapChain || !context) return false;
 
@@ -2375,6 +2443,7 @@ struct OmStreamSurface {
                 };
                 RECT targetBounds{ 0, 0, static_cast<LONG>(swapChainW), static_cast<LONG>(swapChainH) };
                 if (SUCCEEDED(BlitVideoProcessorLocked(backBufferOutputView.Get(), destRect, targetBounds))) {
+                    StampResizeGripIfApplicableLocked();
                     return true;
                 }
             }
@@ -2412,6 +2481,7 @@ struct OmStreamSurface {
             ID3D11ShaderResourceView* nullSrv[] = { nullptr };
             context->PSSetShaderResources(0, 1, nullSrv);
         }
+        StampResizeGripIfApplicableLocked();
         return true;
     }
 
@@ -2636,6 +2706,35 @@ LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         case WM_GETDLGCODE:
             return DLGC_WANTALLKEYS | DLGC_WANTCHARS | DLGC_WANTARROWS | DLGC_WANTTAB;
+
+        case WM_NCHITTEST: {
+            HWND rootHwnd = GetAncestor(hwnd, GA_ROOT);
+            if (rootHwnd && rootHwnd != hwnd) {
+                LONG_PTR style = GetWindowLongPtrW(rootHwnd, GWL_STYLE);
+                if ((style & WS_THICKFRAME) != 0 && (style & WS_MAXIMIZE) == 0) {
+                    RECT winRc{};
+                    if (GetWindowRect(rootHwnd, &winRc)) {
+                        UINT dpi = GetDpiForWindow(rootHwnd);
+                        float scale = (dpi > 0u) ? (static_cast<float>(dpi) / 96.0f) : 1.0f;
+                        LONG cornerPx   = (std::max)(16L, static_cast<LONG>(std::lround(18.0f * scale)));
+                        LONG blCornerPx = (std::max)(12L, static_cast<LONG>(std::lround(14.0f * scale)));
+                        LONG edgePx     = (std::max)(6L,  static_cast<LONG>(std::lround(7.0f * scale)));
+                        POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                        if (pt.x >= winRc.left && pt.x <= winRc.right && pt.y >= winRc.top && pt.y <= winRc.bottom) {
+                            const bool inBottomRight = (pt.x >= winRc.right - cornerPx) && (pt.y >= winRc.bottom - cornerPx);
+                            const bool inBottomLeft  = (pt.x <  winRc.left + blCornerPx) && (pt.y >= winRc.bottom - blCornerPx);
+                            const bool inEdge        = (pt.x <  winRc.left + edgePx)
+                                                    || (pt.x >= winRc.right - edgePx)
+                                                    || (pt.y >= winRc.bottom - edgePx);
+                            if (inBottomRight || inBottomLeft || inEdge) {
+                                return HTTRANSPARENT;
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
 
         case WM_MOUSEACTIVATE:
             return MA_ACTIVATE;

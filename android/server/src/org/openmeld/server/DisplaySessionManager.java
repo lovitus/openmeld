@@ -893,7 +893,9 @@ public final class DisplaySessionManager {
         final long[] checkDelaysMs = new long[]{320L, 750L};
         for (final long delayMs : checkDelaysMs) {
             insetHandler.postDelayed(() -> {
-                if (activeStreams.get(displayId) != expectedStream || !expectedStream.running.get()) {
+                if (activeStreams.get(displayId) != expectedStream
+                        || !expectedStream.running.get()
+                        || expectedStream.handedOffToPhysicalDisplay) {
                     return;
                 }
                 if (!isTargetAppVisibleTopOnDisplay(displayId, packageName, userId)) {
@@ -1297,11 +1299,11 @@ public final class DisplaySessionManager {
         }
 
         Bundle opts = null;
-        if (displayId > 0) {
+        if (displayId >= 0) {
             ActivityOptions ao = ActivityOptions.makeBasic();
             ao.setLaunchDisplayId(displayId);
             try {
-                // Force WINDOWING_MODE_FULLSCREEN (1) so freeform DeX tasks migrated from Display 0 fill the Fusion VirtualDisplay
+                // Force WINDOWING_MODE_FULLSCREEN (1) so tasks migrated across Display 0 / Fusion VirtualDisplays fill the target display
                 Method setWinMode = ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class);
                 setWinMode.invoke(ao, Integer.valueOf(1));
             } catch (Throwable ignored) {
@@ -1402,11 +1404,11 @@ public final class DisplaySessionManager {
         infoIntent.putExtra(Intent.EXTRA_USER, userHandle);
 
         Bundle opts = null;
-        if (displayId > 0) {
+        if (displayId >= 0) {
             ActivityOptions ao = ActivityOptions.makeBasic();
             ao.setLaunchDisplayId(displayId);
             try {
-                // Force WINDOWING_MODE_FULLSCREEN (1) so freeform DeX tasks migrated from Display 0 fill the Fusion VirtualDisplay
+                // Force WINDOWING_MODE_FULLSCREEN (1) so tasks migrated across Display 0 / Fusion VirtualDisplays fill the target display
                 Method setWinMode = ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class);
                 setWinMode.invoke(ao, Integer.valueOf(1));
             } catch (Throwable ignored) {
@@ -1628,6 +1630,98 @@ public final class DisplaySessionManager {
     }
 
     /**
+     * Temporarily hands off a `FLAG_SECURE` Fusion VirtualDisplay's task (`displayId > 0`) onto physical `Display 0`
+     * while suppressing `pollFusionDisplayTasks()` task-escape auto-reparenting and `"empty"`/`"home"` exit veils.
+     */
+    public void handoffToPhysicalDisplay(int displayId) {
+        if (displayId <= 0) {
+            return;
+        }
+        ActiveStream s = activeStreams.get(displayId);
+        if (s == null || !s.isVirtual || !s.running.get()) {
+            return;
+        }
+        s.handedOffToPhysicalDisplay = true;
+        s.emptyCandidateSinceUptimeMs = 0L;
+        s.suspendForwardedTopInsetForPhysicalHandoff();
+        ensureDeviceAwakeForInteractiveSession();
+
+        ScannedTaskInfo match = findStreamTaskForMigration(s, displayId);
+        int taskId = (match != null && match.taskId > 0) ? match.taskId : s.lastKnownTaskId;
+        Object taskToken = (match != null) ? match.token : null;
+        if (taskId > 0) {
+            s.lastKnownTaskId = taskId;
+            if (taskToken != null) {
+                moveTaskToDisplayIfExists(taskId, taskToken, 0);
+            } else {
+                moveTaskToDisplayIfExists(taskId, 0);
+            }
+        }
+        if (s.packageName != null && !s.packageName.isEmpty()) {
+            launchAppOnDisplay(s.packageName, null, 0, s.userId);
+        }
+        emitPhysicalHandoffStateChanged(displayId, true);
+    }
+
+    /**
+     * Reclaims a handed-off Fusion task from physical `Display 0` back onto its dedicated VirtualDisplay (`displayId > 0`)
+     * in `WINDOWING_MODE_FULLSCREEN`, restores forwarded top insets, requests an immediate IDR sync frame, and emits
+     * `{"type":"physical_handoff_state_changed","display_id":displayId,"active":false}`.
+     */
+    public void reclaimFromPhysicalDisplay(int displayId) {
+        if (displayId <= 0) {
+            return;
+        }
+        ActiveStream s = activeStreams.get(displayId);
+        if (s == null || !s.isVirtual || !s.running.get()) {
+            return;
+        }
+        keepAwakeController.acquireForDisplay(displayId);
+        enforceLocalDisplayImePolicy(displayId);
+
+        ScannedTaskInfo match = findStreamTaskForMigration(s, 0);
+        int taskId = (match != null && match.taskId > 0) ? match.taskId : s.lastKnownTaskId;
+        Object taskToken = (match != null) ? match.token : null;
+        if (taskId > 0) {
+            s.lastKnownTaskId = taskId;
+            if (taskToken != null) {
+                moveTaskToDisplayIfExists(taskId, taskToken, s.displayId);
+            } else {
+                moveTaskToDisplayIfExists(taskId, s.displayId);
+            }
+        }
+        if (s.packageName != null && !s.packageName.isEmpty()) {
+            launchAppOnDisplay(s.packageName, null, s.displayId, s.userId);
+        }
+        s.lastResizeUptimeMs = SystemClock.uptimeMillis();
+        s.emptyCandidateSinceUptimeMs = 0L;
+        s.handedOffToPhysicalDisplay = false;
+        if (s.forwardedTopInsetPx > 0) {
+            s.scheduleForwardedTopInset(s.forwardedTopInsetPx);
+        }
+        s.requestSyncFrame();
+        scheduleResizeSyncFrameNudges(s.displayId, s);
+        emitPhysicalHandoffStateChanged(displayId, false);
+        notifyTopologyChanged();
+        scheduleMonitorWakeAfter(300L);
+    }
+
+    private void emitPhysicalHandoffStateChanged(int displayId, boolean active) {
+        EventSink sink = this.eventSink;
+        if (sink == null) {
+            return;
+        }
+        try {
+            JSONObject ev = new JSONObject();
+            ev.put("type", "physical_handoff_state_changed");
+            ev.put("display_id", displayId);
+            ev.put("active", active);
+            sink.onControlEvent(ev);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
      * Live per-display dark/light mode sync (`set_display_night_mode`, `X0.H3.f1622k` parity):
      * Calls `VirtualDevice.setDisplayUiMode(displayId, UI_MODE_NIGHT_YES / UI_MODE_NIGHT_NO)` on Android 16+ VDM displays.
      */
@@ -1791,8 +1885,12 @@ public final class DisplaySessionManager {
         }, targetUptime);
     }
 
+    private void moveTaskToDisplayIfExists(int taskId, int targetDisplayId) {
+        moveTaskToDisplayIfExists(taskId, null, targetDisplayId);
+    }
+
     private void moveTaskToDisplayIfExists(int taskId, Object taskTokenOpt, int targetDisplayId) {
-        if (taskId <= 0 || targetDisplayId <= 0) {
+        if (taskId <= 0 || targetDisplayId < 0) {
             return;
         }
         // Reset any freeform windowing mode / bounds left by Samsung One UI Display 0 escape before/while reparenting
@@ -1854,6 +1952,7 @@ public final class DisplaySessionManager {
         final boolean isVisible;
         final ComponentName topActivity;
         final String topPackage;
+        final String basePackage;
         final boolean isSecondaryHome;
         final Object token;
 
@@ -1865,6 +1964,7 @@ public final class DisplaySessionManager {
                 boolean isVisible,
                 ComponentName topActivity,
                 String topPackage,
+                String basePackage,
                 boolean isSecondaryHome,
                 Object token) {
             this.displayId = displayId;
@@ -1874,24 +1974,13 @@ public final class DisplaySessionManager {
             this.isVisible = isVisible;
             this.topActivity = topActivity;
             this.topPackage = topPackage != null ? topPackage : "";
+            this.basePackage = basePackage != null ? basePackage : "";
             this.isSecondaryHome = isSecondaryHome;
             this.token = token;
         }
     }
 
-    private boolean pollFusionDisplayTasks() {
-        EventSink sink = this.eventSink;
-        if (sink == null) return false;
-        boolean hasVirtual = false;
-        for (ActiveStream s : activeStreams.values()) {
-            if (s.isVirtual && s.displayId > 0) {
-                hasVirtual = true;
-                break;
-            }
-        }
-        if (!hasVirtual) return false;
-
-        Map<Integer, TaskSnapshot> topByDisplay = new HashMap<>();
+    private List<ScannedTaskInfo> scanRecentTasksInProcess(Map<Integer, TaskSnapshot> topByDisplayOut) {
         List<ScannedTaskInfo> allTasks = new ArrayList<>();
         try {
             Class<?> atmCls = Class.forName("android.app.ActivityTaskManager");
@@ -1901,6 +1990,7 @@ public final class DisplaySessionManager {
                 Field dispField = null;
                 Field taskIdField = null;
                 Field topActField = null;
+                Field baseActField = null;
                 Field numActField = null;
                 Field actTypeField = null;
                 Field visibleField = null;
@@ -1914,6 +2004,7 @@ public final class DisplaySessionManager {
                         dispField = findField(tc, "displayId");
                         taskIdField = findField(tc, "taskId");
                         topActField = findField(tc, "topActivity");
+                        baseActField = findField(tc, "baseActivity");
                         numActField = findField(tc, "numActivities");
                         actTypeField = findField(tc, "topActivityType");
                         visibleField = findField(tc, "isVisible");
@@ -1943,21 +2034,96 @@ public final class DisplaySessionManager {
                             clsName = topCn.getClassName();
                         }
                     }
+                    String basePkg = "";
+                    if (baseActField != null) {
+                        Object bcn = baseActField.get(task);
+                        if (bcn instanceof ComponentName) {
+                            basePkg = ((ComponentName) bcn).getPackageName();
+                        }
+                    }
                     int numAct = (numActField != null) ? numActField.getInt(task) : (topCn != null ? 1 : 0);
                     Object tok = (tokenField != null) ? tokenField.get(task) : null;
                     boolean isSecondaryHome = (actType == 2 || actType == 3)
                             || (ShellAttributionContext.HELPER_PACKAGE.equals(pkg)
                                     && clsName.endsWith("FusionSecondaryHomeActivity"));
                     allTasks.add(new ScannedTaskInfo(
-                            dId, tId, taskUserId, numAct, vis, topCn, pkg, isSecondaryHome, tok));
+                            dId, tId, taskUserId, numAct, vis, topCn, pkg, basePkg, isSecondaryHome, tok));
 
-                    if (dId > 0 && vis && !topByDisplay.containsKey(dId)) {
+                    if (topByDisplayOut != null && dId > 0 && vis && !topByDisplayOut.containsKey(dId)) {
                         String state = isSecondaryHome ? "home" : (pkg.isEmpty() ? "empty" : "app");
-                        topByDisplay.put(dId, new TaskSnapshot(state, pkg, tId, isSecondaryHome ? 0 : taskUserId));
+                        topByDisplayOut.put(dId, new TaskSnapshot(state, pkg, tId, isSecondaryHome ? 0 : taskUserId));
                     }
                 }
             }
         } catch (Throwable ignored) {
+            return null;
+        }
+        return allTasks;
+    }
+
+    private ScannedTaskInfo findStreamTaskForMigration(ActiveStream s, int preferredSourceDisplayId) {
+        if (s == null) {
+            return null;
+        }
+        List<ScannedTaskInfo> tasks = scanRecentTasksInProcess(null);
+        if (tasks == null || tasks.isEmpty()) {
+            return null;
+        }
+        ScannedTaskInfo byIdAnyDisplay = null;
+        ScannedTaskInfo byPkgPreferred = null;
+        ScannedTaskInfo byPkgAnyDisplay = null;
+        ScannedTaskInfo topVisibleOnVirtual = null;
+        for (ScannedTaskInfo candidate : tasks) {
+            if (candidate == null || candidate.isSecondaryHome || candidate.numActivities <= 0) {
+                continue;
+            }
+            if (s.lastKnownTaskId > 0 && candidate.taskId == s.lastKnownTaskId) {
+                if (candidate.displayId == preferredSourceDisplayId) {
+                    return candidate;
+                }
+                if (byIdAnyDisplay == null) {
+                    byIdAnyDisplay = candidate;
+                }
+            }
+            boolean pkgMatches = s.packageName != null
+                    && !s.packageName.isEmpty()
+                    && candidate.userId == s.userId
+                    && (s.packageName.equals(candidate.topPackage) || s.packageName.equals(candidate.basePackage));
+            if (pkgMatches) {
+                if (candidate.displayId == preferredSourceDisplayId && byPkgPreferred == null) {
+                    byPkgPreferred = candidate;
+                } else if (byPkgAnyDisplay == null) {
+                    byPkgAnyDisplay = candidate;
+                }
+            }
+            if (preferredSourceDisplayId > 0
+                    && candidate.displayId == preferredSourceDisplayId
+                    && candidate.isVisible
+                    && topVisibleOnVirtual == null) {
+                topVisibleOnVirtual = candidate;
+            }
+        }
+        if (byPkgPreferred != null) return byPkgPreferred;
+        if (topVisibleOnVirtual != null) return topVisibleOnVirtual;
+        if (byIdAnyDisplay != null) return byIdAnyDisplay;
+        return byPkgAnyDisplay;
+    }
+
+    private boolean pollFusionDisplayTasks() {
+        EventSink sink = this.eventSink;
+        if (sink == null) return false;
+        boolean hasVirtual = false;
+        for (ActiveStream s : activeStreams.values()) {
+            if (s.isVirtual && s.displayId > 0) {
+                hasVirtual = true;
+                break;
+            }
+        }
+        if (!hasVirtual) return false;
+
+        Map<Integer, TaskSnapshot> topByDisplay = new HashMap<>();
+        List<ScannedTaskInfo> allTasks = scanRecentTasksInProcess(topByDisplay);
+        if (allTasks == null) {
             return false;
         }
 
@@ -1965,6 +2131,10 @@ public final class DisplaySessionManager {
         boolean anyChanged = false;
         for (ActiveStream s : activeStreams.values()) {
             if (!s.isVirtual || s.displayId <= 0 || !s.running.get()) continue;
+            if (s.handedOffToPhysicalDisplay) {
+                s.emptyCandidateSinceUptimeMs = 0L;
+                continue;
+            }
             TaskSnapshot snap = topByDisplay.get(s.displayId);
             long ageMs = now - s.createdAtUptimeMs;
 
@@ -2725,6 +2895,7 @@ public final class DisplaySessionManager {
         Boolean lastSecureCovered = null;
 
         // Task-escape pinning & debounced exit detection state
+        volatile boolean handedOffToPhysicalDisplay = false;
         volatile int lastKnownTaskId = -1;
         volatile long lastAppVisibleUptimeMs = 0L;
         volatile long lastResizeUptimeMs = 0L;
@@ -3420,6 +3591,16 @@ public final class DisplaySessionManager {
                 insetHandler.post(() -> attemptApplyInsetWithRetry(gen, topPx, 0));
             } else {
                 attemptApplyInsetWithRetry(gen, topPx, MAX_INSET_RETRIES);
+            }
+        }
+
+        void suspendForwardedTopInsetForPhysicalHandoff() {
+            insetRequestGeneration.incrementAndGet();
+            pendingInsetRetry = false;
+            if (insetHandler != null) {
+                insetHandler.post(this::clearInsetSourceOnHandler);
+            } else {
+                clearInsetSourceOnHandler();
             }
         }
 

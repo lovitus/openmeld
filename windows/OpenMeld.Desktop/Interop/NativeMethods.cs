@@ -85,6 +85,9 @@ public static class NativeMethods
     private static extern IntPtr meld_pair_wireless_adb(IntPtr handle, byte[] hostPort, byte[] code);
 
     [DllImport(FfiDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr meld_connect_wireless_adb(IntPtr handle, byte[] hostPort);
+
+    [DllImport(FfiDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr meld_enforce_safe_min_volume(IntPtr handle, byte[] serial);
 
     [DllImport(FfiDll, CallingConvention = CallingConvention.Cdecl)]
@@ -220,6 +223,7 @@ public static class NativeMethods
 
     public static string ListAdbDevicesJson(IntPtr h) => ConsumeRustString(meld_list_adb_devices_json(h));
     public static string PairWirelessAdb(IntPtr h, string hp, string code) => ConsumeRustString(meld_pair_wireless_adb(h, Utf8Z(hp), Utf8Z(code)));
+    public static string ConnectWirelessAdb(IntPtr h, string hp) => ConsumeRustString(meld_connect_wireless_adb(h, Utf8Z(hp)));
     public static string EnforceSafeMinVolume(IntPtr h, string serial) => ConsumeRustString(meld_enforce_safe_min_volume(h, Utf8Z(serial)));
     public static string ConnectUsbDevice(IntPtr h, string serial, string dex, string apk) => ConsumeRustString(meld_connect_usb_device(h, Utf8Z(serial), Utf8Z(dex), Utf8Z(apk)));
     public static string ConnectTcpEndpoint(IntPtr h, string label, string hp) => ConsumeRustString(meld_connect_tcp_endpoint(h, Utf8Z(label), Utf8Z(hp)));
@@ -414,10 +418,20 @@ public static class NativeMethods
 
     // ==================== Win32 Window Sizing, Monitors, Desktop Shell & Clipboard ====================
     public const int WM_GETMINMAXINFO = 0x0024;
+    public const int WM_NCHITTEST = 0x0084;
     public const int WM_SIZING = 0x0214;
     public const int WM_ENTERSIZEMOVE = 0x0231;
     public const int WM_EXITSIZEMOVE = 0x0232;
     public const int WM_CLIPBOARDUPDATE = 0x031D;
+
+    public const int HTLEFT = 10;
+    public const int HTRIGHT = 11;
+    public const int HTTOP = 12;
+    public const int HTTOPLEFT = 13;
+    public const int HTTOPRIGHT = 14;
+    public const int HTBOTTOM = 15;
+    public const int HTBOTTOMLEFT = 16;
+    public const int HTBOTTOMRIGHT = 17;
 
     public const int WMSZ_LEFT = 1;
     public const int WMSZ_RIGHT = 2;

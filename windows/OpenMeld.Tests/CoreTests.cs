@@ -1050,4 +1050,20 @@ public class CoreTests
         Assert.NotNull(infoVer);
         Assert.StartsWith("0.6.3", infoVer, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void NormalizeWirelessAdbEndpoint_TrimsPrefixesAndAppendsDefaultPort5555()
+    {
+        Assert.Equal("192.168.234.135:5555", MeldClientController.NormalizeWirelessAdbEndpoint("192.168.234.135"));
+        Assert.Equal("192.168.234.135:5555", MeldClientController.NormalizeWirelessAdbEndpoint("  192.168.234.135:5555  "));
+        Assert.Equal("192.168.234.135:41923", MeldClientController.NormalizeWirelessAdbEndpoint("192.168.234.135:41923"));
+        Assert.Equal("192.168.234.135:5555", MeldClientController.NormalizeWirelessAdbEndpoint("adb connect 192.168.234.135"));
+        Assert.Equal("192.168.234.135:5555", MeldClientController.NormalizeWirelessAdbEndpoint("ADB CONNECT   192.168.234.135:5555"));
+        Assert.Equal("10.0.0.88:5555", MeldClientController.NormalizeWirelessAdbEndpoint("adb.exe connect 10.0.0.88"));
+        Assert.Equal("192.168.234.135:5555", MeldClientController.NormalizeWirelessAdbEndpoint("192.168.234.135:"));
+        Assert.Equal("[fd00::1]:5555", MeldClientController.NormalizeWirelessAdbEndpoint("[fd00::1]"));
+        Assert.Equal("[fd00::1]:5555", MeldClientController.NormalizeWirelessAdbEndpoint("[fd00::1]:5555"));
+        Assert.Equal("", MeldClientController.NormalizeWirelessAdbEndpoint(""));
+        Assert.Equal("", MeldClientController.NormalizeWirelessAdbEndpoint("   "));
+    }
 }

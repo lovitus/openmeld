@@ -44,6 +44,7 @@ public sealed class ConnectedDeviceInfo
     public bool SupportsTelephony { get; set; } = true;
     public bool SupportsPstnCallAudio { get; set; } = true;
     public string TransportType { get; set; } = "usb";
+    public bool IsDirectTcpP2p { get; set; }
 }
 
 public sealed class DeviceClipboardSnapshot
@@ -137,6 +138,7 @@ public sealed class MeldClientController : IDisposable
     public event Action<string, string, long, long, bool>? FileTransferProgressChanged;
     public event Action<string, string, string, ImageSource?, Window?, int>? OpenFusionAppRequested;
     public event Action<string, int, bool, bool>? KeyguardStateChanged;
+    public event Action<string, int, bool>? PhysicalHandoffStateChanged;
 
     public string PayloadDir => Path.Combine(AppContext.BaseDirectory, "Payload");
     public string DexPath => Path.Combine(PayloadDir, "openmeld-server.dex");
@@ -288,12 +290,23 @@ public sealed class MeldClientController : IDisposable
             }
 
             _connectedDevices.TryGetValue(serial, out var devInfo);
-            bool useWifiP2p = string.Equals(devInfo?.TransportType, "wifi", StringComparison.OrdinalIgnoreCase)
-                && serial.Contains(':');
+            bool useDirectTcpP2p = devInfo?.IsDirectTcpP2p == true && serial.Contains(':');
+            bool isWirelessAdb = !useDirectTcpP2p && serial.Contains(':');
 
-            Log($"检测到设备会话已断开，正在后台自动重连 ({serial}, {(useWifiP2p ? "Wi-Fi/P2P" : "USB/ADB")})...");
+            Log($"检测到设备会话已断开，正在后台自动重连 ({serial}, {(useDirectTcpP2p ? "Wi-Fi/P2P" : (isWirelessAdb ? "WADB" : "USB/ADB"))})...");
             JsonNode? res = await Task.Run(() =>
-                useWifiP2p ? ConnectWirelessOrP2p(serial, serial) : ConnectUsb(serial)).ConfigureAwait(false);
+            {
+                if (useDirectTcpP2p) return ConnectWirelessOrP2p(serial, serial);
+                if (isWirelessAdb)
+                {
+                    IntPtr liveEng = Volatile.Read(ref _engine);
+                    if (liveEng != IntPtr.Zero)
+                    {
+                        try { _ = NativeMethods.ConnectWirelessAdb(liveEng, serial); } catch { }
+                    }
+                }
+                return ConnectUsb(serial);
+            }).ConfigureAwait(false);
 
             bool ok = res?["ok"]?.GetValue<bool>() == true;
             long doneTick = Environment.TickCount64;
@@ -577,6 +590,128 @@ public sealed class MeldClientController : IDisposable
     public Task<JsonNode?> ConnectWirelessOrP2pAsync(string label, string hostPort) => Task.Run(() => ConnectWirelessOrP2p(label, hostPort));
     public Task<JsonNode?> PairWirelessAdbAsync(string hostPort, string code) => Task.Run(() => PairWirelessAdb(hostPort, code));
 
+    public static string NormalizeWirelessAdbEndpoint(string rawInput)
+    {
+        if (string.IsNullOrWhiteSpace(rawInput)) return "";
+        string s = rawInput.Trim().Trim('"', '\'').Trim();
+        if (s.StartsWith("adb.exe ", StringComparison.OrdinalIgnoreCase))
+        {
+            s = s[8..].TrimStart();
+        }
+        else if (s.StartsWith("adb ", StringComparison.OrdinalIgnoreCase))
+        {
+            s = s[4..].TrimStart();
+        }
+        if (s.StartsWith("connect ", StringComparison.OrdinalIgnoreCase))
+        {
+            s = s[8..].Trim();
+        }
+        if (string.IsNullOrEmpty(s)) return "";
+
+        if (s.StartsWith('['))
+        {
+            int closeBracket = s.IndexOf(']');
+            if (closeBracket > 0)
+            {
+                if (closeBracket == s.Length - 1) return s + ":5555";
+                if (s[closeBracket + 1] == ':')
+                {
+                    return closeBracket + 2 < s.Length ? s : s + "5555";
+                }
+            }
+            return s;
+        }
+
+        int colonIdx = s.LastIndexOf(':');
+        if (colonIdx < 0)
+        {
+            return s + ":5555";
+        }
+        if (colonIdx == s.Length - 1)
+        {
+            return s + "5555";
+        }
+        return s;
+    }
+
+    private static bool IsAdbConnectOutputFailure(string stdout)
+    {
+        if (string.IsNullOrWhiteSpace(stdout)) return false;
+        return stdout.Contains("cannot connect", StringComparison.OrdinalIgnoreCase)
+            || stdout.Contains("failed", StringComparison.OrdinalIgnoreCase)
+            || stdout.Contains("refused", StringComparison.OrdinalIgnoreCase)
+            || stdout.Contains("timed out", StringComparison.OrdinalIgnoreCase)
+            || stdout.Contains("unable to connect", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public async Task<(bool Ok, string Endpoint, string Message)> ConnectWirelessAdbAndBootstrapAsync(string rawHostPort)
+    {
+        string hp = NormalizeWirelessAdbEndpoint(rawHostPort);
+        if (string.IsNullOrEmpty(hp) || !IsPlausibleDeviceSerial(hp))
+        {
+            return (false, hp, "请输入有效的设备 IP 或 IP:端口（例如 192.168.234.135:5555）");
+        }
+
+        IntPtr eng = Volatile.Read(ref _engine);
+        if (eng == IntPtr.Zero)
+        {
+            return (false, hp, "核心引擎尚未就绪，请稍后重试");
+        }
+
+        JsonNode? adbNode;
+        try
+        {
+            adbNode = await Task.Run(() =>
+            {
+                IntPtr liveEng = Volatile.Read(ref _engine);
+                if (liveEng == IntPtr.Zero) return null;
+                return JsonNode.Parse(NativeMethods.ConnectWirelessAdb(liveEng, hp));
+            }).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            return (false, hp, $"无线 ADB 调用异常：{ex.Message}");
+        }
+
+        bool adbOk = adbNode?["ok"]?.GetValue<bool>() == true;
+        string stdout = (adbNode?["data"]?.GetValue<string>() ?? "").Trim();
+        string adbErr = (adbNode?["error"]?.GetValue<string>() ?? "").Trim();
+        string summary = !string.IsNullOrEmpty(stdout) ? stdout : adbErr;
+
+        if (!adbOk || IsAdbConnectOutputFailure(stdout))
+        {
+            Log($"无线 ADB 连接失败 ({hp}): {summary}");
+            if (summary.Contains("unauthorized", StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, hp, $"设备等待授权 ({hp})：请在手机/平板屏幕上勾选「始终允许」并点击允许调试");
+            }
+            string detail = string.IsNullOrEmpty(summary)
+                ? "请确认设备已开启无线调试或 5555 端口且与电脑在同一网络"
+                : summary;
+            return (false, hp, $"无线 ADB 连接失败 ({hp})：{detail}");
+        }
+
+        ResetReconnectCooldown(hp);
+        _ = await ListAdbDevicesAsync().ConfigureAwait(false);
+        JsonNode? bootNode = await ConnectUsbAsync(hp).ConfigureAwait(false);
+        _ = await ListAdbDevicesAsync().ConfigureAwait(false);
+
+        if (bootNode?["ok"]?.GetValue<bool>() == true)
+        {
+            return (true, hp, $"已连接无线 ADB 设备 {hp}");
+        }
+
+        string bootErr = (bootNode?["error"]?.GetValue<string>() ?? "").Trim();
+        string combinedErr = !string.IsNullOrEmpty(bootErr) ? bootErr : summary;
+        if (combinedErr.Contains("unauthorized", StringComparison.OrdinalIgnoreCase)
+            || stdout.Contains("unauthorized", StringComparison.OrdinalIgnoreCase))
+        {
+            return (false, hp, $"设备未授权 ({hp})：请在手机/平板弹窗中勾选「始终允许」并点击「允许」后再次点击连接");
+        }
+
+        return (false, hp, $"ADB 已连通 ({hp})，但服务握手失败：{(string.IsNullOrEmpty(combinedErr) ? "未知错误" : combinedErr)}");
+    }
+
     public JsonNode? ConnectUsb(string serial)
     {
         IntPtr eng = Volatile.Read(ref _engine);
@@ -586,10 +721,14 @@ public sealed class MeldClientController : IDisposable
         var node = JsonNode.Parse(json);
         if (node?["ok"]?.GetValue<bool>() == true)
         {
+            bool isWirelessAdb = serial.Contains(':');
             var info = _connectedDevices.GetOrAdd(serial, s => new ConnectedDeviceInfo { Serial = s, Model = s });
-            info.TransportType = "usb";
+            info.TransportType = isWirelessAdb ? "wifi" : "usb";
+            info.IsDirectTcpP2p = false;
             ConnectedDevicesChanged?.Invoke();
-            Log($"已通过 USB 高速通道连接设备: {serial}");
+            Log(isWirelessAdb
+                ? $"已通过无线 ADB (WADB) 连接设备: {serial}"
+                : $"已通过 USB 高速通道连接设备: {serial}");
             _ = MountDeviceInExplorerAsync(serial, MeldPreferences.Instance.GetDeviceDisplayName(serial, info.Model));
         }
         else
@@ -610,6 +749,7 @@ public sealed class MeldClientController : IDisposable
         {
             var info = _connectedDevices.GetOrAdd(label, s => new ConnectedDeviceInfo { Serial = s, Model = s });
             info.TransportType = "wifi";
+            info.IsDirectTcpP2p = true;
             ConnectedDevicesChanged?.Invoke();
             Log($"已通过无线/P2P 加密直连: {label} ({hostPort})");
             _ = MountDeviceInExplorerAsync(label, MeldPreferences.Instance.GetDeviceDisplayName(label, info.Model));
@@ -1722,6 +1862,12 @@ public sealed class MeldClientController : IDisposable
                 bool locked = node["locked"]?.GetValue<bool>() ?? false;
                 bool bouncerSecure = node["bouncer_secure"]?.GetValue<bool>() ?? false;
                 KeyguardStateChanged?.Invoke(serial, dispId, locked, bouncerSecure);
+            }
+            else if (type == "physical_handoff_state_changed")
+            {
+                int dispId = node["display_id"]?.GetValue<int>() ?? -1;
+                bool active = node["active"]?.GetValue<bool>() ?? false;
+                PhysicalHandoffStateChanged?.Invoke(serial, dispId, active);
             }
             else if (type == "mcp_activity_step")
             {

@@ -107,10 +107,12 @@ public sealed class AndroidStreamWindow : Window
     private bool _wasdTouchDown;
     private readonly Dictionary<Key, byte> _activeTapKeySlots = new();
 
-    // IME caret, keyguard & bridge state
+    // IME caret, keyguard, physical handoff & bridge state
     private const string LockscreenBouncerSecureCaption = "已唤起锁屏密码盘（系统防截屏）· 请直接键盘输入密码并按回车";
     private const string LockscreenBouncerReadyHud = "密码盘已就绪：请直接用键盘输入锁屏密码并按回车";
     private const string PhoneScreenUnlockedHud = "手机主屏已解锁";
+    private const string FusionSecureWindowCaption = "隐私保护界面 (FLAG_SECURE) · 可在顶部菜单切换至物理屏幕";
+    private const string PhysicalHandoffActiveCaption = "已切换至设备物理屏幕操作 · 完成后可在顶部菜单接回此窗口";
 
     private float _caretX;
     private float _caretY;
@@ -120,6 +122,7 @@ public sealed class AndroidStreamWindow : Window
     private bool _deviceKeyguardLocked;
     private bool _deviceKeyguardBouncerSecure;
     private bool _lastHostReportedSecure;
+    private bool _handedOffToPhysicalDisplay;
     private bool _isLocalImeComposing;
     private DateTime _lastLocalImeActivityUtc = DateTime.MinValue;
 
@@ -209,7 +212,7 @@ public sealed class AndroidStreamWindow : Window
             CaptionHeight = isMeldVirtualApp ? FusionHeaderHeightDip : PhoneHeaderHeightDip,
             CornerRadius = new CornerRadius(10),
             GlassFrameThickness = new Thickness(1),
-            ResizeBorderThickness = new Thickness(6),
+            ResizeBorderThickness = new Thickness(8),
             UseAeroCaptionButtons = false
         });
 
@@ -338,28 +341,6 @@ public sealed class AndroidStreamWindow : Window
             Foreground = FluentTheme.TextSecondaryBrush,
             VerticalAlignment = VerticalAlignment.Center
         };
-        var resPillBtn = new Button
-        {
-            Style = FluentTheme.TryGetStyle("FluentCapsuleButton"),
-            Height = 22,
-            Padding = new Thickness(6, 1, 6, 1),
-            Background = new SolidColorBrush(Color.FromArgb(20, 255, 255, 255)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(28, 255, 255, 255)),
-            Content = _resBadgeText,
-            ToolTip = "当前高清视频流分辨率（点击立即刷新关键帧）",
-            Focusable = false,
-            Margin = new Thickness(0, 0, 4, 0)
-        };
-        WindowChrome.SetIsHitTestVisibleInChrome(resPillBtn, true);
-        resPillBtn.Click += (_, _) =>
-        {
-            if (_displayId >= 0)
-            {
-                MeldClientController.Instance.SendControl(_serial, new { type = "request_sync_frame", display_id = _displayId });
-            }
-            _streamHost?.FocusNativeSurface();
-        };
-        rightHeaderStack.Children.Add(resPillBtn);
 
         if (_isMeldVirtualApp)
         {
@@ -698,6 +679,7 @@ public sealed class AndroidStreamWindow : Window
         MeldPreferences.Instance.CompatibilityChanged += OnGlobalCompatibilityPreferenceChanged;
         MeldClientController.Instance.ControlMessageReceived += OnControlEvent;
         MeldClientController.Instance.KeyguardStateChanged += OnKeyguardStateChanged;
+        MeldClientController.Instance.PhysicalHandoffStateChanged += OnPhysicalHandoffStateChanged;
         MeldClientController.Instance.FileTransferProgressChanged += OnFileTransferProgress;
         if (_displayId >= 0)
         {
@@ -1182,6 +1164,9 @@ public sealed class AndroidStreamWindow : Window
     {
         if (string.IsNullOrEmpty(targetPkg)) return;
         _appConfirmedOnVirtualDisplay = false;
+        _handedOffToPhysicalDisplay = false;
+        _lastHostReportedSecure = false;
+        RefreshEffectiveSecureOverlay();
         _sessionDisconnectedNeedsReopen = false;
         _compatIssueBanner.Visibility = Visibility.Collapsed;
         if (_displayId > 0)
@@ -1241,6 +1226,22 @@ public sealed class AndroidStreamWindow : Window
     private void OpenMoreOptionsFlyout(FrameworkElement anchor)
     {
         var menu = new ContextMenu();
+
+        var mResRefresh = new MenuItem
+        {
+            Header = $"当前分辨率：{_resBadgeText.Text}（点击刷新画面）"
+        };
+        mResRefresh.Click += (_, _) =>
+        {
+            if (_displayId >= 0)
+            {
+                MeldClientController.Instance.SendControl(_serial, new { type = "request_sync_frame", display_id = _displayId });
+                ShowSurfaceHud("已请求刷新高清关键帧");
+            }
+            _streamHost?.FocusNativeSurface();
+        };
+        menu.Items.Add(mResRefresh);
+        menu.Items.Add(new Separator());
 
         if (_isMeldVirtualApp)
         {
@@ -1353,6 +1354,14 @@ public sealed class AndroidStreamWindow : Window
             var mAppSwitcher = new MenuItem { Header = "切换或新开应用 (App Switcher)..." };
             mAppSwitcher.Click += (_, _) => OpenInWindowAppSwitcher(defaultOpenNewWindow: false);
             menu.Items.Add(mAppSwitcher);
+
+            var mPhysicalHandoff = new MenuItem
+            {
+                Header = _handedOffToPhysicalDisplay ? "从物理屏幕接回此窗口" : "切换至物理屏幕操作",
+                IsEnabled = _displayId > 0
+            };
+            mPhysicalHandoff.Click += (_, _) => TogglePhysicalDisplayHandoff();
+            menu.Items.Add(mPhysicalHandoff);
 
             // Game Controls Keymapper Submenu
             var gameSub = new MenuItem
@@ -2328,7 +2337,75 @@ public sealed class AndroidStreamWindow : Window
 
     private IntPtr TopWindowWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg == NativeMethods.WM_ENTERSIZEMOVE)
+        if (msg == NativeMethods.WM_NCHITTEST && !_isFullScreen && WindowState == WindowState.Normal)
+        {
+            if (NativeMethods.GetWindowRect(hwnd, out var winRc) && winRc.Width > 40 && winRc.Height > 40)
+            {
+                long lp = lParam.ToInt64();
+                int ptX = (short)(lp & 0xFFFF);
+                int ptY = (short)((lp >> 16) & 0xFFFF);
+
+                if (ptX >= winRc.Left && ptX < winRc.Right && ptY >= winRc.Top && ptY < winRc.Bottom)
+                {
+                    var dpi = VisualTreeHelper.GetDpi(this);
+                    double scale = dpi.DpiScaleX > 0.1 ? dpi.DpiScaleX : 1.0;
+
+                    int brCornerPx = Math.Max(16, (int)Math.Round(18.0 * scale));
+                    int blCornerPx = Math.Max(12, (int)Math.Round(14.0 * scale));
+                    int edgePx = Math.Max(6, (int)Math.Round(7.0 * scale));
+                    int topPx = Math.Max(4, (int)Math.Round(5.0 * scale));
+                    int topCornerPx = Math.Max(12, (int)Math.Round(14.0 * scale));
+
+                    int relLeft = ptX - winRc.Left;
+                    int relRight = winRc.Right - ptX;
+                    int relTop = ptY - winRc.Top;
+                    int relBottom = winRc.Bottom - ptY;
+
+                    int ht = 0;
+                    if (relBottom <= brCornerPx && relRight <= brCornerPx)
+                    {
+                        ht = NativeMethods.HTBOTTOMRIGHT;
+                    }
+                    else if (relBottom <= blCornerPx && relLeft <= blCornerPx)
+                    {
+                        ht = NativeMethods.HTBOTTOMLEFT;
+                    }
+                    else if (relTop <= topPx)
+                    {
+                        if (relLeft <= topCornerPx) ht = NativeMethods.HTTOPLEFT;
+                        else if (relRight <= topCornerPx) ht = NativeMethods.HTTOPRIGHT;
+                        else ht = NativeMethods.HTTOP;
+                    }
+                    else if (relTop <= topCornerPx && relLeft <= edgePx)
+                    {
+                        ht = NativeMethods.HTTOPLEFT;
+                    }
+                    else if (relTop <= topCornerPx && relRight <= edgePx)
+                    {
+                        ht = NativeMethods.HTTOPRIGHT;
+                    }
+                    else if (relLeft <= edgePx)
+                    {
+                        ht = NativeMethods.HTLEFT;
+                    }
+                    else if (relRight <= edgePx)
+                    {
+                        ht = NativeMethods.HTRIGHT;
+                    }
+                    else if (relBottom <= edgePx)
+                    {
+                        ht = NativeMethods.HTBOTTOM;
+                    }
+
+                    if (ht != 0)
+                    {
+                        handled = true;
+                        return new IntPtr(ht);
+                    }
+                }
+            }
+        }
+        else if (msg == NativeMethods.WM_ENTERSIZEMOVE)
         {
             _smoothResizeAnimTimer.Stop();
             _userInteractiveResizing = true;
@@ -2524,9 +2601,15 @@ public sealed class AndroidStreamWindow : Window
                     CaptionHeight = _isMeldVirtualApp ? FusionHeaderHeightDip : PhoneHeaderHeightDip,
                     CornerRadius = new CornerRadius(10),
                     GlassFrameThickness = new Thickness(1),
-                    ResizeBorderThickness = new Thickness(6),
+                    ResizeBorderThickness = new Thickness(8),
                     UseAeroCaptionButtons = false
                 });
+                IntPtr topHwnd = new WindowInteropHelper(this).Handle;
+                if (topHwnd != IntPtr.Zero && HwndSource.FromHwnd(topHwnd) is HwndSource hs)
+                {
+                    hs.RemoveHook(TopWindowWndProc);
+                    hs.AddHook(TopWindowWndProc);
+                }
                 _headerBar.Visibility = Visibility.Visible;
                 if (!_isMeldVirtualApp) RebuildPhoneScreenLayout();
                 Left = _preFullScreenBounds.Left;
@@ -2852,6 +2935,9 @@ public sealed class AndroidStreamWindow : Window
     private void RelaunchCurrentFusionApp()
     {
         if (!_isMeldVirtualApp || string.IsNullOrEmpty(_packageName)) return;
+        _handedOffToPhysicalDisplay = false;
+        _lastHostReportedSecure = false;
+        RefreshEffectiveSecureOverlay();
         _launchRecovery.ResetSession();
         _stageOverlay?.HideRelaunchVeil();
         if (_displayId > 0 && !_sessionDisconnectedNeedsReopen)
@@ -3002,20 +3088,22 @@ public sealed class AndroidStreamWindow : Window
             }
             Dispatcher.BeginInvoke(() =>
             {
+                _handedOffToPhysicalDisplay = false;
+                _lastHostReportedSecure = false;
                 if (!_isMeldVirtualApp)
                 {
                     _deviceKeyguardLocked = false;
                     _deviceKeyguardBouncerSecure = false;
-                    _lastHostReportedSecure = false;
                     _streamHost.SetPcKeyboardMode(IsEffectivePcKeyboardImeActive);
-                    RefreshEffectiveSecureOverlay();
                 }
+                RefreshEffectiveSecureOverlay();
                 _resBadgeText.Text = "重连中";
                 ResetFirstFrameAndArmWatchdog();
             });
         }
         else if (type == "display_task_changed" && _isMeldVirtualApp && !string.IsNullOrEmpty(_packageName))
         {
+            if (_handedOffToPhysicalDisplay) return;
             int id = node["display_id"]?.GetValue<int>() ?? -1;
             if (id != _displayId) return;
 
@@ -3236,9 +3324,91 @@ public sealed class AndroidStreamWindow : Window
         });
     }
 
+    private void TogglePhysicalDisplayHandoff()
+    {
+        if (!_isMeldVirtualApp || _displayId <= 0) return;
+        if (!_handedOffToPhysicalDisplay)
+        {
+            _handedOffToPhysicalDisplay = true;
+            RefreshEffectiveSecureOverlay();
+            MeldClientController.Instance.SendControl(_serial, new
+            {
+                type = "handoff_to_physical_display",
+                display_id = _displayId
+            });
+            ShowSurfaceHud("已切换至设备物理屏幕操作");
+        }
+        else
+        {
+            _handedOffToPhysicalDisplay = false;
+            _lastHostReportedSecure = false;
+            RefreshEffectiveSecureOverlay();
+            MeldClientController.Instance.SendControl(_serial, new
+            {
+                type = "reclaim_from_physical_display",
+                display_id = _displayId
+            });
+            MeldClientController.Instance.SendControl(_serial, new
+            {
+                type = "request_sync_frame",
+                display_id = _displayId
+            });
+            ShowSurfaceHud("已从物理屏幕接回此窗口");
+        }
+        _streamHost.FocusNativeSurface();
+    }
+
+    private void OnPhysicalHandoffStateChanged(string serial, int displayId, bool active)
+    {
+        if (!string.Equals(serial, _serial, StringComparison.Ordinal)) return;
+        if (!_isMeldVirtualApp || displayId <= 0 || displayId != _displayId) return;
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!_isMeldVirtualApp || displayId != _displayId) return;
+            bool wasHandedOff = _handedOffToPhysicalDisplay;
+            _handedOffToPhysicalDisplay = active;
+            if (!active && wasHandedOff)
+            {
+                _lastHostReportedSecure = false;
+                MeldClientController.Instance.SendControl(_serial, new { type = "request_sync_frame", display_id = _displayId });
+            }
+            RefreshEffectiveSecureOverlay();
+        });
+    }
+
     private void RefreshEffectiveSecureOverlay()
     {
-        if (!_isMeldVirtualApp && _displayId == 0 && _deviceKeyguardLocked)
+        if (_isMeldVirtualApp)
+        {
+            if (_handedOffToPhysicalDisplay)
+            {
+                StopLaunchWatchdog();
+                EnsureStageOverlay();
+                _stageOverlay?.HideLaunchingVeil();
+                _stageOverlay?.HideRelaunchVeil();
+                _stageOverlay?.SetSecureWindow(true, PhysicalHandoffActiveCaption);
+                SyncOverlayPosition();
+                return;
+            }
+
+            if (_lastHostReportedSecure)
+            {
+                EnsureStageOverlay();
+                _stageOverlay?.SetSecureWindow(true, FusionSecureWindowCaption);
+                SyncOverlayPosition();
+                return;
+            }
+
+            if (_stageOverlay != null)
+            {
+                _stageOverlay.SetSecureWindow(false);
+                SyncOverlayPosition();
+            }
+            return;
+        }
+
+        if (_displayId == 0 && _deviceKeyguardLocked)
         {
             if (_deviceKeyguardBouncerSecure)
             {
@@ -3378,6 +3548,7 @@ public sealed class AndroidStreamWindow : Window
         MeldPreferences.Instance.CompatibilityChanged -= OnGlobalCompatibilityPreferenceChanged;
         MeldClientController.Instance.ControlMessageReceived -= OnControlEvent;
         MeldClientController.Instance.KeyguardStateChanged -= OnKeyguardStateChanged;
+        MeldClientController.Instance.PhysicalHandoffStateChanged -= OnPhysicalHandoffStateChanged;
         MeldClientController.Instance.FileTransferProgressChanged -= OnFileTransferProgress;
 
         _isRecording = false;
