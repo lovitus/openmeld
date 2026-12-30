@@ -31,7 +31,7 @@ pub const REMOTE_APK_SHA256_PATH: &str = "/data/local/tmp/openmeld-helper.apk.sh
 pub const LEGACY_REMOTE_LOG_PATH: &str = "/data/local/tmp/openmeld-server.log";
 pub const LEGACY_REMOTE_ICON_CACHE_PATH: &str = "/data/local/tmp/OpenMeldLock/app_icons_96_v1.dat";
 pub const SERVER_MAIN_CLASS: &str = "org.openmeld.server.OpenMeldServer";
-pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.7.1";
+pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.7.2";
 /// Bulk `FileChunk` slice cap (`32 KiB`) so an in-flight chunk yields to `InputFast` in `< 0.5 ms`.
 pub const FILE_CHUNK_SLICE_BYTES: usize = 32 * 1024;
 
@@ -1088,18 +1088,18 @@ impl AdbBridge {
         Ok(())
     }
 
-    /// Ensures `openmeld-server.dex` and `openmeld-helper.apk` (`versionName == 0.7.1`) are up to date
+    /// Ensures `openmeld-server.dex` and `openmeld-helper.apk` (`versionName == 0.7.2`) are up to date
     /// across both primary `User 0` and any secondary Work Profiles (`uid > 0`), and that `@openmeld`
     /// abstract Unix socket is listening.
     ///
     /// Fast warm path (`< 50 ms`): performs a single combined 4-flag readiness probe
     /// (`DEX_OK SOCK_OK APK_OK PROFILE_APK_OK`) over `shell,v2,raw:`. When DEX SHA-256, User 0 APK
-    /// SHA-256 + `versionName=0.7.1` + `pm path --user 0`, all secondary user `pm path --user <uid>`, and
+    /// SHA-256 + `versionName=0.7.2` + `pm path --user 0`, all secondary user `pm path --user <uid>`, and
     /// `@openmeld` all match and `!force_restart`, returns immediately without re-pushing DEX or restarting
     /// `OpenMeldServer`. Whenever `openmeld-server.dex` changed (or `force_restart` is true), cleanly
     /// terminates the older server (`pkill -f` + `pkill -9 -f`) + any legacy `openmeld_ime_watchdog`
     /// processes, waits for the old `@openmeld` socket to vanish, pushes the updated DEX + `.sha256`,
-    /// installs/repairs the `0.7.1` helper APK on User 0 and all Work Profiles (`install-existing` with
+    /// installs/repairs the `0.7.2` helper APK on User 0 and all Work Profiles (`install-existing` with
     /// `--user <uid>` streaming fallback), and launches the updated DEX with `>/dev/null 2>&1` (`0` Android flash disk writes).
     pub async fn ensure_device_server_ready(
         &self,
@@ -1362,7 +1362,7 @@ impl AdbBridge {
         Ok(())
     }
 
-    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.7.1`)
+    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.7.2`)
     /// across User 0 and secondary Work Profiles entirely over native ADB TCP smart-sockets, starts the
     /// UID 2000 server if needed, and forwards a local TCP port to `localabstract:openmeld`.
     pub async fn bootstrap_device_server(
@@ -5036,7 +5036,7 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
 
     #[test]
     fn mandatory_volume_safety_and_helper_version_constants() {
-        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.7.1");
+        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.7.2");
         assert_eq!(FILE_CHUNK_SLICE_BYTES, 32 * 1024);
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 3 --set 1"));
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 0 --set 1"));
@@ -5050,7 +5050,7 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
     fn work_profile_readiness_probe_and_missing_uid_parser() {
         // 1) Readiness probe builder with local APK SHA-256 checks User 0 (`--user 0`) + secondary users (`uid > 0`)
         let probe_with_apk = build_device_readiness_probe_cmd("dex_sha_abc", Some("apk_sha_def"));
-        assert!(probe_with_apk.contains("versionName=0.7.1"));
+        assert!(probe_with_apk.contains("versionName=0.7.2"));
         assert!(probe_with_apk.contains("pm path --user 0 org.openmeld.helper"));
         assert!(
             probe_with_apk

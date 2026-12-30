@@ -184,7 +184,11 @@ public final class DisplaySessionManager {
      */
     public void pokeDisplayInteractiveOnInput(int displayId) {
         int safeId = Math.max(0, displayId);
-        keepAwakeController.pokeOnInputAsync(safeId, safeId == 0 && activeStreams.containsKey(0));
+        boolean mainOpen = (safeId == 0) && activeStreams.containsKey(0);
+        if (safeId == 0 && !mainOpen) {
+            return;
+        }
+        keepAwakeController.pokeOnInputAsync(safeId, mainOpen);
     }
 
     /**
@@ -1192,7 +1196,6 @@ public final class DisplaySessionManager {
         if (packageName == null || packageName.trim().isEmpty()) {
             throw new IllegalArgumentException("package_name must not be empty");
         }
-        ensureDeviceAwakeForInteractiveSession();
         int safeUserId = Math.max(0, userId);
         int[] geom = computeFusionGeometry(width, height, dpi, pinsDensity);
         int outW = geom[0], outH = geom[1], outDpi = geom[2];
@@ -1429,6 +1432,12 @@ public final class DisplaySessionManager {
                 String resolved = WireProtocol.execShellCapture(
                         "cmd package resolve-activity --user " + safeUserId
                                 + " --brief -c android.intent.category.LAUNCHER " + safePkg + " | tail -n 1");
+                if (!resolved.contains("/")) {
+                    resolved = WireProtocol.execShellCapture(
+                            "cmd package resolve-activity --user " + safeUserId
+                                    + " --brief -a android.intent.action.MAIN -c android.intent.category.INFO "
+                                    + safePkg + " | tail -n 1");
+                }
                 if (resolved.contains("/")) {
                     resolvedComponent = resolved.trim();
                 }
@@ -1440,7 +1449,8 @@ public final class DisplaySessionManager {
                             + " --display " + Math.max(0, displayId)
                             + " --ez android.intent.extra.auth_to_call_xspace true"
                             + " -n '" + resolvedComponent.replace("'", "") + "' >/dev/null 2>&1 &");
-        } else if (packageName != null && !packageName.isEmpty()) {
+        } else if (displayId <= 0 && packageName != null && !packageName.isEmpty()) {
+            // Never invoke `monkey` when displayId > 0 because `monkey` has no `--display` flag and targets Display 0!
             String safePkg = sanitizePackageToken(packageName);
             if (!safePkg.isEmpty()) {
                 WireProtocol.execShellCapture(
@@ -1887,6 +1897,7 @@ public final class DisplaySessionManager {
         final String normalizedMode = (closeMode != null) ? closeMode.trim() : "";
         final ActiveStream target = (displayId > 0) ? activeStreams.get(displayId) : null;
         boolean runMinimizePostGuard = false;
+        boolean allReorderedToBottom = false;
         ScannedTaskInfo prevTop0 = null;
         final Set<Integer> minimizedTaskIds = new LinkedHashSet<>();
         final Set<Integer> removedTaskIds = new LinkedHashSet<>();
@@ -1901,7 +1912,7 @@ public final class DisplaySessionManager {
             } else if ("minimize".equalsIgnoreCase(normalizedMode)) {
                 // Mode 2: Close Window & Minimize App / Preserve Live State Without Showing on Physical Display 0
                 // NEVER wake Display 0 (PowerManager)! Snapshot Display 0's top visible task BEFORE moving anything.
-                prevTop0 = findTopVisibleTaskOnDisplay0();
+                prevTop0 = keepAwakeController.isDisplayInteractive(0) ? findTopVisibleTaskOnDisplay0() : null;
                 target.clearForwardedTopInsetNow();
 
                 List<ScannedTaskInfo> allTasks = scanRecentTasksInProcess(null);
@@ -1931,9 +1942,12 @@ public final class DisplaySessionManager {
                 }
 
                 runMinimizePostGuard = true;
+                allReorderedToBottom = !tasksToMinimize.isEmpty();
                 for (ScannedTaskInfo task : tasksToMinimize) {
                     moveTaskToDisplayIfExists(task.taskId, task.token, 0);
-                    reorderTaskToBottomInProcess(task.taskId, task.token);
+                    if (!reorderTaskToBottomInProcess(task.taskId, task.token)) {
+                        allReorderedToBottom = false;
+                    }
                 }
             } else {
                 // Mode 3 (Default: "", "remove_task", "stop"): Stop/Remove Task Like Swiping Away in Android Recents
@@ -1983,19 +1997,30 @@ public final class DisplaySessionManager {
         }
 
         if (runMinimizePostGuard && !minimizedTaskIds.isEmpty()) {
-            ScannedTaskInfo topAfter = findTopVisibleTaskOnDisplay0();
-            if (topAfter != null && minimizedTaskIds.contains(topAfter.taskId)) {
-                boolean restoredPrev = false;
-                if (prevTop0 != null
-                        && !prevTop0.isSecondaryHome
-                        && prevTop0.taskId > 0
-                        && !minimizedTaskIds.contains(prevTop0.taskId)) {
-                    moveTaskToFrontInProcess(prevTop0.taskId, prevTop0.token, 0, true);
-                    ScannedTaskInfo verifyTop = findTopVisibleTaskOnDisplay0();
-                    restoredPrev = (verifyTop == null || !minimizedTaskIds.contains(verifyTop.taskId));
-                }
-                if (!restoredPrev) {
+            boolean display0Interactive = keepAwakeController.isDisplayInteractive(0);
+            if (!display0Interactive) {
+                // When physical Display 0 is OFF/asleep, all Display 0 tasks report `isVisible == false` and
+                // `getTasks()` sorts by `lastActiveTime` rather than z-order. Only fall back to starting Home
+                // quietly if `WindowContainerTransaction.reorder(token, false)` failed to sink the task; never
+                // call `moveTaskToFrontInProcess` on an arbitrary `prevTop0` that might carry `turnScreenOn`.
+                if (!allReorderedToBottom) {
                     startHomeOnDisplay0Quietly();
+                }
+            } else {
+                ScannedTaskInfo topAfter = findTopVisibleTaskOnDisplay0();
+                if (topAfter != null && minimizedTaskIds.contains(topAfter.taskId)) {
+                    boolean restoredPrev = false;
+                    if (prevTop0 != null
+                            && !prevTop0.isSecondaryHome
+                            && prevTop0.taskId > 0
+                            && !minimizedTaskIds.contains(prevTop0.taskId)) {
+                        moveTaskToFrontInProcess(prevTop0.taskId, prevTop0.token, 0, true);
+                        ScannedTaskInfo verifyTop = findTopVisibleTaskOnDisplay0();
+                        restoredPrev = (verifyTop == null || !minimizedTaskIds.contains(verifyTop.taskId));
+                    }
+                    if (!restoredPrev) {
+                        startHomeOnDisplay0Quietly();
+                    }
                 }
             }
         } else if (!removedTaskIds.isEmpty()) {
@@ -2228,7 +2253,7 @@ public final class DisplaySessionManager {
         return false;
     }
 
-    private void reorderTaskToBottomInProcess(int taskId, Object taskTokenOpt) {
+    private boolean reorderTaskToBottomInProcess(int taskId, Object taskTokenOpt) {
         Object token = taskTokenOpt;
         if (token == null && taskId > 0) {
             ScannedTaskInfo refreshed = findTaskByIdInProcess(taskId);
@@ -2237,7 +2262,7 @@ public final class DisplaySessionManager {
             }
         }
         if (token == null) {
-            return;
+            return false;
         }
         try {
             Class<?> wctCls = Class.forName("android.window.WindowContainerTransaction");
@@ -2258,7 +2283,9 @@ public final class DisplaySessionManager {
             Class<?> orgCls = Class.forName("android.window.WindowOrganizer");
             Object org = orgCls.getConstructor().newInstance();
             orgCls.getMethod("applyTransaction", wctCls).invoke(org, wct);
+            return true;
         } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -4034,10 +4061,14 @@ public final class DisplaySessionManager {
                 }
             }
 
-            // Tier 1 (Android 12-15 or VDM fallback): Direct VirtualDisplayConfig (0xFECB)
+            // Tier 1 (Android 12-15 or VDM fallback): Direct VirtualDisplayConfig (0xFECB & ~0x8000 = 0x7ECB).
+            // Android 14+ VirtualDisplayAdapter rejects combining VD_FLAG_OWN_DISPLAY_GROUP (0x0800) with
+            // VD_FLAG_DEVICE_DISPLAY_GROUP (0x8000) outside a VirtualDevice; stripping 0x8000 lets Tier 1 succeed
+            // immediately with VD_FLAG_OWN_DISPLAY_GROUP + VD_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS (displayGroupId > 0).
             if (virtualDisplay == null) {
+                int directFlags = flags & ~VD_FLAG_DEVICE_DISPLAY_GROUP;
                 virtualDisplay = createVirtualDisplayReflect(
-                        ctx, vdName, width, height, dpi, surface, flags, false, uniqueId);
+                        ctx, vdName, width, height, dpi, surface, directFlags, false, uniqueId);
             }
             if (virtualDisplay == null) {
                 int fallbackFlags = VD_FLAG_PUBLIC | VD_FLAG_PRESENTATION | VD_FLAG_OWN_CONTENT_ONLY
@@ -4537,8 +4568,12 @@ public final class DisplaySessionManager {
         private volatile Method userActivityContextMethod;
         private volatile Method newDisplayWakeLockMethod;
         private volatile Method dismissKeyguardMethod;
+        private volatile Method displayGetGroupIdMethod;
+        private volatile Field wakeLockDisplayIdField;
         private volatile boolean newDisplayWakeLockProbed;
         private volatile boolean dismissKeyguardProbed;
+        private volatile boolean displayGetGroupIdProbed;
+        private volatile boolean wakeLockDisplayIdProbed;
 
         DisplayKeepAwakeController(Context ctx) {
             this.ctx = ctx;
@@ -4624,6 +4659,72 @@ public final class DisplaySessionManager {
             }
         }
 
+        /**
+         * Returns {@code true} if {@code displayId} belongs to {@code Display.DEFAULT_DISPLAY_GROUP} ({@code 0}):
+         * - {@code displayId <= 0}: always {@code true}
+         * - {@code displayId > 0}: reflects {@code Display.getDisplayGroupId()} on {@code DisplayManager.getDisplay(displayId)}
+         *   and returns {@code true} ONLY when {@code groupId == 0} ({@code false} when {@code groupId > 0}).
+         */
+        private boolean sharesDefaultDisplayGroup(int displayId) {
+            if (displayId <= 0) {
+                return true;
+            }
+            if (displayManager == null) {
+                return false;
+            }
+            try {
+                Display d = displayManager.getDisplay(displayId);
+                if (d == null) {
+                    return false;
+                }
+                if (!displayGetGroupIdProbed) {
+                    displayGetGroupIdProbed = true;
+                    try {
+                        displayGetGroupIdMethod = Display.class.getMethod("getDisplayGroupId");
+                    } catch (NoSuchMethodException nsme) {
+                        try {
+                            Method m = Display.class.getDeclaredMethod("getDisplayGroupId");
+                            m.setAccessible(true);
+                            displayGetGroupIdMethod = m;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                Method m = displayGetGroupIdMethod;
+                if (m != null) {
+                    Object res = m.invoke(d);
+                    if (res instanceof Integer) {
+                        int groupId = ((Integer) res).intValue();
+                        return groupId == 0;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            return false;
+        }
+
+        private boolean verifyWakeLockTargetsDisplay(PowerManager.WakeLock wl, int expectedDisplayId) {
+            if (wl == null) return false;
+            if (expectedDisplayId <= 0) return true;
+            try {
+                if (!wakeLockDisplayIdProbed) {
+                    wakeLockDisplayIdProbed = true;
+                    try {
+                        Field f = PowerManager.WakeLock.class.getDeclaredField("mDisplayId");
+                        f.setAccessible(true);
+                        wakeLockDisplayIdField = f;
+                    } catch (Throwable ignored) {
+                    }
+                }
+                Field f = wakeLockDisplayIdField;
+                if (f != null) {
+                    return f.getInt(wl) == expectedDisplayId;
+                }
+            } catch (Throwable ignored) {
+            }
+            return false;
+        }
+
         void acquireForDisplay(int displayId) {
             if (displayId < 0) return;
             synchronized (wakeLockMutex) {
@@ -4638,6 +4739,9 @@ public final class DisplaySessionManager {
 
         void awaitDisplayStateOn(int displayId, long maxWaitMs) {
             if (displayId < 0 || displayManager == null || maxWaitMs <= 0L) {
+                return;
+            }
+            if (displayId > 0 && !trackedDisplays.contains(0) && sharesDefaultDisplayGroup(displayId)) {
                 return;
             }
             try {
@@ -4669,6 +4773,14 @@ public final class DisplaySessionManager {
                 trackedDisplays.remove(displayId);
                 PowerManager.WakeLock wl = displayWakeLocks.remove(displayId);
                 releaseWakeLockQuietly(wl);
+                if (displayId == 0 && !displayWakeLocks.isEmpty()) {
+                    for (Integer otherId : new ArrayList<>(displayWakeLocks.keySet())) {
+                        if (otherId != null && otherId.intValue() > 0 && sharesDefaultDisplayGroup(otherId.intValue())) {
+                            PowerManager.WakeLock sharedWl = displayWakeLocks.remove(otherId);
+                            releaseWakeLockQuietly(sharedWl);
+                        }
+                    }
+                }
                 if (noRemainingStreams || trackedDisplays.isEmpty()) {
                     releaseSessionPartialLockLocked();
                 }
@@ -4712,7 +4824,11 @@ public final class DisplaySessionManager {
          * sleep-to-touch intervals so touching a sleeping locked `Display 0` wakes Keyguard immediately.
          */
         void pokeOnInputAsync(final int displayId, final boolean retrackMainIfStreamOpen) {
-            if (displayId < 0 || (displayId > 0 && !trackedDisplays.contains(displayId))) return;
+            if (displayId < 0
+                    || (displayId == 0 && !retrackMainIfStreamOpen && !trackedDisplays.contains(0))
+                    || (displayId > 0 && !trackedDisplays.contains(displayId))) {
+                return;
+            }
             long now = SystemClock.uptimeMillis();
             long gateMs = (displayId == 0) ? 200L : 1500L;
             Long prevGate = lastInputGateUptimeMs.get(displayId);
@@ -4721,7 +4837,8 @@ public final class DisplaySessionManager {
             }
             lastInputGateUptimeMs.put(displayId, now);
             keepAwakeHandler.post(() -> {
-                if (displayId > 0 && !trackedDisplays.contains(displayId)) {
+                if ((displayId > 0 && !trackedDisplays.contains(displayId))
+                        || (displayId == 0 && !retrackMainIfStreamOpen && !trackedDisplays.contains(0))) {
                     return;
                 }
                 if (displayId == 0 && retrackMainIfStreamOpen) {
@@ -4778,7 +4895,10 @@ public final class DisplaySessionManager {
                 if (d != null) {
                     PowerManager dpm = (PowerManager) ctx.createDisplayContext(d).getSystemService(Context.POWER_SERVICE);
                     if (dpm != null) {
-                        return dpm.newWakeLock(flags, tag);
+                        PowerManager.WakeLock candidate = dpm.newWakeLock(flags, tag);
+                        if (candidate != null && verifyWakeLockTargetsDisplay(candidate, displayId)) {
+                            return candidate;
+                        }
                     }
                 }
             }
@@ -4787,6 +4907,11 @@ public final class DisplaySessionManager {
 
         private void ensureDisplayBrightLockLocked(int displayId) {
             if (powerManager == null || !trackedDisplays.contains(displayId)) return;
+            if (displayId > 0 && !trackedDisplays.contains(0) && sharesDefaultDisplayGroup(displayId)) {
+                PowerManager.WakeLock stale = displayWakeLocks.remove(displayId);
+                releaseWakeLockQuietly(stale);
+                return;
+            }
             PowerManager.WakeLock existing = displayWakeLocks.get(displayId);
             if (existing != null) {
                 if (existing.isHeld()) {
@@ -4910,6 +5035,12 @@ public final class DisplaySessionManager {
         }
 
         private void wakeAndTouchDisplay(int displayId, boolean forceWakeUp) {
+            if (displayId < 0) {
+                return;
+            }
+            if (displayId > 0 && !trackedDisplays.contains(0) && sharesDefaultDisplayGroup(displayId)) {
+                return;
+            }
             long now = SystemClock.uptimeMillis();
             if (forceWakeUp) {
                 boolean wokeTargetDisplay = false;
@@ -4930,26 +5061,21 @@ public final class DisplaySessionManager {
                                 powerManager, now, WAKE_REASON_APPLICATION, "OpenMeld display keep awake", displayId);
                         wokeTargetDisplay = true;
                     }
-                    if ((!wokeTargetDisplay || (displayId == 0 && powerManager != null && !powerManager.isInteractive()))
-                            && displayId == 0 && powerManager != null && pmWakeUpContextMethod != null) {
-                        pmWakeUpContextMethod.invoke(
-                                powerManager, now, WAKE_REASON_APPLICATION, "OpenMeld display keep awake");
-                        wokeTargetDisplay = true;
-                    }
-                    if (!wokeTargetDisplay && displayId > 0 && displayManager != null && ctx != null && pmWakeUpContextMethod != null) {
-                        Display d = displayManager.getDisplay(displayId);
-                        if (d != null) {
-                            PowerManager dpm = (PowerManager) ctx.createDisplayContext(d).getSystemService(Context.POWER_SERVICE);
-                            if (dpm != null) {
-                                pmWakeUpContextMethod.invoke(dpm, now, WAKE_REASON_APPLICATION, "OpenMeld display keep awake");
-                                wokeTargetDisplay = true;
-                            }
+                    // NEVER call displayId-less wakeUp (pmWakeUpContextMethod or wakeUpDefaultMethod) when displayId > 0:
+                    // IPowerManager.wakeUpWithDisplayId is asynchronous, so isDisplayInteractive(displayId) is still false
+                    // microseconds later, and displayId-less wakeUp unconditionally wakes DEFAULT_DISPLAY_GROUP (Display 0)!
+                    if (displayId == 0) {
+                        if ((!wokeTargetDisplay || (powerManager != null && !powerManager.isInteractive()))
+                                && powerManager != null && pmWakeUpContextMethod != null) {
+                            pmWakeUpContextMethod.invoke(
+                                    powerManager, now, WAKE_REASON_APPLICATION, "OpenMeld display keep awake");
+                            wokeTargetDisplay = true;
                         }
-                    }
-                    if ((!wokeTargetDisplay || !isDisplayInteractive(displayId))
-                            && ipm != null && wakeUpDefaultMethod != null) {
-                        wakeUpDefaultMethod.invoke(
-                                ipm, now, WAKE_REASON_APPLICATION, "OpenMeld display keep awake", "com.android.shell");
+                        if ((!wokeTargetDisplay || !isDisplayInteractive(0))
+                                && ipm != null && wakeUpDefaultMethod != null) {
+                            wakeUpDefaultMethod.invoke(
+                                    ipm, now, WAKE_REASON_APPLICATION, "OpenMeld display keep awake", "com.android.shell");
+                        }
                     }
                 } catch (Throwable ignored) {
                 }
@@ -4966,18 +5092,13 @@ public final class DisplaySessionManager {
                 }
             } catch (Throwable ignored) {
             }
-            if (displayManager != null && ctx != null) {
+            if (displayId == 0 && powerManager != null) {
                 try {
-                    Display d = displayManager.getDisplay(displayId);
-                    if (d != null) {
-                        PowerManager dpm = (PowerManager) ctx.createDisplayContext(d).getSystemService(Context.POWER_SERVICE);
-                        if (dpm != null) {
-                            if (userActivityContextMethod == null) {
-                                userActivityContextMethod = dpm.getClass().getMethod("userActivity", long.class, int.class, int.class);
-                            }
-                            userActivityContextMethod.invoke(dpm, now, USER_ACTIVITY_EVENT_OTHER, 0);
-                        }
+                    if (userActivityContextMethod == null) {
+                        userActivityContextMethod = powerManager.getClass().getMethod(
+                                "userActivity", long.class, int.class, int.class);
                     }
+                    userActivityContextMethod.invoke(powerManager, now, USER_ACTIVITY_EVENT_OTHER, 0);
                 } catch (Throwable ignored) {
                 }
             }
