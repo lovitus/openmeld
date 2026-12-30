@@ -14,7 +14,7 @@ public readonly record struct MirrorViewport(int Width, int Height, int DensityD
     public const double MinimumZoom = 0.5;
     public const double MaximumZoom = 1.5;
     public const double ZoomStep = 0.1;
-    public const int DefaultSessionMaxSize = 1920;
+    public const int DefaultSessionMaxSize = 2400;
     public const int PinnedDensityMaxSize = 2400;
 
     private const double CompatibleShortSideDp = 392.0;

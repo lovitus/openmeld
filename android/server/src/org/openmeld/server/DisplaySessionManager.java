@@ -94,7 +94,7 @@ public final class DisplaySessionManager {
     private static final int VDM_STRIPPED_FLAGS_MASK                = 0x9A00;
 
     private static final int DISPLAY_IME_POLICY_LOCAL = 0;
-    private static final int SCALED_MAX_CAP = 1920;
+    private static final int SCALED_MAX_CAP = 2400;
     private static final int PINNED_COMPAT_MAX_CAP = 2400;
     private static final int MIN_DIMENSION = 240;
     private static final long MAX_UNACKED_BYTES = 3L * 1024L * 1024L; // 3 MB congestion gate
@@ -317,7 +317,7 @@ public final class DisplaySessionManager {
 
     /**
      * Fusion VirtualDisplay geometry calculation (1:1 parity with Desktop `MirrorViewport.ForWindow`):
-     * - `pinsDensity == false`: caps max side to 1920 while preserving requested `dpi` verbatim so
+     * - `pinsDensity == false`: caps max side to 2400 while preserving requested `dpi` verbatim so
      *   live window width/height resizes never trigger `CONFIG_DENSITY (0x1000)` activity relaunches.
      * - `pinsDensity == true`: Compatibility Resolution mode — caps max side to 2400 and preserves `dpi`.
      */

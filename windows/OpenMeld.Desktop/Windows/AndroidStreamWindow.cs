@@ -71,7 +71,7 @@ public sealed class AndroidStreamWindow : Window
     // FusionWindow state
     private const int LiveResizeThrottleMs = 85;
     private const int InteractiveResizeThrottleMs = 160;
-    private const int FusionSessionMaxSize = 1920;
+    private const int FusionSessionMaxSize = 2400;
     private const int FusionBitrateBps = 8_000_000;
     private const int MainDisplayBitrateBps = 10_000_000;
 
@@ -1807,11 +1807,20 @@ public sealed class AndroidStreamWindow : Window
         SyncOverlayPosition();
     }
 
+    public static double ComputeFusionSuperSample(double scaleX) =>
+        scaleX < 1.5 ? Math.Clamp(1.5 / (scaleX > 0.1 ? scaleX : 1.0), 1.0, 1.5) : 1.0;
+
     private int RefreshLockedFusionSessionDpi(double? explicitScaleX = null)
     {
         double scaleX = explicitScaleX ?? VisualTreeHelper.GetDpi(this).DpiScaleX;
         if (scaleX <= 0.1) scaleX = 1.0;
-        _lockedFusionSessionDpi = MirrorViewport.ForWindow(640.0, 960.0, scaleX, _zoom, FusionSessionMaxSize).DensityDpi;
+        double superSample = ComputeFusionSuperSample(scaleX);
+        _lockedFusionSessionDpi = MirrorViewport.ForWindow(
+            (int)Math.Round(640.0 * superSample, MidpointRounding.AwayFromZero),
+            (int)Math.Round(960.0 * superSample, MidpointRounding.AwayFromZero),
+            scaleX * superSample,
+            _zoom,
+            FusionSessionMaxSize).DensityDpi;
         return _lockedFusionSessionDpi;
     }
 
@@ -1876,10 +1885,11 @@ public sealed class AndroidStreamWindow : Window
             return MirrorViewport.Compatible(physW, physH, phoneDpi, _zoom);
         }
 
+        double superSample = ComputeFusionSuperSample(scaleX);
         var vp = MirrorViewport.ForWindow(
-            physW,
-            physH,
-            scaleX,
+            (int)Math.Round(physW * superSample, MidpointRounding.AwayFromZero),
+            (int)Math.Round(physH * superSample, MidpointRounding.AwayFromZero),
+            scaleX * superSample,
             _zoom,
             FusionSessionMaxSize);
         if (_lockedFusionSessionDpi <= 0)
