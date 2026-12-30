@@ -45,6 +45,7 @@ public sealed class ConnectedDeviceInfo
     public bool SupportsPstnCallAudio { get; set; } = true;
     public string TransportType { get; set; } = "usb";
     public bool IsDirectTcpP2p { get; set; }
+    public bool IsSessionActive { get; set; } = true;
 }
 
 public sealed class DeviceClipboardSnapshot
@@ -373,7 +374,7 @@ public sealed class MeldClientController : IDisposable
     }
 
     public IReadOnlyCollection<ConnectedDeviceInfo> GetConnectedDevices() =>
-        _connectedDevices.Values.ToArray();
+        _connectedDevices.Values.Where(d => d.IsSessionActive).ToArray();
 
     public ConnectedDeviceInfo? GetDeviceInfo(string serial) =>
         !string.IsNullOrEmpty(serial) && _connectedDevices.TryGetValue(serial, out var info) ? info : null;
@@ -573,6 +574,70 @@ public sealed class MeldClientController : IDisposable
 
     public JsonArray GetCachedAdbDevices() => _lastKnownAdbDevices;
 
+    public string GetCachedAdbDeviceState(string serial)
+    {
+        if (string.IsNullOrWhiteSpace(serial)) return "";
+        try
+        {
+            foreach (var d in _lastKnownAdbDevices)
+            {
+                if (string.Equals(d?["serial"]?.GetValue<string>(), serial, StringComparison.Ordinal))
+                {
+                    return d?["state"]?.GetValue<string>() ?? "";
+                }
+            }
+        }
+        catch { }
+        return "";
+    }
+
+    public static bool IsWirelessAdbSerial(string? serial) =>
+        !string.IsNullOrWhiteSpace(serial) && serial.Contains(':');
+
+    public static string FormatAdbConnectionError(string serial, string? rawError, string? knownAdbState = null)
+    {
+        string err = (rawError ?? "").Trim();
+        string st = (knownAdbState ?? "").Trim();
+
+        if (err.Contains("unauthorized", StringComparison.OrdinalIgnoreCase)
+            || err.Contains("未授权", StringComparison.Ordinal)
+            || string.Equals(st, "unauthorized", StringComparison.OrdinalIgnoreCase))
+        {
+            string hint = "请在手机/平板屏幕弹出的授权框中勾选「一律允许」并点击「允许调试」，然后再次点击连接";
+            int idx = err.IndexOf("device unauthorized:", StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0)
+            {
+                string tail = err[(idx + "device unauthorized:".Length)..].Trim();
+                if (!string.IsNullOrEmpty(tail)) hint = tail;
+            }
+            return $"设备等待授权 ({serial})：{hint}";
+        }
+
+        if (err.Contains("offline", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(st, "offline", StringComparison.OrdinalIgnoreCase))
+        {
+            string detail = "无线 ADB 握手未就绪，请确认手机开发者选项中的「无线调试 / USB 调试」已开启（小米/澎湃机型请确认未休眠断连）后点击重连";
+            int idx = err.IndexOf("device offline:", StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0)
+            {
+                string tail = err[(idx + "device offline:".Length)..].Trim();
+                if (!string.IsNullOrEmpty(tail)) detail = tail;
+            }
+            return $"设备处于离线状态 (offline, {serial})：{detail}";
+        }
+
+        bool isWadb = IsWirelessAdbSerial(serial);
+        if (string.IsNullOrEmpty(err))
+        {
+            return isWadb
+                ? $"无线 ADB 连接失败 ({serial})：请确认设备已开启无线调试或 5555 端口且与电脑在同一网络"
+                : $"设备连接失败 ({serial})：请确认已开启 USB 调试并在手机屏幕上允许调试";
+        }
+        return isWadb
+            ? $"无线 ADB 连接失败 ({serial})：{err}"
+            : $"设备连接失败 ({serial})：{err}";
+    }
+
     public JsonNode? ListAdbDevices()
     {
         IntPtr eng = Volatile.Read(ref _engine);
@@ -658,6 +723,9 @@ public sealed class MeldClientController : IDisposable
             return (false, hp, "核心引擎尚未就绪，请稍后重试");
         }
 
+        ResetReconnectCooldown(hp);
+        Log($"正在连接无线 ADB ({hp}) 并等待设备握手/授权...");
+
         JsonNode? adbNode;
         try
         {
@@ -673,26 +741,22 @@ public sealed class MeldClientController : IDisposable
             return (false, hp, $"无线 ADB 调用异常：{ex.Message}");
         }
 
+        _ = await ListAdbDevicesAsync().ConfigureAwait(false);
+        string postConnectState = GetCachedAdbDeviceState(hp);
+
         bool adbOk = adbNode?["ok"]?.GetValue<bool>() == true;
         string stdout = (adbNode?["data"]?.GetValue<string>() ?? "").Trim();
         string adbErr = (adbNode?["error"]?.GetValue<string>() ?? "").Trim();
-        string summary = !string.IsNullOrEmpty(stdout) ? stdout : adbErr;
+        string summary = !string.IsNullOrEmpty(adbErr) ? adbErr : stdout;
 
         if (!adbOk || IsAdbConnectOutputFailure(stdout))
         {
-            Log($"无线 ADB 连接失败 ({hp}): {summary}");
-            if (summary.Contains("unauthorized", StringComparison.OrdinalIgnoreCase))
-            {
-                return (false, hp, $"设备等待授权 ({hp})：请在手机/平板屏幕上勾选「始终允许」并点击允许调试");
-            }
-            string detail = string.IsNullOrEmpty(summary)
-                ? "请确认设备已开启无线调试或 5555 端口且与电脑在同一网络"
-                : summary;
-            return (false, hp, $"无线 ADB 连接失败 ({hp})：{detail}");
+            string formattedErr = FormatAdbConnectionError(hp, summary, postConnectState);
+            Log(formattedErr);
+            return (false, hp, formattedErr);
         }
 
         ResetReconnectCooldown(hp);
-        _ = await ListAdbDevicesAsync().ConfigureAwait(false);
         JsonNode? bootNode = await ConnectUsbAsync(hp).ConfigureAwait(false);
         _ = await ListAdbDevicesAsync().ConfigureAwait(false);
 
@@ -701,15 +765,12 @@ public sealed class MeldClientController : IDisposable
             return (true, hp, $"已连接无线 ADB 设备 {hp}");
         }
 
+        string finalState = GetCachedAdbDeviceState(hp);
         string bootErr = (bootNode?["error"]?.GetValue<string>() ?? "").Trim();
         string combinedErr = !string.IsNullOrEmpty(bootErr) ? bootErr : summary;
-        if (combinedErr.Contains("unauthorized", StringComparison.OrdinalIgnoreCase)
-            || stdout.Contains("unauthorized", StringComparison.OrdinalIgnoreCase))
-        {
-            return (false, hp, $"设备未授权 ({hp})：请在手机/平板弹窗中勾选「始终允许」并点击「允许」后再次点击连接");
-        }
-
-        return (false, hp, $"ADB 已连通 ({hp})，但服务握手失败：{(string.IsNullOrEmpty(combinedErr) ? "未知错误" : combinedErr)}");
+        string formattedBootErr = FormatAdbConnectionError(hp, combinedErr, finalState);
+        Log(formattedBootErr);
+        return (false, hp, formattedBootErr);
     }
 
     public JsonNode? ConnectUsb(string serial)
@@ -725,6 +786,7 @@ public sealed class MeldClientController : IDisposable
             var info = _connectedDevices.GetOrAdd(serial, s => new ConnectedDeviceInfo { Serial = s, Model = s });
             info.TransportType = isWirelessAdb ? "wifi" : "usb";
             info.IsDirectTcpP2p = false;
+            info.IsSessionActive = true;
             ConnectedDevicesChanged?.Invoke();
             Log(isWirelessAdb
                 ? $"已通过无线 ADB (WADB) 连接设备: {serial}"
@@ -750,6 +812,7 @@ public sealed class MeldClientController : IDisposable
             var info = _connectedDevices.GetOrAdd(label, s => new ConnectedDeviceInfo { Serial = s, Model = s });
             info.TransportType = "wifi";
             info.IsDirectTcpP2p = true;
+            info.IsSessionActive = true;
             ConnectedDevicesChanged?.Invoke();
             Log($"已通过无线/P2P 加密直连: {label} ({hostPort})");
             _ = MountDeviceInExplorerAsync(label, MeldPreferences.Instance.GetDeviceDisplayName(label, info.Model));
@@ -1788,6 +1851,7 @@ public sealed class MeldClientController : IDisposable
                 if (phoneDpi <= 0) phoneDpi = physDpi > 0 ? physDpi : 420;
 
                 var info = _connectedDevices.GetOrAdd(serial, s => new ConnectedDeviceInfo { Serial = s });
+                info.IsSessionActive = true;
                 info.Manufacturer = node["manufacturer"]?.GetValue<string>() ?? "";
                 info.Model = node["model"]?.GetValue<string>() ?? serial;
                 info.AndroidRelease = node["android_release"]?.GetValue<string>() ?? "";
@@ -1808,6 +1872,10 @@ public sealed class MeldClientController : IDisposable
             else if (type == "session_disconnected")
             {
                 string reason = node["reason"]?.GetValue<string>() ?? "会话中断";
+                if (_connectedDevices.TryGetValue(serial, out var discInfo))
+                {
+                    discInfo.IsSessionActive = false;
+                }
                 _lastReconnectOkTickMs.TryRemove(serial, out _);
                 DisplayClaims.ReleaseAllVirtualForDevice(serial);
                 Log($"设备会话连接已断开 ({serial}): {reason}");

@@ -43,6 +43,10 @@ public final class DisplayPowerController {
         return ok;
     }
 
+    public static synchronized boolean isPhysicalDisplayPoweredOff() {
+        return POWER_OFF_PID_FILE.exists();
+    }
+
     public static synchronized void restoreOnShutdown() {
         if (POWER_OFF_PID_FILE.exists()) {
             applyPowerMode(POWER_MODE_NORMAL);

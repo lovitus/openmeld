@@ -47,7 +47,7 @@ public final class MainActivity extends Activity {
         int pad = (int) (20 * getResources().getDisplayMetrics().density);
         root.setPadding(pad, pad, pad, pad);
 
-        String verName = "0.6.3";
+        String verName = "0.6.4";
         try {
             String pkgVer = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (pkgVer != null && !pkgVer.isEmpty()) {

@@ -57,7 +57,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * - `asyncQueryExecutor` -> parallel background pool for `list_apps_request`, `fs_*`, `storage_analyze_request`, `mcp_observe_request`.
  */
 public final class OpenMeldServer {
-    public static final String SERVER_VERSION = "0.6.3";
+    public static final String SERVER_VERSION = "0.6.4";
     private static final String MELD_IME_ID = ImeWatchdogMain.MELD_IME_ID;
     private static final int SOCKET_RECV_BUF_BYTES = 256 * 1024;
     private static final int SOCKET_SEND_BUF_BYTES = 512 * 1024;
@@ -910,6 +910,7 @@ public final class OpenMeldServer {
             case "rotate_main_display":
             case "open_meld_app_display":
             case "close_display":
+            case "lock_main_display":
             case "set_display_power":
             case "set_display_night_mode":
             case "set_forwarded_insets":
@@ -1158,6 +1159,9 @@ public final class OpenMeldServer {
                 break;
             case "close_display":
                 displayManager.closeDisplay(msg.getInt("display_id"), writer, true);
+                break;
+            case "lock_main_display":
+                displayManager.lockMainDisplay(inputAndCall);
                 break;
             case "frame_ack":
                 displayManager.handleFrameAck(

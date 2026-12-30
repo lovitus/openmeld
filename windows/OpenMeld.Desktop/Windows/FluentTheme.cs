@@ -80,7 +80,8 @@ public enum FluentIconKind
     Sliders,
     Info,
     DesktopShortcut,
-    Briefcase
+    Briefcase,
+    Lock
 }
 
 /// <summary>
@@ -1233,6 +1234,9 @@ public static class FluentTheme
         return hostGrid;
     }
 
+    public static string GetIconGeometryData(FluentIconKind kind) =>
+        GetIconPathSpec(kind).PathData;
+
     private static (string PathData, bool Filled, double StrokeWidth) GetIconPathSpec(FluentIconKind kind) =>
         kind switch
         {
@@ -1437,6 +1441,9 @@ public static class FluentTheme
             FluentIconKind.Briefcase => (
                 "M 5.6,4.4 L 5.6,3.0 C 5.6,2.4 6.0,2.0 6.6,2.0 L 9.4,2.0 C 10.0,2.0 10.4,2.4 10.4,3.0 L 10.4,4.4 M 2.2,5.2 C 2.2,4.6 2.6,4.4 3.2,4.4 L 12.8,4.4 C 13.4,4.4 13.8,4.6 13.8,5.2 L 13.8,12.6 C 13.8,13.2 13.4,13.5 12.8,13.5 L 3.2,13.5 C 2.6,13.5 2.2,13.2 2.2,12.6 Z M 2.2,8.4 L 6.6,8.4 M 9.4,8.4 L 13.8,8.4 M 6.6,7.6 L 9.4,7.6 L 9.4,9.2 L 6.6,9.2 Z",
                 false, 1.35),
+            FluentIconKind.Lock => (
+                "M 5.2,7.2 L 5.2,5.0 C 5.2,3.3 6.4,2.1 8.0,2.1 C 9.6,2.1 10.8,3.3 10.8,5.0 L 10.8,7.2 M 4.2,7.2 L 11.8,7.2 C 12.5,7.2 13.0,7.7 13.0,8.4 L 13.0,12.8 C 13.0,13.5 12.5,14.0 11.8,14.0 L 4.2,14.0 C 3.5,14.0 3.0,13.5 3.0,12.8 L 3.0,8.4 C 3.0,7.7 3.5,7.2 4.2,7.2 Z M 8.0,9.8 L 8.0,11.6",
+                false, 1.4),
             _ => ( // Close
                 "M 3.6,3.6 L 12.4,12.4 M 12.4,3.6 L 3.6,12.4",
                 false, 1.35)

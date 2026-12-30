@@ -102,9 +102,9 @@ fn json_ok<T: serde::Serialize>(val: T) -> *mut c_char {
     )
 }
 
-fn json_err(msg: impl ToString) -> *mut c_char {
+fn json_err(msg: impl std::fmt::Display) -> *mut c_char {
     alloc_c_string(
-        serde_json::to_string(&serde_json::json!({"ok": false, "error": msg.to_string()}))
+        serde_json::to_string(&serde_json::json!({"ok": false, "error": format!("{msg:#}")}))
             .unwrap_or_else(|_| "{\"ok\":false}".into()),
     )
 }

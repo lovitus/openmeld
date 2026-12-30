@@ -166,6 +166,7 @@ public sealed class AndroidStreamWindow : Window
     private Button? _moreMenuBtn;
     private Button? _railPinBtn;
     private Button? _railPowerBtn;
+    private Button? _railLockBtn;
     private Button? _railPeelBtn;
     private Button? _railClipboardBtn;
     private Button? _railMcpBtn;
@@ -809,7 +810,10 @@ public sealed class AndroidStreamWindow : Window
             Topmost = !Topmost;
             RefreshRailActiveStates();
         });
-        _railPowerBtn = CreateRailIconBtn(FluentIconKind.Moon, "镜像时关闭手机物理 OLED 屏幕省电防窥（关窗自动亮屏）", TogglePhonePhysicalDisplayPower);
+        var initialPowerUi = ResolvePhysicalPowerButtonState(_phoneDisplayPowerOff);
+        _railPowerBtn = CreateRailIconBtn(initialPowerUi.Icon, initialPowerUi.ToolTip, TogglePhonePhysicalDisplayPower);
+        var initialLockUi = ResolveMainScreenLockButtonState(_deviceKeyguardLocked);
+        _railLockBtn = CreateRailIconBtn(initialLockUi.Icon, initialLockUi.ToolTip, LockPhoneMainScreen);
         _railPeelBtn = CreateRailIconBtn(FluentIconKind.PeelWindow, "将当前手机前台应用剥离为独立融合窗口 (Multi-Window Peel)", PeelForegroundAppToFusionWindow);
         _railClipboardBtn = CreateRailIconBtn(FluentIconKind.Clipboard, "打开双端剪贴板面板（图文预览、一键互传、拖出图片）", () =>
         {
@@ -836,7 +840,7 @@ public sealed class AndroidStreamWindow : Window
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
         };
-        foreach (var b in new[] { _railPinBtn, _railPowerBtn, _railPeelBtn, _railClipboardBtn, _railMcpBtn, rotateBtn, shotBtn, _railAudioBtn, _railMoreBtn })
+        foreach (var b in new[] { _railPinBtn, _railPowerBtn, _railLockBtn, _railPeelBtn, _railClipboardBtn, _railMcpBtn, rotateBtn, shotBtn, _railAudioBtn, _railMoreBtn })
         {
             toolsPanel.Children.Add(b);
         }
@@ -947,6 +951,20 @@ public sealed class AndroidStreamWindow : Window
         return btn;
     }
 
+    public static (FluentIconKind Icon, bool IsHighlighted, string ToolTip) ResolvePhysicalPowerButtonState(bool phoneDisplayPowerOff)
+    {
+        return phoneDisplayPowerOff
+            ? (FluentIconKind.Moon, true, "当前：物理屏幕已黑屏防窥（点击重新点亮手机屏幕，关窗自动恢复）")
+            : (FluentIconKind.Sun, false, "当前：手机物理屏幕保持亮屏（点击关闭物理屏幕省电防窥）");
+    }
+
+    public static (FluentIconKind Icon, bool IsHighlighted, string ToolTip) ResolveMainScreenLockButtonState(bool deviceKeyguardLocked)
+    {
+        return deviceKeyguardLocked
+            ? (FluentIconKind.Lock, true, "当前：手机主屏幕已锁定（上滑并键盘输入密码可解锁）")
+            : (FluentIconKind.Lock, false, "立即锁定手机物理主屏幕（不影响融合应用窗口继续使用）");
+    }
+
     private void RefreshRailActiveStates()
     {
         if (_railPinBtn != null)
@@ -957,11 +975,23 @@ public sealed class AndroidStreamWindow : Window
         }
         if (_railPowerBtn != null)
         {
+            var powerUi = ResolvePhysicalPowerButtonState(_phoneDisplayPowerOff);
             _railPowerBtn.Content = FluentTheme.Icon(
-                _phoneDisplayPowerOff ? FluentIconKind.Sun : FluentIconKind.Moon,
+                powerUi.Icon,
                 14.0,
-                _phoneDisplayPowerOff ? FluentTheme.AccentBrush : FluentTheme.TextPrimaryBrush);
-            _railPowerBtn.Background = _phoneDisplayPowerOff ? FluentTheme.AccentSoftBrush : Brushes.Transparent;
+                powerUi.IsHighlighted ? FluentTheme.AccentBrush : FluentTheme.TextPrimaryBrush);
+            _railPowerBtn.Background = powerUi.IsHighlighted ? FluentTheme.AccentSoftBrush : Brushes.Transparent;
+            _railPowerBtn.ToolTip = powerUi.ToolTip;
+        }
+        if (_railLockBtn != null)
+        {
+            var lockUi = ResolveMainScreenLockButtonState(_deviceKeyguardLocked);
+            _railLockBtn.Content = FluentTheme.Icon(
+                lockUi.Icon,
+                14.0,
+                lockUi.IsHighlighted ? FluentTheme.AccentBrush : FluentTheme.TextPrimaryBrush);
+            _railLockBtn.Background = lockUi.IsHighlighted ? FluentTheme.AccentSoftBrush : Brushes.Transparent;
+            _railLockBtn.ToolTip = lockUi.ToolTip;
         }
         if (_railMcpBtn != null)
         {
@@ -2508,6 +2538,15 @@ public sealed class AndroidStreamWindow : Window
             : "已点亮手机物理屏幕");
     }
 
+    private void LockPhoneMainScreen()
+    {
+        MeldClientController.Instance.SendControl(_serial, new
+        {
+            type = "lock_main_display"
+        });
+        ShowSurfaceHud("已发送锁定手机主屏指令");
+    }
+
     private void SetFusionZoom(double newZoom)
     {
         if (!_isMeldVirtualApp) return;
@@ -3295,6 +3334,7 @@ public sealed class AndroidStreamWindow : Window
             _deviceKeyguardLocked = locked;
             _deviceKeyguardBouncerSecure = locked && bouncerSecure;
 
+            RefreshRailActiveStates();
             _streamHost.SetPcKeyboardMode(IsEffectivePcKeyboardImeActive);
 
             if (_deviceKeyguardLocked)

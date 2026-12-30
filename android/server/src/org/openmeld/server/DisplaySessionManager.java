@@ -37,6 +37,7 @@ import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Display;
+import android.view.KeyEvent;
 import android.view.RoundedCorner;
 import android.view.Surface;
 import android.view.WindowInsets;
@@ -180,7 +181,8 @@ public final class DisplaySessionManager {
      * background `HandlerThread`.
      */
     public void pokeDisplayInteractiveOnInput(int displayId) {
-        keepAwakeController.pokeOnInputAsync(Math.max(0, displayId));
+        int safeId = Math.max(0, displayId);
+        keepAwakeController.pokeOnInputAsync(safeId, safeId == 0 && activeStreams.containsKey(0));
     }
 
     /**
@@ -1047,6 +1049,11 @@ public final class DisplaySessionManager {
             opened.put("is_virtual", false);
             opened.put("user_id", 0);
             writer.sendJson(opened);
+            JSONObject powerState = new JSONObject();
+            powerState.put("type", "display_power_changed");
+            powerState.put("display_id", 0);
+            powerState.put("power_on", !DisplayPowerController.isPhysicalDisplayPoweredOff());
+            writer.sendJson(powerState);
             emitKeyguardStateIfChanged(true);
             stream.requestSyncFrame();
             scheduleStartupSyncFrameNudges(0, stream);
@@ -1115,6 +1122,11 @@ public final class DisplaySessionManager {
             opened.put("is_virtual", false);
             opened.put("user_id", 0);
             writer.sendJson(opened);
+            JSONObject powerState = new JSONObject();
+            powerState.put("type", "display_power_changed");
+            powerState.put("display_id", 0);
+            powerState.put("power_on", !DisplayPowerController.isPhysicalDisplayPoweredOff());
+            writer.sendJson(powerState);
             emitKeyguardStateIfChanged(true);
 
             stream.requestSyncFrame();
@@ -1741,6 +1753,77 @@ public final class DisplaySessionManager {
         }
     }
 
+    /**
+     * Manually locks physical `Display 0` (`lock_main_display`) while keeping all `OWN_DISPLAY_GROUP`
+     * Fusion VirtualDisplays (`displayId > 0`) 100% awake and unlocked:
+     * 1) Releases only `Display 0`'s keep-awake bright lock (until the next explicit `Display 0` user input).
+     * 2) Invokes `IWindowManager.lockNow(null)` best-effort and injects `KeyEvent.KEYCODE_SLEEP` (`223`) on `displayId = 0`.
+     * 3) Schedules non-blocking Keyguard broadcasts at `+300ms` and `+700ms`.
+     */
+    public void lockMainDisplay(InputAndCallBridge inputAndCall) {
+        boolean hasOtherActiveStreams = false;
+        for (Integer id : activeStreams.keySet()) {
+            if (id != null && id.intValue() > 0) {
+                hasOtherActiveStreams = true;
+                break;
+            }
+        }
+        keepAwakeController.releaseForDisplay(0, !hasOtherActiveStreams);
+
+        try {
+            Object wms = this.cachedWmServiceForKeyguard;
+            if (wms == null) {
+                try {
+                    Class<?> wmgCls = Class.forName("android.view.WindowManagerGlobal");
+                    wms = wmgCls.getMethod("getWindowManagerService").invoke(null);
+                } catch (Throwable ignored) {
+                }
+                if (wms == null) {
+                    Class<?> smCls = Class.forName("android.os.ServiceManager");
+                    IBinder wmBinder = (IBinder) smCls.getMethod("getService", String.class).invoke(null, "window");
+                    if (wmBinder != null) {
+                        wms = Class.forName("android.view.IWindowManager$Stub")
+                                .getMethod("asInterface", IBinder.class)
+                                .invoke(null, wmBinder);
+                    }
+                }
+                this.cachedWmServiceForKeyguard = wms;
+            }
+            if (wms != null) {
+                Method lockNowMethod = null;
+                try {
+                    lockNowMethod = wms.getClass().getMethod("lockNow", Bundle.class);
+                } catch (NoSuchMethodException ignored) {
+                    for (Method m : wms.getClass().getMethods()) {
+                        if ("lockNow".equals(m.getName())) {
+                            lockNowMethod = m;
+                            break;
+                        }
+                    }
+                }
+                if (lockNowMethod != null) {
+                    Object[] args = new Object[lockNowMethod.getParameterCount()];
+                    lockNowMethod.invoke(wms, args);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        if (inputAndCall != null) {
+            try {
+                inputAndCall.injectKeyTap(0, KeyEvent.KEYCODE_SLEEP, 0);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        if (insetHandler != null) {
+            insetHandler.postDelayed(() -> emitKeyguardStateIfChanged(true), 300L);
+            insetHandler.postDelayed(() -> emitKeyguardStateIfChanged(true), 700L);
+        } else {
+            emitKeyguardStateIfChanged(true);
+        }
+    }
+
     public void closeDisplay(int displayId, WireProtocol.Writer writer, boolean notify) {
         final ActiveStream old;
         synchronized (displayLifecycleLock) {
@@ -1753,6 +1836,7 @@ public final class DisplaySessionManager {
             keepAwakeController.releaseForDisplay(displayId, activeStreams.isEmpty());
             if (displayId == 0) {
                 clearKeyguardMonitorStateOnMainClose();
+                DisplayPowerController.restoreOnShutdown();
             }
         }
         if (old != null) {
@@ -4134,7 +4218,7 @@ public final class DisplaySessionManager {
          * For `displayId == 0`, checks `PowerManager.isInteractive() == false -> wakeUp` asynchronously even on short
          * sleep-to-touch intervals so touching a sleeping locked `Display 0` wakes Keyguard immediately.
          */
-        void pokeOnInputAsync(final int displayId) {
+        void pokeOnInputAsync(final int displayId, final boolean retrackMainIfStreamOpen) {
             if (displayId < 0 || (displayId > 0 && !trackedDisplays.contains(displayId))) return;
             long now = SystemClock.uptimeMillis();
             long gateMs = (displayId == 0) ? 200L : 1500L;
@@ -4146,6 +4230,13 @@ public final class DisplaySessionManager {
             keepAwakeHandler.post(() -> {
                 if (displayId > 0 && !trackedDisplays.contains(displayId)) {
                     return;
+                }
+                if (displayId == 0 && retrackMainIfStreamOpen) {
+                    synchronized (wakeLockMutex) {
+                        trackedDisplays.add(0);
+                        ensureSessionPartialLockLocked();
+                        ensureDisplayBrightLockLocked(0);
+                    }
                 }
                 boolean interactive = isDisplayInteractive(displayId);
                 long wakeNow = SystemClock.uptimeMillis();

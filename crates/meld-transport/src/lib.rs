@@ -31,7 +31,7 @@ pub const REMOTE_APK_SHA256_PATH: &str = "/data/local/tmp/openmeld-helper.apk.sh
 pub const LEGACY_REMOTE_LOG_PATH: &str = "/data/local/tmp/openmeld-server.log";
 pub const LEGACY_REMOTE_ICON_CACHE_PATH: &str = "/data/local/tmp/OpenMeldLock/app_icons_96_v1.dat";
 pub const SERVER_MAIN_CLASS: &str = "org.openmeld.server.OpenMeldServer";
-pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.6.3";
+pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.6.4";
 /// Bulk `FileChunk` slice cap (`32 KiB`) so an in-flight chunk yields to `InputFast` in `< 0.5 ms`.
 pub const FILE_CHUNK_SLICE_BYTES: usize = 32 * 1024;
 
@@ -175,6 +175,56 @@ pub fn parse_adb_devices_l(out: &str) -> Vec<AdbDeviceInfo> {
         });
     }
     list
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdbTransportReadiness {
+    ReadyDevice,
+    Unauthorized,
+    Offline,
+    OtherNonReady,
+    Missing,
+}
+
+impl AdbTransportReadiness {
+    pub fn is_ready_device(self) -> bool {
+        self == Self::ReadyDevice
+    }
+
+    pub fn needs_stale_purge(self) -> bool {
+        !matches!(self, Self::ReadyDevice | Self::Missing)
+    }
+}
+
+/// Returns `true` when `serial` identifies a wireless TCP `IP:Port` ADB transport.
+pub fn is_wireless_tcp_serial(serial: &str) -> bool {
+    let s = serial.trim();
+    !s.is_empty() && s.contains(':')
+}
+
+/// Classifies the current ADB transport readiness of `serial` within a `host:devices-l` snapshot.
+pub fn classify_adb_device_state(
+    devices: &[AdbDeviceInfo],
+    serial: &str,
+) -> AdbTransportReadiness {
+    let target = serial.trim();
+    match devices.iter().find(|d| d.serial.trim() == target) {
+        Some(dev) => match dev.state.trim() {
+            "device" => AdbTransportReadiness::ReadyDevice,
+            "unauthorized" => AdbTransportReadiness::Unauthorized,
+            "offline" => AdbTransportReadiness::Offline,
+            _ => AdbTransportReadiness::OtherNonReady,
+        },
+        None => AdbTransportReadiness::Missing,
+    }
+}
+
+fn wireless_adb_handshake_timeout_message(saw_unauthorized: bool) -> &'static str {
+    if saw_unauthorized {
+        "device unauthorized: 请在手机/平板屏幕上勾选「一律允许」并点击「允许调试」，然后再次点击连接"
+    } else {
+        "device offline: 无线 ADB 端口已连通但 ADB 握手未就绪（请确认手机开发者选项中的「无线调试 / USB调试」处于开启状态，若为小米/澎湃系统请同时确认未休眠断连）"
+    }
 }
 
 fn resolve_adb_server_addr() -> String {
@@ -715,16 +765,90 @@ impl AdbBridge {
         }
     }
 
-    pub async fn connect_wireless(&self, host_port: &str) -> Result<String> {
+    async fn send_host_connect(&self, host_port: &str) -> Result<String> {
         let mut stream = self.connect_smart_socket().await?;
         let svc = format!("host:connect:{host_port}");
         adb_smart_request(&mut stream, &svc).await?;
         let reply = adb_smart_read_len_string(&mut stream).await?;
-        if reply.starts_with("connected to") || reply.starts_with("already connected") {
+        let trimmed = reply.trim_start();
+        if trimmed.starts_with("connected to") || trimmed.starts_with("already connected") {
             Ok(reply)
         } else {
             Err(anyhow!(reply))
         }
+    }
+
+    pub async fn connect_wireless(&self, host_port: &str) -> Result<String> {
+        let host_port = host_port.trim();
+        if host_port.is_empty() {
+            return Err(anyhow!("empty wireless ADB host:port"));
+        }
+
+        // Step 1: Purge stale non-`device` transport (e.g. half-closed `offline` or `unauthorized`)
+        // BEFORE issuing `host:connect:`, so `adb server` does not short-circuit with "already connected".
+        if let Ok(devices) = self.list_devices().await {
+            if classify_adb_device_state(&devices, host_port).needs_stale_purge() {
+                let _ = self.disconnect_wireless(host_port).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+
+        // Step 2: Connect + force disconnect/reconnect if `adb server` replied "already connected"
+        // while `host_port` is missing or still not in `"device"` state.
+        let mut reply = self.send_host_connect(host_port).await?;
+        if reply.trim_start().starts_with("already connected") {
+            let ready = self
+                .list_devices()
+                .await
+                .map(|devs| classify_adb_device_state(&devs, host_port).is_ready_device())
+                .unwrap_or(false);
+            if !ready {
+                let _ = self.disconnect_wireless(host_port).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                reply = self.send_host_connect(host_port).await?;
+            }
+        }
+
+        // Step 3: Wait for ADB `CNXN` + RSA `AUTH` challenge-response handshake to reach `"device"`
+        // (up to 6s for `offline -> device` with one automatic +2.2s retry, or up to 22s if `"unauthorized"`
+        // so the user has time to tap "允许调试" on the phone screen in a single click).
+        let start = Instant::now();
+        let mut retried_offline = false;
+        let mut saw_unauthorized = false;
+        loop {
+            if let Ok(devices) = self.list_devices().await {
+                match classify_adb_device_state(&devices, host_port) {
+                    AdbTransportReadiness::ReadyDevice => {
+                        return Ok(reply);
+                    }
+                    AdbTransportReadiness::Unauthorized => {
+                        saw_unauthorized = true;
+                    }
+                    AdbTransportReadiness::Offline => {
+                        if !retried_offline && start.elapsed() >= Duration::from_millis(2200) {
+                            retried_offline = true;
+                            let _ = self.disconnect_wireless(host_port).await;
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            if let Ok(fresh_reply) = self.send_host_connect(host_port).await {
+                                reply = fresh_reply;
+                            }
+                        }
+                    }
+                    AdbTransportReadiness::OtherNonReady | AdbTransportReadiness::Missing => {}
+                }
+            }
+
+            let max_wait = Duration::from_secs(if saw_unauthorized { 22 } else { 6 });
+            if start.elapsed() >= max_wait {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+
+        Err(anyhow!(
+            "{}",
+            wireless_adb_handshake_timeout_message(saw_unauthorized)
+        ))
     }
 
     pub async fn disconnect_wireless(&self, host_port: &str) -> Result<String> {
@@ -748,16 +872,16 @@ impl AdbBridge {
         Ok(())
     }
 
-    /// Ensures `openmeld-server.dex` and `openmeld-helper.apk` (`versionName == 0.6.3`) are up to date
+    /// Ensures `openmeld-server.dex` and `openmeld-helper.apk` (`versionName == 0.6.4`) are up to date
     /// and `@openmeld` abstract Unix socket is listening.
     ///
     /// Fast warm path (`< 50 ms`): performs a single combined SHA-256 + `versionName` + `/proc/net/unix`
-    /// readiness probe over `shell,v2,raw:`. When DEX SHA-256, APK SHA-256 + `versionName=0.6.3`, and
+    /// readiness probe over `shell,v2,raw:`. When DEX SHA-256, APK SHA-256 + `versionName=0.6.4`, and
     /// `@openmeld` all match and `!force_restart`, returns immediately without re-pushing DEX or restarting
     /// `OpenMeldServer`. Whenever `openmeld-server.dex` changed (or `force_restart` is true), cleanly
     /// terminates the older server (`pkill -f` + `pkill -9 -f`) + any legacy `openmeld_ime_watchdog`
     /// processes, waits for the old `@openmeld` socket to vanish, pushes the updated DEX + `.sha256`,
-    /// installs the `0.6.3` helper APK, and launches the updated DEX with `>/dev/null 2>&1` (`0` Android flash disk writes).
+    /// installs the `0.6.4` helper APK, and launches the updated DEX with `>/dev/null 2>&1` (`0` Android flash disk writes).
     pub async fn ensure_device_server_ready(
         &self,
         serial: &str,
@@ -766,8 +890,22 @@ impl AdbBridge {
         lan_listen_port: u16,
         force_restart: bool,
     ) -> Result<()> {
+        let serial = serial.trim();
         let serial_lock = self.server_init_lock(serial);
         let _serial_init_guard = serial_lock.lock().await;
+
+        if serial.contains(':') {
+            let ready = self
+                .list_devices()
+                .await
+                .map(|devs| classify_adb_device_state(&devs, serial).is_ready_device())
+                .unwrap_or(false);
+            if !ready {
+                self.connect_wireless(serial)
+                    .await
+                    .with_context(|| format!("wireless ADB reconnect failed for {serial}"))?;
+            }
+        }
 
         let dex_bytes = tokio::fs::read(dex_local_path)
             .await
@@ -975,7 +1113,7 @@ impl AdbBridge {
         Ok(())
     }
 
-    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.6.3`)
+    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.6.4`)
     /// entirely over native ADB TCP smart-sockets, starts the UID 2000 server if needed, and forwards
     /// a local TCP port to `localabstract:openmeld`.
     pub async fn bootstrap_device_server(
@@ -4649,7 +4787,7 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
 
     #[test]
     fn mandatory_volume_safety_and_helper_version_constants() {
-        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.6.3");
+        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.6.4");
         assert_eq!(FILE_CHUNK_SLICE_BYTES, 32 * 1024);
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 3 --set 1"));
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 0 --set 1"));
@@ -5086,5 +5224,64 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
             lock_same_2.try_lock().is_ok(),
             "same-serial lock must become immediately acquirable once first caller finishes"
         );
+    }
+
+    #[test]
+    fn wireless_serial_detection_and_adb_state_classification() {
+        assert!(is_wireless_tcp_serial("192.168.234.135:5555"));
+        assert!(is_wireless_tcp_serial("  192.168.234.189:41235  "));
+        assert!(is_wireless_tcp_serial("[fe80::1]:5555"));
+        assert!(!is_wireless_tcp_serial("R9TX405TZDP"));
+        assert!(!is_wireless_tcp_serial("emulator-5554"));
+        assert!(!is_wireless_tcp_serial("   "));
+
+        let sample = "\
+List of devices attached
+R9TX405TZDP            device product:gta9pwifi model:SM_X210 device:gta9pwifi transport_id:4
+192.168.234.135:5555   offline product:renoir model:M2101K9G device:renoir transport_id:9
+192.168.234.189:5555   unauthorized transport_id:11
+192.168.234.200:5555   device product:umi model:Mi_10 device:umi transport_id:12
+192.168.234.201:5555   connecting transport_id:13
+";
+        let devices = parse_adb_devices_l(sample);
+        assert_eq!(devices.len(), 5);
+
+        let usb_ready = classify_adb_device_state(&devices, "R9TX405TZDP");
+        assert_eq!(usb_ready, AdbTransportReadiness::ReadyDevice);
+        assert!(usb_ready.is_ready_device());
+        assert!(!usb_ready.needs_stale_purge());
+
+        let wadb_ready = classify_adb_device_state(&devices, "192.168.234.200:5555");
+        assert_eq!(wadb_ready, AdbTransportReadiness::ReadyDevice);
+        assert!(wadb_ready.is_ready_device());
+        assert!(!wadb_ready.needs_stale_purge());
+
+        let wadb_offline = classify_adb_device_state(&devices, " 192.168.234.135:5555 ");
+        assert_eq!(wadb_offline, AdbTransportReadiness::Offline);
+        assert!(!wadb_offline.is_ready_device());
+        assert!(wadb_offline.needs_stale_purge());
+
+        let wadb_unauth = classify_adb_device_state(&devices, "192.168.234.189:5555");
+        assert_eq!(wadb_unauth, AdbTransportReadiness::Unauthorized);
+        assert!(!wadb_unauth.is_ready_device());
+        assert!(wadb_unauth.needs_stale_purge());
+
+        let wadb_connecting = classify_adb_device_state(&devices, "192.168.234.201:5555");
+        assert_eq!(wadb_connecting, AdbTransportReadiness::OtherNonReady);
+        assert!(!wadb_connecting.is_ready_device());
+        assert!(wadb_connecting.needs_stale_purge());
+
+        let wadb_missing = classify_adb_device_state(&devices, "192.168.234.250:5555");
+        assert_eq!(wadb_missing, AdbTransportReadiness::Missing);
+        assert!(!wadb_missing.is_ready_device());
+        assert!(!wadb_missing.needs_stale_purge());
+
+        let unauth_err = wireless_adb_handshake_timeout_message(true);
+        assert!(unauth_err.starts_with("device unauthorized:"));
+        assert!(unauth_err.contains("允许调试"));
+
+        let offline_err = wireless_adb_handshake_timeout_message(false);
+        assert!(offline_err.starts_with("device offline:"));
+        assert!(offline_err.contains("无线调试"));
     }
 }

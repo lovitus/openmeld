@@ -60,7 +60,7 @@ public sealed class MainWindow : Window
     private readonly Border _outerFrame;
     private readonly Button _flyoutModeBtn;
     private readonly ComboBox _deviceCombo = new() { Height = 32, VerticalContentAlignment = VerticalAlignment.Center };
-    private readonly TextBlock _statusDotText = new() { Text = "● 未连接", FontSize = 11, Foreground = TextSecondary, VerticalAlignment = VerticalAlignment.Center };
+    private readonly TextBlock _statusDotText = new() { Text = "● 未连接", FontSize = 11, Foreground = TextSecondary, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly ContentControl _deviceRightAccessory = new() { VerticalAlignment = VerticalAlignment.Center };
     private readonly List<Button> _tabButtons = new();
     private readonly ContentControl _pageHost = new();
@@ -121,7 +121,14 @@ public sealed class MainWindow : Window
     private JsonNode? _lastStorageAnalyzeNode;
 
     // Tab 3: Devices (设备)
+    public const string WadbConnectingHandshakeStatusText =
+        "正在连接并完成 ADB 握手（首次连接请留意手机屏幕弹出的「允许调试」授权框）...";
     private readonly StackPanel _deviceCardsPanel = new();
+    private readonly Dictionary<string, (bool IsProgress, string Message)> _deviceCardStatusBySerial = new(StringComparer.Ordinal);
+    private TextBox? _wadbHostBox;
+    private Button? _wadbConnectBtn;
+    private TextBlock? _wadbStatusText;
+    private bool _wadbConnectInFlight;
     private readonly Image _wifiQrImage = new() { Width = 144, Height = 144, Stretch = Stretch.Uniform };
     private readonly TextBlock _wifiQrPayloadLabel = new() { FontSize = 10.5, Foreground = TextSecondary, FontFamily = new FontFamily("Consolas"), TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock _connectCodeLabel = new() { FontSize = 15, FontWeight = FontWeights.Bold, Foreground = AccentBlue, FontFamily = new FontFamily("Consolas"), VerticalAlignment = VerticalAlignment.Center };
@@ -226,6 +233,7 @@ public sealed class MainWindow : Window
         var quickIcons = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
         var phoneQuickBtn = MakeVectorHeaderButton(FluentIconKind.Phone, "打开手机主屏镜像 (Phone Screen)", OpenMainScreenForSelectedDevice);
+        var lockQuickBtn = MakeVectorHeaderButton(FluentIconKind.Lock, "一键锁定当前设备物理主屏幕（融合窗口可继续安全使用）", LockMainScreenForSelectedDevice);
         var camQuickBtn = MakeVectorHeaderButton(FluentIconKind.Camera, "打开手机高清摄像头监视器", () => OpenLiveCameraMonitor(frontFacing: false));
         _flyoutModeBtn = MakeVectorHeaderButton(FluentIconKind.FlyoutDock, "切换托盘悬浮窗 / 独立桌面窗口", () =>
         {
@@ -233,6 +241,7 @@ public sealed class MainWindow : Window
             else ToggleTrayFlyout(forceShowFlyout: true);
         });
         quickIcons.Children.Add(phoneQuickBtn);
+        quickIcons.Children.Add(lockQuickBtn);
         quickIcons.Children.Add(camQuickBtn);
         quickIcons.Children.Add(_flyoutModeBtn);
 
@@ -2260,6 +2269,7 @@ public sealed class MainWindow : Window
 
         var wadbInputHost = new Grid { Margin = new Thickness(0, 0, 0, 6) };
         var wadbHostBox = MakeStyledTextBox("");
+        _wadbHostBox = wadbHostBox;
         wadbHostBox.FontFamily = new FontFamily("Consolas, Microsoft YaHei UI");
         wadbHostBox.Padding = new Thickness(8, 5, 8, 5);
         var wadbWatermark = new TextBlock
@@ -2296,11 +2306,11 @@ public sealed class MainWindow : Window
             Margin = new Thickness(0, 4, 0, 0),
             Visibility = Visibility.Collapsed
         };
+        _wadbStatusText = wadbStatusText;
 
-        Button wadbBtn = null!;
-        async Task TriggerWadbConnectAsync()
+        async Task TriggerWadbConnectFromInputAsync()
         {
-            if (!wadbBtn.IsEnabled) return;
+            if (_wadbConnectInFlight) return;
             string normalized = MeldClientController.NormalizeWirelessAdbEndpoint(wadbHostBox.Text);
             if (string.IsNullOrEmpty(normalized))
             {
@@ -2313,48 +2323,7 @@ public sealed class MainWindow : Window
 
             wadbHostBox.Text = normalized;
             wadbHostBox.CaretIndex = normalized.Length;
-            wadbBtn.IsEnabled = false;
-            wadbBtn.Content = "正在连接无线 ADB...";
-            wadbStatusText.Foreground = AccentBlue;
-            wadbStatusText.Text = $"正在连接 {normalized} 并启动协同服务...";
-            wadbStatusText.Visibility = Visibility.Visible;
-            _statusDotText.Foreground = AccentBlue;
-            _statusDotText.Text = "● 连接中...";
-
-            try
-            {
-                var (ok, endpoint, message) = await MeldClientController.Instance.ConnectWirelessAdbAndBootstrapAsync(normalized);
-                await RefreshDevicesAsync(false);
-                if (!string.IsNullOrEmpty(endpoint))
-                {
-                    SelectDeviceInCombo(endpoint);
-                    RenderDeviceCardsFromCache();
-                }
-
-                if (ok)
-                {
-                    wadbStatusText.Foreground = SuccessGreen;
-                    wadbStatusText.Text = message;
-                    _statusDotText.Foreground = SuccessGreen;
-                    _statusDotText.Text = "● 已连接";
-                    RequestInstalledApps();
-                }
-                else
-                {
-                    wadbStatusText.Foreground = Brushes.Salmon;
-                    wadbStatusText.Text = message;
-                    if (MeldClientController.Instance.GetConnectedDevices().Count == 0)
-                    {
-                        _statusDotText.Foreground = Brushes.Salmon;
-                        _statusDotText.Text = "● 连接失败";
-                    }
-                }
-            }
-            finally
-            {
-                wadbBtn.IsEnabled = true;
-                wadbBtn.Content = "连接无线 ADB";
-            }
+            await ConnectWirelessDeviceFromUiAsync(normalized, fetchApps: true);
         }
 
         wadbHostBox.KeyDown += (_, ke) =>
@@ -2362,11 +2331,12 @@ public sealed class MainWindow : Window
             if (ke.Key == Key.Enter)
             {
                 ke.Handled = true;
-                _ = TriggerWadbConnectAsync();
+                _ = TriggerWadbConnectFromInputAsync();
             }
         };
 
-        wadbBtn = MakePrimaryButton("连接无线 ADB", () => _ = TriggerWadbConnectAsync());
+        var wadbBtn = MakePrimaryButton("连接无线 ADB", () => _ = TriggerWadbConnectFromInputAsync());
+        _wadbConnectBtn = wadbBtn;
         wadbStack.Children.Add(wadbBtn);
         wadbStack.Children.Add(wadbStatusText);
         wadbCard.Child = wadbStack;
@@ -2567,32 +2537,197 @@ public sealed class MainWindow : Window
         _connectCodeLabel.Text = connectCode;
     }
 
+    public static string ResolveDeviceCardConnectButtonLabel(string? state)
+    {
+        return string.Equals(state, "offline", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(state, "unauthorized", StringComparison.OrdinalIgnoreCase)
+            ? "重连设备"
+            : "连接设备";
+    }
+
+    private void ApplyConnectionFailureStatusDot(string serial, string message)
+    {
+        if (MeldClientController.Instance.GetConnectedDevices().Count > 0
+            && !string.Equals(SelectedSerial, serial, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _statusDotText.Foreground = Brushes.Salmon;
+        _statusDotText.ToolTip = message;
+        if (message.Contains("授权", StringComparison.Ordinal)
+            || message.Contains("unauthorized", StringComparison.OrdinalIgnoreCase))
+        {
+            _statusDotText.Text = "● 等待手机授权";
+        }
+        else if (message.Contains("offline", StringComparison.OrdinalIgnoreCase)
+                 || message.Contains("离线", StringComparison.Ordinal))
+        {
+            _statusDotText.Text = "● 设备离线";
+        }
+        else
+        {
+            _statusDotText.Text = "● 连接失败";
+        }
+    }
+
+    private async Task ConnectWirelessDeviceFromUiAsync(string rawHostPort, bool fetchApps)
+    {
+        if (_wadbConnectInFlight) return;
+        string normalized = MeldClientController.NormalizeWirelessAdbEndpoint(rawHostPort);
+        if (string.IsNullOrEmpty(normalized)) return;
+
+        _wadbConnectInFlight = true;
+        if (_wadbHostBox != null && string.IsNullOrWhiteSpace(_wadbHostBox.Text))
+        {
+            _wadbHostBox.Text = normalized;
+            _wadbHostBox.CaretIndex = normalized.Length;
+        }
+        if (_wadbConnectBtn != null)
+        {
+            _wadbConnectBtn.IsEnabled = false;
+            _wadbConnectBtn.Content = "正在连接无线 ADB...";
+        }
+        if (_wadbStatusText != null)
+        {
+            _wadbStatusText.Foreground = AccentBlue;
+            _wadbStatusText.Text = WadbConnectingHandshakeStatusText;
+            _wadbStatusText.Visibility = Visibility.Visible;
+        }
+        _deviceCardStatusBySerial[normalized] = (true, WadbConnectingHandshakeStatusText);
+        _statusDotText.Foreground = AccentBlue;
+        _statusDotText.Text = "● 连接中...";
+        _statusDotText.ToolTip = WadbConnectingHandshakeStatusText;
+        RenderDeviceCardsFromCache();
+
+        try
+        {
+            var (ok, endpoint, message) = await MeldClientController.Instance.ConnectWirelessAdbAndBootstrapAsync(normalized);
+            string targetSerial = !string.IsNullOrEmpty(endpoint) ? endpoint : normalized;
+            if (ok)
+            {
+                _deviceCardStatusBySerial.Remove(normalized);
+                _deviceCardStatusBySerial.Remove(targetSerial);
+            }
+            else
+            {
+                _deviceCardStatusBySerial[targetSerial] = (false, message);
+            }
+
+            await RefreshDevicesAsync(false);
+            if (!string.IsNullOrEmpty(targetSerial))
+            {
+                SelectDeviceInCombo(targetSerial);
+                RenderDeviceCardsFromCache();
+            }
+
+            if (ok)
+            {
+                if (_wadbStatusText != null)
+                {
+                    _wadbStatusText.Foreground = SuccessGreen;
+                    _wadbStatusText.Text = message;
+                    _wadbStatusText.Visibility = Visibility.Visible;
+                }
+                _statusDotText.Foreground = SuccessGreen;
+                _statusDotText.Text = "● 已连接";
+                _statusDotText.ToolTip = null;
+                if (fetchApps) RequestInstalledApps();
+            }
+            else
+            {
+                if (_wadbStatusText != null)
+                {
+                    _wadbStatusText.Foreground = Brushes.Salmon;
+                    _wadbStatusText.Text = message;
+                    _wadbStatusText.Visibility = Visibility.Visible;
+                }
+                ApplyConnectionFailureStatusDot(targetSerial, message);
+            }
+        }
+        finally
+        {
+            _wadbConnectInFlight = false;
+            if (_wadbConnectBtn != null)
+            {
+                _wadbConnectBtn.IsEnabled = true;
+                _wadbConnectBtn.Content = "连接无线 ADB";
+            }
+        }
+    }
+
     private void RenderDeviceCardsFromCache()
     {
         _deviceCardsPanel.Children.Clear();
         var adbArr = MeldClientController.Instance.GetCachedAdbDevices();
+        var adbStateBySerial = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (adbArr != null)
+        {
+            foreach (var d in adbArr)
+            {
+                string ser = d?["serial"]?.GetValue<string>() ?? "";
+                string st = d?["state"]?.GetValue<string>() ?? "";
+                if (!string.IsNullOrEmpty(ser))
+                {
+                    adbStateBySerial[ser] = st;
+                }
+            }
+        }
         var seenSerials = new HashSet<string>(StringComparer.Ordinal);
 
         void AppendCard(string serial, string rawModel, string state, string transport, ConnectedDeviceInfo? liveInfo)
         {
             if (string.IsNullOrEmpty(serial) || !seenSerials.Add(serial)) return;
+            string effectiveState = state;
+            if (liveInfo is not { IsDirectTcpP2p: true }
+                && adbStateBySerial.TryGetValue(serial, out string? latestAdbState)
+                && !string.IsNullOrEmpty(latestAdbState))
+            {
+                effectiveState = latestAdbState;
+            }
+
+            bool isOffline = string.Equals(effectiveState, "offline", StringComparison.OrdinalIgnoreCase);
+            bool isUnauthorized = string.Equals(effectiveState, "unauthorized", StringComparison.OrdinalIgnoreCase);
+            bool isConnected = liveInfo is { IsSessionActive: true }
+                && (liveInfo.IsDirectTcpP2p || (!isOffline && !isUnauthorized));
+            bool isWirelessAdb = MeldClientController.IsWirelessAdbSerial(serial) && liveInfo?.IsDirectTcpP2p != true;
+
             string displayName = MeldPreferences.Instance.GetDeviceDisplayName(serial, liveInfo?.Model ?? rawModel);
-            bool isConnected = liveInfo != null;
 
             var cardStack = new StackPanel();
             var topDock = new DockPanel();
+
+            Brush badgeBg = isConnected
+                ? new SolidColorBrush(Color.FromArgb(55, 34, 197, 94))
+                : isUnauthorized
+                    ? new SolidColorBrush(Color.FromArgb(55, 245, 158, 11))
+                    : isOffline
+                        ? new SolidColorBrush(Color.FromArgb(48, 248, 113, 113))
+                        : BgElevated;
+            Brush badgeFg = isConnected
+                ? SuccessGreen
+                : (isUnauthorized || isOffline)
+                    ? Brushes.Salmon
+                    : TextSecondary;
+            string badgeStateLabel = isConnected
+                ? "已就绪"
+                : isUnauthorized
+                    ? "等待授权 (unauthorized)"
+                    : isOffline
+                        ? "离线 (offline)"
+                        : (string.IsNullOrEmpty(effectiveState) ? "待连接" : effectiveState);
 
             var routeBadge = new Border
             {
                 CornerRadius = new CornerRadius(5),
                 Padding = new Thickness(6, 2, 6, 2),
-                Background = isConnected ? new SolidColorBrush(Color.FromArgb(55, 34, 197, 94)) : BgElevated,
+                Background = badgeBg,
                 Child = new TextBlock
                 {
-                    Text = $"{transport.ToUpperInvariant()} · {(isConnected ? "已就绪" : state)}",
+                    Text = $"{transport.ToUpperInvariant()} · {badgeStateLabel}",
                     FontSize = 10,
                     FontWeight = FontWeights.SemiBold,
-                    Foreground = isConnected ? SuccessGreen : TextSecondary
+                    Foreground = badgeFg
                 }
             };
             DockPanel.SetDock(routeBadge, Dock.Right);
@@ -2648,14 +2783,18 @@ public sealed class MainWindow : Window
             topDock.Children.Add(nameRow);
             cardStack.Children.Add(topDock);
 
-            string specs = liveInfo != null
+            string specs = isConnected && liveInfo != null
                 ? $"{MiddleEllipsize(serial, 18)} · Android {liveInfo.AndroidRelease} ({liveInfo.RomFlavor}) · {liveInfo.PhysicalWidth}×{liveInfo.PhysicalHeight} ({liveInfo.PhoneDensityDpi} dpi)"
-                : $"{MiddleEllipsize(serial, 22)} · 状态: {state}";
+                : isUnauthorized
+                    ? $"{MiddleEllipsize(serial, 22)} · 未授权：请在手机屏幕弹窗勾选「一律允许」并点击「允许调试」，再点击重连"
+                    : isOffline
+                        ? $"{MiddleEllipsize(serial, 22)} · 状态: offline（点击「重连设备」将自动重置僵尸连接并重新握手）"
+                        : $"{MiddleEllipsize(serial, 22)} · 状态: {(string.IsNullOrEmpty(effectiveState) ? "待连接" : effectiveState)}";
             cardStack.Children.Add(new TextBlock
             {
                 Text = specs,
                 FontSize = 11,
-                Foreground = TextSecondary,
+                Foreground = (!isConnected && (isUnauthorized || isOffline)) ? Brushes.Salmon : TextSecondary,
                 Margin = new Thickness(0, 4, 0, 8),
                 TextWrapping = TextWrapping.Wrap
             });
@@ -2674,13 +2813,41 @@ public sealed class MainWindow : Window
             }));
             if (!isConnected)
             {
-                btnRow.Children.Add(MakeSubtleButton("连接设备", () =>
+                string connectBtnText = ResolveDeviceCardConnectButtonLabel(effectiveState);
+                var connectCardBtn = MakeSubtleButton(connectBtnText, () =>
                 {
                     SelectDeviceInCombo(serial);
-                    ConnectSelectedDevice(true);
-                }));
+                    if (isWirelessAdb)
+                    {
+                        _ = ConnectWirelessDeviceFromUiAsync(serial, fetchApps: true);
+                    }
+                    else
+                    {
+                        ConnectSelectedDevice(true);
+                    }
+                });
+                if (_wadbConnectInFlight && isWirelessAdb && _deviceCardStatusBySerial.TryGetValue(serial, out var inFlight) && inFlight.IsProgress)
+                {
+                    connectCardBtn.IsEnabled = false;
+                    connectCardBtn.Content = "正在握手...";
+                }
+                btnRow.Children.Add(connectCardBtn);
             }
             cardStack.Children.Add(btnRow);
+
+            if (_deviceCardStatusBySerial.TryGetValue(serial, out var cardStatus)
+                && !string.IsNullOrEmpty(cardStatus.Message)
+                && (!isConnected || cardStatus.IsProgress))
+            {
+                cardStack.Children.Add(new TextBlock
+                {
+                    Text = cardStatus.Message,
+                    FontSize = 11,
+                    Foreground = cardStatus.IsProgress ? AccentBlue : Brushes.Salmon,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 6, 0, 0)
+                });
+            }
 
             var card = CreateCard(new Thickness(12, 10, 12, 10));
             card.Margin = new Thickness(0, 0, 0, 8);
@@ -2704,7 +2871,7 @@ public sealed class MainWindow : Window
                 string ser = d?["serial"]?.GetValue<string>() ?? "";
                 string st = d?["state"]?.GetValue<string>() ?? "";
                 string mdl = d?["model"]?.GetValue<string>() ?? ser;
-                string tr = d?["transport_type"]?.GetValue<string>() ?? "usb";
+                string tr = d?["transport_type"]?.GetValue<string>() ?? (MeldClientController.IsWirelessAdbSerial(ser) ? "wifi" : "usb");
                 AppendCard(ser, mdl, st, tr, MeldClientController.Instance.GetDeviceInfo(ser));
             }
         }
@@ -2753,7 +2920,7 @@ public sealed class MainWindow : Window
             {
                 new TextBlock
                 {
-                    Text = "OpenMeld v0.6.3",
+                    Text = "OpenMeld v0.6.4",
                     FontSize = 14,
                     FontWeight = FontWeights.Bold,
                     Foreground = TextPrimary
@@ -3044,21 +3211,37 @@ public sealed class MainWindow : Window
         }
         if (string.IsNullOrEmpty(serial)) return;
 
+        var existingInfo = MeldClientController.Instance.GetDeviceInfo(serial);
+        if (MeldClientController.IsWirelessAdbSerial(serial) && existingInfo?.IsDirectTcpP2p != true)
+        {
+            await ConnectWirelessDeviceFromUiAsync(serial, fetchApps);
+            return;
+        }
+
         _statusDotText.Foreground = AccentBlue;
         _statusDotText.Text = "● 连接中...";
+        _statusDotText.ToolTip = null;
         var res = await MeldClientController.Instance.ConnectUsbAsync(serial);
         if (res?["ok"]?.GetValue<bool>() == true)
         {
+            _deviceCardStatusBySerial.Remove(serial);
             _statusDotText.Foreground = SuccessGreen;
             _statusDotText.Text = "● 已连接";
+            _statusDotText.ToolTip = null;
             PopulateDeviceComboFromSnapshot(MeldClientController.Instance.GetCachedAdbDevices());
             RenderDeviceCardsFromCache();
             if (fetchApps) RequestInstalledApps();
         }
         else
         {
-            _statusDotText.Foreground = Brushes.Salmon;
-            _statusDotText.Text = "● 连接失败";
+            _ = await MeldClientController.Instance.ListAdbDevicesAsync();
+            string adbState = MeldClientController.Instance.GetCachedAdbDeviceState(serial);
+            string rawErr = res?["error"]?.GetValue<string>() ?? "";
+            string formattedErr = MeldClientController.FormatAdbConnectionError(serial, rawErr, adbState);
+            _deviceCardStatusBySerial[serial] = (false, formattedErr);
+            ApplyConnectionFailureStatusDot(serial, formattedErr);
+            PopulateDeviceComboFromSnapshot(MeldClientController.Instance.GetCachedAdbDevices());
+            RenderDeviceCardsFromCache();
         }
     }
 
@@ -3076,12 +3259,32 @@ public sealed class MainWindow : Window
 
         string serial = !string.IsNullOrWhiteSpace(targetSerial) ? targetSerial.Trim() : SelectedSerial;
         if (string.IsNullOrEmpty(serial)) return;
-        if (MeldClientController.Instance.GetDeviceInfo(serial) == null)
+        var devInfo = MeldClientController.Instance.GetDeviceInfo(serial);
+        if (devInfo is not { IsSessionActive: true })
         {
             _autoConnectedOnce = true;
-            await MeldClientController.Instance.ConnectUsbAsync(serial);
+            if (MeldClientController.IsWirelessAdbSerial(serial) && devInfo?.IsDirectTcpP2p != true)
+            {
+                _ = await MeldClientController.Instance.ConnectWirelessAdbAndBootstrapAsync(serial);
+            }
+            else
+            {
+                _ = await MeldClientController.Instance.ConnectUsbAsync(serial);
+            }
         }
         OpenAppInMeldWindowForDevice(serial, packageName, packageName, userId: userId);
+    }
+
+    public void LockMainScreenForSelectedDevice()
+    {
+        string serial = SelectedSerial;
+        if (string.IsNullOrEmpty(serial)) return;
+        if (MeldClientController.Instance.GetDeviceInfo(serial) is not { IsSessionActive: true })
+        {
+            return;
+        }
+        MeldClientController.Instance.SendControl(serial, new { type = "lock_main_display" });
+        MeldClientController.Instance.Log($"已向设备 {serial} 发送锁定物理主屏指令");
     }
 
     public void OpenMainScreenForSelectedDevice()
@@ -3251,10 +3454,12 @@ public sealed class MainWindow : Window
             {
                 case "device_hello":
                 {
+                    _deviceCardStatusBySerial.Remove(serial);
                     string model = node["model"]?.GetValue<string>() ?? serial;
                     string nick = MeldPreferences.Instance.GetDeviceDisplayName(serial, model);
                     _statusDotText.Foreground = SuccessGreen;
                     _statusDotText.Text = $"● {nick}";
+                    _statusDotText.ToolTip = null;
                     PopulateDeviceComboFromSnapshot(MeldClientController.Instance.GetCachedAdbDevices());
                     RenderDeviceCardsFromCache();
                     _ = MeldClientController.Instance.MountDeviceInExplorerAsync(serial, nick);

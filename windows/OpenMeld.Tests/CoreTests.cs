@@ -1017,7 +1017,7 @@ public class CoreTests
     }
 
     [Fact]
-    public void ResolveEffectivePcKeyboardMode_DetachesPhoneScreenLockscreenWhilePreservingFusionIme_AndVersionIs063()
+    public void ResolveEffectivePcKeyboardMode_DetachesPhoneScreenLockscreenWhilePreservingFusionIme_AndVersionIs064()
     {
         // 1. PhoneScreen (!isVirtualApp) while deviceKeyguardLocked == true ALWAYS forces raw hardware key mode (false)
         //    so 0-9, Numpad 0-9, Backspace, and Enter unlock scrcpy-style even when PC is in Chinese Pinyin IME!
@@ -1042,13 +1042,13 @@ public class CoreTests
         Assert.False(AndroidStreamWindow.ResolveEffectivePcKeyboardMode(
             userImeBridgeEnabled: false, isVirtualApp: true, deviceKeyguardLocked: false));
 
-        // 4. Desktop assembly version is 0.6.3
-        Assert.Equal(new Version(0, 6, 3, 0), typeof(AndroidStreamWindow).Assembly.GetName().Version);
+        // 4. Desktop assembly version is 0.6.4
+        Assert.Equal(new Version(0, 6, 4, 0), typeof(AndroidStreamWindow).Assembly.GetName().Version);
         string? infoVer = System.Reflection.CustomAttributeExtensions
             .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(AndroidStreamWindow).Assembly)
             ?.InformationalVersion;
         Assert.NotNull(infoVer);
-        Assert.StartsWith("0.6.3", infoVer, StringComparison.Ordinal);
+        Assert.StartsWith("0.6.4", infoVer, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1065,5 +1065,63 @@ public class CoreTests
         Assert.Equal("[fd00::1]:5555", MeldClientController.NormalizeWirelessAdbEndpoint("[fd00::1]:5555"));
         Assert.Equal("", MeldClientController.NormalizeWirelessAdbEndpoint(""));
         Assert.Equal("", MeldClientController.NormalizeWirelessAdbEndpoint("   "));
+    }
+
+    [Fact]
+    public void WadbHandshakeUx_DeviceCardReconnectLabels_AndPhysicalPowerRailButton_MatchV064Spec()
+    {
+        // 1. Exact WADB in-progress handshake status prompt
+        Assert.Equal(
+            "正在连接并完成 ADB 握手（首次连接请留意手机屏幕弹出的「允许调试」授权框）...",
+            MainWindow.WadbConnectingHandshakeStatusText);
+
+        // 2. Wireless ADB serial detection & device card button labels
+        Assert.True(MeldClientController.IsWirelessAdbSerial("192.168.234.135:5555"));
+        Assert.True(MeldClientController.IsWirelessAdbSerial("[fd00::1]:5555"));
+        Assert.False(MeldClientController.IsWirelessAdbSerial("R9TX405TZDP"));
+        Assert.Equal("重连设备", MainWindow.ResolveDeviceCardConnectButtonLabel("offline"));
+        Assert.Equal("重连设备", MainWindow.ResolveDeviceCardConnectButtonLabel("unauthorized"));
+        Assert.Equal("连接设备", MainWindow.ResolveDeviceCardConnectButtonLabel("device"));
+
+        // 3. Unauthorized & offline error formatting surfaces clear Chinese guidance
+        string unauthMsg = MeldClientController.FormatAdbConnectionError(
+            "192.168.234.135:5555",
+            "device unauthorized: 请在手机/平板屏幕上勾选「一律允许」并点击「允许调试」，然后再次点击连接");
+        Assert.Contains("192.168.234.135:5555", unauthMsg);
+        Assert.Contains("允许调试", unauthMsg);
+        Assert.DoesNotContain("device unauthorized:", unauthMsg);
+
+        string offlineFromState = MeldClientController.FormatAdbConnectionError(
+            "192.168.234.189:5555",
+            "wireless ADB reconnect failed for 192.168.234.189:5555",
+            knownAdbState: "offline");
+        Assert.Contains("offline", offlineFromState);
+        Assert.Contains("192.168.234.189:5555", offlineFromState);
+
+        // 4. Physical OLED screen power rail button follows current-state convention (Sun when ON, highlighted Moon when OFF)
+        var screenOnState = AndroidStreamWindow.ResolvePhysicalPowerButtonState(phoneDisplayPowerOff: false);
+        Assert.Equal(FluentIconKind.Sun, screenOnState.Icon);
+        Assert.False(screenOnState.IsHighlighted);
+        Assert.Equal("当前：手机物理屏幕保持亮屏（点击关闭物理屏幕省电防窥）", screenOnState.ToolTip);
+
+        var screenOffState = AndroidStreamWindow.ResolvePhysicalPowerButtonState(phoneDisplayPowerOff: true);
+        Assert.Equal(FluentIconKind.Moon, screenOffState.Icon);
+        Assert.True(screenOffState.IsHighlighted);
+        Assert.Equal("当前：物理屏幕已黑屏防窥（点击重新点亮手机屏幕，关窗自动恢复）", screenOffState.ToolTip);
+
+        // 5. Lock Main Screen icon geometry & rail button state convention
+        var lockGeo = Geometry.Parse(FluentTheme.GetIconGeometryData(FluentIconKind.Lock));
+        Assert.NotNull(lockGeo);
+        Assert.False(lockGeo.Bounds.IsEmpty);
+
+        var unlockedRailState = AndroidStreamWindow.ResolveMainScreenLockButtonState(deviceKeyguardLocked: false);
+        Assert.Equal(FluentIconKind.Lock, unlockedRailState.Icon);
+        Assert.False(unlockedRailState.IsHighlighted);
+        Assert.Equal("立即锁定手机物理主屏幕（不影响融合应用窗口继续使用）", unlockedRailState.ToolTip);
+
+        var lockedRailState = AndroidStreamWindow.ResolveMainScreenLockButtonState(deviceKeyguardLocked: true);
+        Assert.Equal(FluentIconKind.Lock, lockedRailState.Icon);
+        Assert.True(lockedRailState.IsHighlighted);
+        Assert.Equal("当前：手机主屏幕已锁定（上滑并键盘输入密码可解锁）", lockedRailState.ToolTip);
     }
 }

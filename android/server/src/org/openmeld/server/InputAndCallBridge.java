@@ -227,7 +227,9 @@ public final class InputAndCallBridge {
                 KeyEvent kev = new KeyEvent(now, now, keyAction, keycode, 0, metaState,
                         KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
                 inject(kev, displayId);
-                if (action == 0 && displayManager != null) {
+                if (action == 0 && displayManager != null
+                        && keycode != KeyEvent.KEYCODE_SLEEP
+                        && keycode != KeyEvent.KEYCODE_SOFT_SLEEP) {
                     displayManager.pokeDisplayInteractiveOnInput(displayId);
                 } else if (action == 1 && displayId == 0 && displayManager != null) {
                     displayManager.scheduleKeyguardCheckAfterInputAsync(0);
@@ -244,7 +246,9 @@ public final class InputAndCallBridge {
             case 4: // 4-Phase System Edge Gesture (1=LeftEdgeBack, 2=BottomNav, 3=TopNotif)
                 exitHoverIfActive(displayId, x1, y1, now);
                 handleSystemEdgeGesture(displayId, pointerCount, action, x1, y1, timingUs, now);
-                if (action == 0 && displayManager != null) {
+                if (action == 0 && displayManager != null
+                        && keycode != KeyEvent.KEYCODE_SLEEP
+                        && keycode != KeyEvent.KEYCODE_SOFT_SLEEP) {
                     displayManager.pokeDisplayInteractiveOnInput(displayId);
                 } else if (action == 1 && displayId == 0 && displayManager != null) {
                     displayManager.scheduleKeyguardCheckAfterInputAsync(0);
@@ -695,7 +699,9 @@ public final class InputAndCallBridge {
         inject(down, displayId);
         inject(up, displayId);
         if (displayId == 0 && displayManager != null) {
-            displayManager.pokeDisplayInteractiveOnInput(0);
+            if (keycode != KeyEvent.KEYCODE_SLEEP && keycode != KeyEvent.KEYCODE_SOFT_SLEEP) {
+                displayManager.pokeDisplayInteractiveOnInput(0);
+            }
             displayManager.scheduleKeyguardCheckAfterInputAsync(0);
         }
     }
