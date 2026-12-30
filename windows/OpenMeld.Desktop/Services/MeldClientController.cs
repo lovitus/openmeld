@@ -140,8 +140,10 @@ public sealed class MeldClientController : IDisposable
     public event Action<string, string, string, ImageSource?, Window?, int>? OpenFusionAppRequested;
     public event Action<string, int, bool, bool>? KeyguardStateChanged;
     public event Action<string, int, bool>? PhysicalHandoffStateChanged;
+    public event Action<JsonArray>? AdbDevicesSnapshotChanged;
 
     public string PayloadDir => Path.Combine(AppContext.BaseDirectory, "Payload");
+    public string BundledAdbPath => Path.Combine(PayloadDir, "platform-tools", "adb.exe");
     public string DexPath => Path.Combine(PayloadDir, "openmeld-server.dex");
     public string ApkPath => Path.Combine(PayloadDir, "openmeld-helper.apk");
     public string WebDir => Path.Combine(AppContext.BaseDirectory, "web");
@@ -168,7 +170,18 @@ public sealed class MeldClientController : IDisposable
             CancellationToken.None,
             TaskCreationOptions.LongRunning,
             TaskScheduler.Default).Unwrap();
-        Log("OpenMeld 原生核心引擎已启动 (IPC 端口 27183, 零拷贝渲染 + 零落盘内存图标缓存 + 异步无锁指令流)");
+
+        string adbDiag = File.Exists(BundledAdbPath)
+            ? $"内置 ADB 已就绪 ({BundledAdbPath})"
+            : "使用系统 ADB";
+        Log($"OpenMeld 原生核心引擎已启动 (IPC 端口 27183, {adbDiag}, 零拷贝渲染 + 零落盘内存图标缓存)");
+
+        bool hasDex = File.Exists(DexPath);
+        bool hasApk = File.Exists(ApkPath);
+        if (!hasDex || !hasApk)
+        {
+            Log($"[严重提示] 未找到完整 Payload 组件 ({(hasDex ? "" : "缺少 Payload\\openmeld-server.dex ")}{(hasApk ? "" : "缺少 Payload\\openmeld-helper.apk")})，请确认已完整解压 OpenMeld 发布包！");
+        }
     }
 
     private void CleanupLegacyDiskCachesOnce()
@@ -591,6 +604,23 @@ public sealed class MeldClientController : IDisposable
         return "";
     }
 
+    public string GetCachedAdbDeviceModel(string serial)
+    {
+        if (string.IsNullOrWhiteSpace(serial)) return "";
+        try
+        {
+            foreach (var d in _lastKnownAdbDevices)
+            {
+                if (string.Equals(d?["serial"]?.GetValue<string>(), serial, StringComparison.Ordinal))
+                {
+                    return d?["model"]?.GetValue<string>() ?? "";
+                }
+            }
+        }
+        catch { }
+        return "";
+    }
+
     public static bool IsWirelessAdbSerial(string? serial) =>
         !string.IsNullOrWhiteSpace(serial) && serial.Contains(':');
 
@@ -777,13 +807,36 @@ public sealed class MeldClientController : IDisposable
     {
         IntPtr eng = Volatile.Read(ref _engine);
         if (eng == IntPtr.Zero) return null;
+
+        bool hasDex = File.Exists(DexPath);
+        bool hasApk = File.Exists(ApkPath);
+        if (!hasDex || !hasApk)
+        {
+            string missingMsg = $"缺少 Payload 组件 ({(hasDex ? "" : "Payload\\openmeld-server.dex ")}{(hasApk ? "" : "Payload\\openmeld-helper.apk")})，请确认已完整解压发布包";
+            Log($"连接失败 ({serial}): {missingMsg}");
+            return new JsonObject
+            {
+                ["ok"] = false,
+                ["error"] = missingMsg
+            };
+        }
+
         GetSerialUtf8(serial);
         string json = NativeMethods.ConnectUsbDevice(eng, serial, DexPath, ApkPath);
         var node = JsonNode.Parse(json);
         if (node?["ok"]?.GetValue<bool>() == true)
         {
             bool isWirelessAdb = serial.Contains(':');
-            var info = _connectedDevices.GetOrAdd(serial, s => new ConnectedDeviceInfo { Serial = s, Model = s });
+            string cachedMdl = GetCachedAdbDeviceModel(serial).Replace('_', '-');
+            var info = _connectedDevices.GetOrAdd(serial, s => new ConnectedDeviceInfo
+            {
+                Serial = s,
+                Model = string.IsNullOrWhiteSpace(cachedMdl) ? s : cachedMdl
+            });
+            if (string.IsNullOrWhiteSpace(info.Model) || string.Equals(info.Model, serial, StringComparison.Ordinal))
+            {
+                if (!string.IsNullOrWhiteSpace(cachedMdl)) info.Model = cachedMdl;
+            }
             info.TransportType = isWirelessAdb ? "wifi" : "usb";
             info.IsDirectTcpP2p = false;
             info.IsSessionActive = true;
@@ -1843,6 +1896,17 @@ public sealed class MeldClientController : IDisposable
             var node = JsonNode.Parse(json);
             if (node == null) return;
             string type = node["type"]?.GetValue<string>() ?? "";
+
+            if (type == "adb_devices_changed")
+            {
+                if ((node["devices"] ?? node["data"]) is JsonArray trackedArr)
+                {
+                    var cloned = JsonNode.Parse(trackedArr.ToJsonString())!.AsArray();
+                    _lastKnownAdbDevices = cloned;
+                    AdbDevicesSnapshotChanged?.Invoke(cloned);
+                }
+                return;
+            }
 
             if (type == "device_hello")
             {

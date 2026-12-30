@@ -1017,7 +1017,7 @@ public class CoreTests
     }
 
     [Fact]
-    public void ResolveEffectivePcKeyboardMode_DetachesPhoneScreenLockscreenWhilePreservingFusionIme_AndVersionIs064()
+    public void ResolveEffectivePcKeyboardMode_DetachesPhoneScreenLockscreenWhilePreservingFusionIme_AndVersionIs070()
     {
         // 1. PhoneScreen (!isVirtualApp) while deviceKeyguardLocked == true ALWAYS forces raw hardware key mode (false)
         //    so 0-9, Numpad 0-9, Backspace, and Enter unlock scrcpy-style even when PC is in Chinese Pinyin IME!
@@ -1042,13 +1042,13 @@ public class CoreTests
         Assert.False(AndroidStreamWindow.ResolveEffectivePcKeyboardMode(
             userImeBridgeEnabled: false, isVirtualApp: true, deviceKeyguardLocked: false));
 
-        // 4. Desktop assembly version is 0.6.4
-        Assert.Equal(new Version(0, 6, 4, 0), typeof(AndroidStreamWindow).Assembly.GetName().Version);
+        // 4. Desktop assembly version is 0.7.0
+        Assert.Equal(new Version(0, 7, 0, 0), typeof(AndroidStreamWindow).Assembly.GetName().Version);
         string? infoVer = System.Reflection.CustomAttributeExtensions
             .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(AndroidStreamWindow).Assembly)
             ?.InformationalVersion;
         Assert.NotNull(infoVer);
-        Assert.StartsWith("0.6.4", infoVer, StringComparison.Ordinal);
+        Assert.StartsWith("0.7.0", infoVer, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1123,5 +1123,164 @@ public class CoreTests
         Assert.Equal(FluentIconKind.Lock, lockedRailState.Icon);
         Assert.True(lockedRailState.IsHighlighted);
         Assert.Equal("当前：手机主屏幕已锁定（上滑并键盘输入密码可解锁）", lockedRailState.ToolTip);
+    }
+
+    [Fact]
+    public void MultiDeviceSelection_HeaderStatusDot_AutoConnect_AndFirstPageEmptyState_PreventCrossDevicePollution()
+    {
+        // 1. Device-scoped control message gating strictly rejects background device events
+        Assert.True(MainWindow.ShouldApplyDeviceScopedUiEvent("R9TX405TZDP", "R9TX405TZDP"));
+        Assert.False(MainWindow.ShouldApplyDeviceScopedUiEvent("R9TX405TZDP", "192.168.234.135:5555"));
+        Assert.False(MainWindow.ShouldApplyDeviceScopedUiEvent("", "192.168.234.135:5555"));
+
+        // 2. Header status dot always reflects SelectedSerial's nickname & connection state
+        var smxConnected = MainWindow.ResolveHeaderStatusDotState(
+            selectedSerial: "R9TX405TZDP",
+            resolvedNickname: "SM-X210",
+            isSessionActive: true,
+            isDirectTcpP2p: false,
+            adbState: "device",
+            isScanning: false,
+            isConnecting: false,
+            isAutoReconnecting: false,
+            failureMessage: null,
+            totalKnownDeviceCount: 2,
+            hasCompletedScanWithZeroDevices: false);
+        Assert.Equal("● SM-X210", smxConnected.Text);
+        Assert.Equal(HeaderStatusTone.Connected, smxConnected.Tone);
+        Assert.Contains("SM-X210", smxConnected.ToolTip);
+
+        var m21Connected = MainWindow.ResolveHeaderStatusDotState(
+            selectedSerial: "192.168.234.135:5555",
+            resolvedNickname: "M2101K9G",
+            isSessionActive: true,
+            isDirectTcpP2p: false,
+            adbState: "device",
+            isScanning: false,
+            isConnecting: false,
+            isAutoReconnecting: false,
+            failureMessage: null,
+            totalKnownDeviceCount: 2,
+            hasCompletedScanWithZeroDevices: false);
+        Assert.Equal("● M2101K9G", m21Connected.Text);
+        Assert.Equal(HeaderStatusTone.Connected, m21Connected.Tone);
+
+        var pendingSwitch = MainWindow.ResolveHeaderStatusDotState(
+            selectedSerial: "192.168.234.135:5555",
+            resolvedNickname: "M2101K9G",
+            isSessionActive: false,
+            isDirectTcpP2p: false,
+            adbState: "device",
+            isScanning: false,
+            isConnecting: false,
+            isAutoReconnecting: false,
+            failureMessage: null,
+            totalKnownDeviceCount: 2,
+            hasCompletedScanWithZeroDevices: false);
+        Assert.Equal("● 待连接", pendingSwitch.Text);
+        Assert.Equal(HeaderStatusTone.Muted, pendingSwitch.Tone);
+
+        var scanningDot = MainWindow.ResolveHeaderStatusDotState(
+            selectedSerial: "",
+            resolvedNickname: "",
+            isSessionActive: false,
+            isDirectTcpP2p: false,
+            adbState: "",
+            isScanning: true,
+            isConnecting: false,
+            isAutoReconnecting: false,
+            failureMessage: null,
+            totalKnownDeviceCount: 0,
+            hasCompletedScanWithZeroDevices: false);
+        Assert.Equal("● 正在扫描...", scanningDot.Text);
+        Assert.Equal(HeaderStatusTone.Progress, scanningDot.Tone);
+
+        var zeroDetectedDot = MainWindow.ResolveHeaderStatusDotState(
+            selectedSerial: "",
+            resolvedNickname: "",
+            isSessionActive: false,
+            isDirectTcpP2p: false,
+            adbState: "",
+            isScanning: false,
+            isConnecting: false,
+            isAutoReconnecting: false,
+            failureMessage: null,
+            totalKnownDeviceCount: 0,
+            hasCompletedScanWithZeroDevices: true);
+        Assert.Equal("● 未检测到设备", zeroDetectedDot.Text);
+        Assert.Equal(HeaderStatusTone.Muted, zeroDetectedDot.Tone);
+
+        var unauthDot = MainWindow.ResolveHeaderStatusDotState(
+            selectedSerial: "R9TX405TZDP",
+            resolvedNickname: "SM-X210",
+            isSessionActive: false,
+            isDirectTcpP2p: false,
+            adbState: "unauthorized",
+            isScanning: false,
+            isConnecting: false,
+            isAutoReconnecting: false,
+            failureMessage: null,
+            totalKnownDeviceCount: 1,
+            hasCompletedScanWithZeroDevices: false);
+        Assert.Equal("● 等待手机授权", unauthDot.Text);
+        Assert.Equal(HeaderStatusTone.Warning, unauthDot.Tone);
+
+        // 3. Auto-connect on dropdown switch connects online USB & wireless devices while skipping active/offline/unauthorized
+        Assert.True(MainWindow.ShouldAutoConnectSelectedDevice("R9TX405TZDP", isSessionActive: false, isConnecting: false, adbState: "device", hasActiveFailureStatus: false));
+        Assert.True(MainWindow.ShouldAutoConnectSelectedDevice("192.168.234.135:5555", isSessionActive: false, isConnecting: false, adbState: "", hasActiveFailureStatus: false));
+        Assert.False(MainWindow.ShouldAutoConnectSelectedDevice("192.168.234.135:5555", isSessionActive: false, isConnecting: false, adbState: "", hasActiveFailureStatus: true));
+        Assert.False(MainWindow.ShouldAutoConnectSelectedDevice("R9TX405TZDP", isSessionActive: true, isConnecting: false, adbState: "device", hasActiveFailureStatus: false));
+        Assert.False(MainWindow.ShouldAutoConnectSelectedDevice("R9TX405TZDP", isSessionActive: false, isConnecting: false, adbState: "unauthorized", hasActiveFailureStatus: false));
+        Assert.False(MainWindow.ShouldAutoConnectSelectedDevice("192.168.234.135:5555", isSessionActive: false, isConnecting: false, adbState: "offline", hasActiveFailureStatus: false));
+
+        // 4. First-page empty/loading card states
+        Assert.Equal(
+            AppsEmptyStateKind.Hidden,
+            MainWindow.ResolveAppsEmptyStateKind(80, "R9TX405TZDP", isSelectedSessionActive: true, isSelectedAppsLoading: false, searchQuery: ""));
+        Assert.Equal(
+            AppsEmptyStateKind.LoadingApps,
+            MainWindow.ResolveAppsEmptyStateKind(0, "192.168.234.135:5555", isSelectedSessionActive: true, isSelectedAppsLoading: true, searchQuery: ""));
+        Assert.Equal(
+            AppsEmptyStateKind.DisconnectedGuide,
+            MainWindow.ResolveAppsEmptyStateKind(0, "", isSelectedSessionActive: false, isSelectedAppsLoading: false, searchQuery: ""));
+        Assert.Equal(
+            AppsEmptyStateKind.DisconnectedGuide,
+            MainWindow.ResolveAppsEmptyStateKind(0, "R9TX405TZDP", isSelectedSessionActive: false, isSelectedAppsLoading: false, searchQuery: ""));
+        Assert.Equal(
+            AppsEmptyStateKind.NoSearchMatch,
+            MainWindow.ResolveAppsEmptyStateKind(0, "R9TX405TZDP", isSelectedSessionActive: true, isSelectedAppsLoading: false, searchQuery: "nonexistent_query"));
+
+        // 5. Search input clear ("✕") button & watermark toggle on STA thread
+        Exception? staEx = null;
+        var staThread = new Thread(() =>
+        {
+            try
+            {
+                var box = new System.Windows.Controls.TextBox();
+                var grid = FluentTheme.CreateSearchInputBox(box, "搜索应用...");
+                var clearBtn = grid.Children.OfType<System.Windows.Controls.Button>().Single(b => b.Name == "PART_SearchClearButton");
+                var watermark = grid.Children.OfType<System.Windows.Controls.TextBlock>().Single(t => t.Name == "PART_SearchWatermark");
+
+                Assert.Equal(System.Windows.Visibility.Collapsed, clearBtn.Visibility);
+                Assert.Equal(System.Windows.Visibility.Visible, watermark.Visibility);
+
+                box.Text = "weixin";
+                Assert.Equal(System.Windows.Visibility.Visible, clearBtn.Visibility);
+                Assert.Equal(System.Windows.Visibility.Collapsed, watermark.Visibility);
+
+                clearBtn.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                Assert.Equal("", box.Text);
+                Assert.Equal(System.Windows.Visibility.Collapsed, clearBtn.Visibility);
+                Assert.Equal(System.Windows.Visibility.Visible, watermark.Visibility);
+            }
+            catch (Exception ex)
+            {
+                staEx = ex;
+            }
+        });
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+        staThread.Join();
+        Assert.Null(staEx);
     }
 }

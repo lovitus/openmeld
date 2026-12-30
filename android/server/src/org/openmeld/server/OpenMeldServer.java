@@ -57,7 +57,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * - `asyncQueryExecutor` -> parallel background pool for `list_apps_request`, `fs_*`, `storage_analyze_request`, `mcp_observe_request`.
  */
 public final class OpenMeldServer {
-    public static final String SERVER_VERSION = "0.6.4";
+    public static final String SERVER_VERSION = "0.7.0";
     private static final String MELD_IME_ID = ImeWatchdogMain.MELD_IME_ID;
     private static final int SOCKET_RECV_BUF_BYTES = 256 * 1024;
     private static final int SOCKET_SEND_BUF_BYTES = 512 * 1024;

@@ -1183,11 +1183,13 @@ public static class FluentTheme
 
         var watermark = new TextBlock
         {
+            Name = "PART_SearchWatermark",
             Text = placeholder,
             Foreground = TextMutedBrush,
             FontSize = 12,
             IsHitTestVisible = false,
             VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
             Margin = new Thickness(30, 0, 26, 0)
         };
 
@@ -1199,14 +1201,19 @@ public static class FluentTheme
 
         var clearBtn = new Button
         {
+            Name = "PART_SearchClearButton",
             Style = TryGetStyle("FluentRailButton"),
             Width = 22,
             Height = 22,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(0),
+            Cursor = Cursors.Hand,
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 4, 0),
             Content = Icon(FluentIconKind.Close, 9.5, TextSecondaryBrush),
-            ToolTip = "清空搜索内容",
+            ToolTip = "清空搜索内容 (Esc)",
             Visibility = Visibility.Collapsed,
             Focusable = false
         };

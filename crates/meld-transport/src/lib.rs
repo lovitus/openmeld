@@ -31,7 +31,7 @@ pub const REMOTE_APK_SHA256_PATH: &str = "/data/local/tmp/openmeld-helper.apk.sh
 pub const LEGACY_REMOTE_LOG_PATH: &str = "/data/local/tmp/openmeld-server.log";
 pub const LEGACY_REMOTE_ICON_CACHE_PATH: &str = "/data/local/tmp/OpenMeldLock/app_icons_96_v1.dat";
 pub const SERVER_MAIN_CLASS: &str = "org.openmeld.server.OpenMeldServer";
-pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.6.4";
+pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.7.0";
 /// Bulk `FileChunk` slice cap (`32 KiB`) so an in-flight chunk yields to `InputFast` in `< 0.5 ms`.
 pub const FILE_CHUNK_SLICE_BYTES: usize = 32 * 1024;
 
@@ -358,6 +358,81 @@ fn shared_server_init_locks() -> Arc<SerialServerInitLockMap> {
         .clone()
 }
 
+fn adb_daemon_start_lock() -> &'static tokio::sync::Mutex<()> {
+    static ADB_DAEMON_START_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    ADB_DAEMON_START_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn bundled_adb_candidates(base_dir: &Path, adb_name: &str) -> [PathBuf; 4] {
+    [
+        base_dir.join("Payload").join("platform-tools").join(adb_name),
+        base_dir.join("platform-tools").join(adb_name),
+        base_dir.join("adb").join(adb_name),
+        base_dir.join("resources").join("platform-tools").join(adb_name),
+    ]
+}
+
+fn resolve_adb_path_from_env(
+    explicit_path: Option<PathBuf>,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    android_home: Option<&std::ffi::OsStr>,
+    android_sdk_root: Option<&std::ffi::OsStr>,
+    local_app_data: Option<&std::ffi::OsStr>,
+    adb_name: &str,
+) -> PathBuf {
+    if let Some(p) = explicit_path {
+        if p.is_file() {
+            return p;
+        }
+        for candidate in bundled_adb_candidates(&p, adb_name) {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    if let Some(dir) = exe_dir {
+        for candidate in bundled_adb_candidates(dir, adb_name) {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    if let Some(dir) = cwd {
+        for candidate in bundled_adb_candidates(dir, adb_name) {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    for sdk in [android_home, android_sdk_root].into_iter().flatten() {
+        if !sdk.is_empty() {
+            let candidate = PathBuf::from(sdk).join("platform-tools").join(adb_name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    if let Some(local) = local_app_data {
+        if !local.is_empty() {
+            let candidate = PathBuf::from(local)
+                .join("Android")
+                .join("Sdk")
+                .join("platform-tools")
+                .join(adb_name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    PathBuf::from(adb_name)
+}
+
 #[derive(Clone)]
 pub struct AdbBridge {
     adb_path: PathBuf,
@@ -373,32 +448,31 @@ impl AdbBridge {
     }
 
     pub fn discover(explicit_path: Option<PathBuf>) -> Self {
-        if let Some(p) = explicit_path {
-            if p.exists() {
-                return Self::with_path(p);
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let bundled = dir.join("Payload").join("platform-tools").join(if cfg!(windows) {
-                    "adb.exe"
-                } else {
-                    "adb"
-                });
-                if bundled.exists() {
-                    return Self::with_path(bundled);
-                }
-            }
-        }
-        if let Ok(sdk) = std::env::var("ANDROID_HOME") {
-            let candidate = PathBuf::from(sdk)
-                .join("platform-tools")
-                .join(if cfg!(windows) { "adb.exe" } else { "adb" });
-            if candidate.exists() {
-                return Self::with_path(candidate);
-            }
-        }
-        Self::with_path(PathBuf::from(if cfg!(windows) { "adb.exe" } else { "adb" }))
+        let adb_name = if cfg!(windows) { "adb.exe" } else { "adb" };
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        let cwd = std::env::current_dir().ok();
+        let android_home = std::env::var_os("ANDROID_HOME");
+        let android_sdk_root = std::env::var_os("ANDROID_SDK_ROOT");
+        #[cfg(windows)]
+        let local_app_data = std::env::var_os("LOCALAPPDATA");
+        #[cfg(not(windows))]
+        let local_app_data: Option<std::ffi::OsString> = None;
+
+        Self::with_path(resolve_adb_path_from_env(
+            explicit_path,
+            exe_dir.as_deref(),
+            cwd.as_deref(),
+            android_home.as_deref(),
+            android_sdk_root.as_deref(),
+            local_app_data.as_deref(),
+            adb_name,
+        ))
+    }
+
+    pub fn adb_path(&self) -> &Path {
+        &self.adb_path
     }
 
     fn server_init_lock(&self, serial: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -412,20 +486,58 @@ impl AdbBridge {
         created
     }
 
-    /// Spawns `adb` CLI ONLY to `start-server` when `127.0.0.1:5037` is not yet listening.
+    /// Spawns `adb start-server` with `Stdio::null()` (preventing Windows daemon pipe-inheritance deadlocks)
+    /// ONLY when `127.0.0.1:5037` is not yet listening.
     pub async fn start_daemon_if_needed(&self) -> Result<()> {
         if connect_adb_smart_socket().await.is_ok() {
             return Ok(());
         }
+        let _start_guard = adb_daemon_start_lock().lock().await;
+        if connect_adb_smart_socket().await.is_ok() {
+            return Ok(());
+        }
+
         let port: u16 = std::env::var("ANDROID_ADB_SERVER_PORT")
             .ok()
             .and_then(|p| p.parse().ok())
             .unwrap_or(DEFAULT_ADB_SERVER_PORT);
         let port_str = port.to_string();
-        let _ = self
-            .run_adb(None, &["-P", &port_str, "start-server"])
-            .await;
-        Ok(())
+
+        let mut cmd = Command::new(&self.adb_path);
+        #[cfg(windows)]
+        {
+            #[allow(unused_imports)]
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.args(["-P", &port_str, "start-server"]);
+
+        let status = tokio::time::timeout(Duration::from_secs(8), cmd.status())
+            .await
+            .with_context(|| format!("adb start-server timed out ({})", self.adb_path.display()))?
+            .with_context(|| {
+                format!(
+                    "failed to launch bundled/system adb ({})",
+                    self.adb_path.display()
+                )
+            })?;
+
+        for _ in 0..25 {
+            if connect_adb_smart_socket().await.is_ok() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if connect_adb_smart_socket().await.is_ok() {
+            return Ok(());
+        }
+        Err(anyhow!(
+            "adb start-server exited ({status}) but 127.0.0.1:{port} is not listening (adb={})",
+            self.adb_path.display()
+        ))
     }
 
     /// Opens a `TCP_NODELAY` smart-socket connection to `127.0.0.1:5037`, starting `adb start-server`
@@ -872,16 +984,16 @@ impl AdbBridge {
         Ok(())
     }
 
-    /// Ensures `openmeld-server.dex` and `openmeld-helper.apk` (`versionName == 0.6.4`) are up to date
+    /// Ensures `openmeld-server.dex` and `openmeld-helper.apk` (`versionName == 0.7.0`) are up to date
     /// and `@openmeld` abstract Unix socket is listening.
     ///
     /// Fast warm path (`< 50 ms`): performs a single combined SHA-256 + `versionName` + `/proc/net/unix`
-    /// readiness probe over `shell,v2,raw:`. When DEX SHA-256, APK SHA-256 + `versionName=0.6.4`, and
+    /// readiness probe over `shell,v2,raw:`. When DEX SHA-256, APK SHA-256 + `versionName=0.7.0`, and
     /// `@openmeld` all match and `!force_restart`, returns immediately without re-pushing DEX or restarting
     /// `OpenMeldServer`. Whenever `openmeld-server.dex` changed (or `force_restart` is true), cleanly
     /// terminates the older server (`pkill -f` + `pkill -9 -f`) + any legacy `openmeld_ime_watchdog`
     /// processes, waits for the old `@openmeld` socket to vanish, pushes the updated DEX + `.sha256`,
-    /// installs the `0.6.4` helper APK, and launches the updated DEX with `>/dev/null 2>&1` (`0` Android flash disk writes).
+    /// installs the `0.7.0` helper APK, and launches the updated DEX with `>/dev/null 2>&1` (`0` Android flash disk writes).
     pub async fn ensure_device_server_ready(
         &self,
         serial: &str,
@@ -1113,7 +1225,7 @@ impl AdbBridge {
         Ok(())
     }
 
-    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.6.4`)
+    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.7.0`)
     /// entirely over native ADB TCP smart-sockets, starts the UID 2000 server if needed, and forwards
     /// a local TCP port to `localabstract:openmeld`.
     pub async fn bootstrap_device_server(
@@ -4787,7 +4899,7 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
 
     #[test]
     fn mandatory_volume_safety_and_helper_version_constants() {
-        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.6.4");
+        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.7.0");
         assert_eq!(FILE_CHUNK_SLICE_BYTES, 32 * 1024);
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 3 --set 1"));
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 0 --set 1"));
@@ -5283,5 +5395,103 @@ R9TX405TZDP            device product:gta9pwifi model:SM_X210 device:gta9pwifi t
         let offline_err = wireless_adb_handshake_timeout_message(false);
         assert!(offline_err.starts_with("device offline:"));
         assert!(offline_err.contains("无线调试"));
+    }
+
+    #[test]
+    fn adb_bridge_discover_prioritizes_portable_payload_bundle_over_sdk_and_path() {
+        let adb_name = if cfg!(windows) { "adb.exe" } else { "adb" };
+        let unique = format!(
+            "openmeld_adb_discover_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        );
+        let temp_root = std::env::temp_dir().join(unique);
+        let payload_dir = temp_root.join("Payload").join("platform-tools");
+        let sdk_dir = temp_root.join("fake_sdk");
+        let sdk_pt = sdk_dir.join("platform-tools");
+        let local_appdata = temp_root.join("local_appdata");
+        let local_sdk_pt = local_appdata
+            .join("Android")
+            .join("Sdk")
+            .join("platform-tools");
+
+        std::fs::create_dir_all(&payload_dir).unwrap();
+        std::fs::create_dir_all(&sdk_pt).unwrap();
+        std::fs::create_dir_all(&local_sdk_pt).unwrap();
+
+        let bundled_adb = payload_dir.join(adb_name);
+        let bundled_win_adb = payload_dir.join("adb.exe");
+        let sdk_adb = sdk_pt.join("adb.exe");
+        let local_adb = local_sdk_pt.join("adb.exe");
+
+        std::fs::write(&bundled_adb, b"stub").unwrap();
+        std::fs::write(&bundled_win_adb, b"stub").unwrap();
+        std::fs::write(&sdk_adb, b"stub").unwrap();
+        std::fs::write(&local_adb, b"stub").unwrap();
+
+        let explicit_file_bridge = AdbBridge::discover(Some(bundled_win_adb.clone()));
+        assert_eq!(explicit_file_bridge.adb_path(), bundled_win_adb.as_path());
+
+        let explicit_dir_bridge = AdbBridge::discover(Some(temp_root.clone()));
+        assert_eq!(explicit_dir_bridge.adb_path(), bundled_adb.as_path());
+
+        let resolved_from_exe = resolve_adb_path_from_env(
+            None,
+            Some(&temp_root),
+            None,
+            Some(sdk_dir.as_os_str()),
+            Some(sdk_dir.as_os_str()),
+            Some(local_appdata.as_os_str()),
+            "adb.exe",
+        );
+        assert_eq!(resolved_from_exe, bundled_win_adb);
+
+        let empty_exe_dir = temp_root.join("empty_bin");
+        std::fs::create_dir_all(&empty_exe_dir).unwrap();
+        let resolved_from_cwd = resolve_adb_path_from_env(
+            None,
+            Some(&empty_exe_dir),
+            Some(&temp_root),
+            Some(sdk_dir.as_os_str()),
+            None,
+            Some(local_appdata.as_os_str()),
+            "adb.exe",
+        );
+        assert_eq!(resolved_from_cwd, bundled_win_adb);
+
+        let resolved_from_sdk = resolve_adb_path_from_env(
+            None,
+            Some(&empty_exe_dir),
+            Some(&empty_exe_dir),
+            None,
+            Some(sdk_dir.as_os_str()),
+            Some(local_appdata.as_os_str()),
+            "adb.exe",
+        );
+        assert_eq!(resolved_from_sdk, sdk_adb);
+
+        let resolved_from_local = resolve_adb_path_from_env(
+            None,
+            Some(&empty_exe_dir),
+            Some(&empty_exe_dir),
+            None,
+            None,
+            Some(local_appdata.as_os_str()),
+            "adb.exe",
+        );
+        assert_eq!(resolved_from_local, local_adb);
+
+        let resolved_fallback = resolve_adb_path_from_env(
+            None,
+            Some(&empty_exe_dir),
+            Some(&empty_exe_dir),
+            None,
+            None,
+            None,
+            "adb.exe",
+        );
+        assert_eq!(resolved_fallback, PathBuf::from("adb.exe"));
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

@@ -26,6 +26,24 @@ namespace OpenMeld.Desktop.Windows;
 /// - 设备 (Devices): Connected DeviceCards with inline rename, Wireless ADB QR pairing, and 12-char ConnectCode.
 /// - 设置 (Settings): Fusion/Compatibility/Right-Click/Calls/Continuity, Camera, Win+D Widgets, PackageBatch, MCP JSON.
 /// </summary>
+public enum HeaderStatusTone
+{
+    Muted,
+    Progress,
+    Connected,
+    Warning
+}
+
+public readonly record struct HeaderStatusDotSpec(string Text, HeaderStatusTone Tone, string? ToolTip);
+
+public enum AppsEmptyStateKind
+{
+    Hidden,
+    LoadingApps,
+    DisconnectedGuide,
+    NoSearchMatch
+}
+
 public sealed class MainWindow : Window
 {
     private const double PanelClientWidthDip = 352.0;
@@ -55,11 +73,28 @@ public sealed class MainWindow : Window
     private long _flyoutHiddenTick;
     private int _activeTabIndex;
     private bool _autoConnectedOnce;
+    private bool _suppressDeviceComboSelectionChanged;
+    private bool _scanDevicesInFlight;
+    private bool _isAdbListScanPhase;
+    private bool _hasCompletedScanWithZeroDevices;
+    private string _activeRenderedSerial = "";
+    private readonly HashSet<string> _appsLoadingSerials = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _connectingSerials = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _lastAppsRequestTickBySerial = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string Pkg, string Label, int UserId)> _foregroundHandoffBySerial = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, JsonNode> _storageAnalysisBySerial = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _autoReconnectingSerials = new(StringComparer.Ordinal);
 
     // Header & Navigation
     private readonly Border _outerFrame;
     private readonly Button _flyoutModeBtn;
-    private readonly ComboBox _deviceCombo = new() { Height = 32, VerticalContentAlignment = VerticalAlignment.Center };
+    private Button? _scanDevicesTopBtn;
+    private readonly ComboBox _deviceCombo = new()
+    {
+        Height = 32,
+        Padding = new Thickness(9, 4, 26, 4),
+        VerticalContentAlignment = VerticalAlignment.Center
+    };
     private readonly TextBlock _statusDotText = new() { Text = "● 未连接", FontSize = 11, Foreground = TextSecondary, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly ContentControl _deviceRightAccessory = new() { VerticalAlignment = VerticalAlignment.Center };
     private readonly List<Button> _tabButtons = new();
@@ -81,6 +116,7 @@ public sealed class MainWindow : Window
     private readonly Border _pinnedSectionCard;
     private readonly UniformGrid _pinnedAppsGrid = new() { Columns = 4 };
     private readonly UniformGrid _allAppsGrid = new() { Columns = 4 };
+    private readonly Border _appsEmptyStateCard = CreateCard(new Thickness(14, 14, 14, 14));
     private readonly CheckBox _showSystemAppsCheck = new() { Content = "系统应用", FontSize = 11, Foreground = TextSecondary, VerticalAlignment = VerticalAlignment.Center };
     private JsonArray _cachedApps = new();
 
@@ -226,7 +262,7 @@ public sealed class MainWindow : Window
             Background = FluentTheme.HeaderBrush,
             BorderBrush = BorderSubtle,
             BorderThickness = new Thickness(0, 0, 0, 1),
-            Padding = new Thickness(12, 0, 0, 0),
+            Padding = new Thickness(10, 0, 0, 0),
             Margin = new Thickness(0, 0, 0, 6)
         };
         var headerDock = new DockPanel();
@@ -248,7 +284,7 @@ public sealed class MainWindow : Window
         var minCapBtn = new Button
         {
             Style = FluentTheme.TryGetStyle("FluentCaptionButton"),
-            Width = 36,
+            Width = 32,
             Height = 40,
             Content = FluentTheme.Icon(FluentIconKind.Minimize, 11.0, TextSecondary),
             ToolTip = "最小化"
@@ -260,7 +296,7 @@ public sealed class MainWindow : Window
         var closeCapBtn = new Button
         {
             Style = FluentTheme.TryGetStyle("FluentCloseButton"),
-            Width = 40,
+            Width = 36,
             Height = 40,
             Content = FluentTheme.Icon(FluentIconKind.Close, 11.0, TextSecondary),
             ToolTip = "收起到系统托盘"
@@ -272,26 +308,37 @@ public sealed class MainWindow : Window
         DockPanel.SetDock(quickIcons, Dock.Right);
         headerDock.Children.Add(quickIcons);
 
+        var leftHeaderGrid = new Grid { VerticalAlignment = VerticalAlignment.Center };
+        leftHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        leftHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
         var brandRow = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center,
             IsHitTestVisible = false
         };
-        var logoIcon = FluentTheme.CreateBrandLogoElement(20.0);
-        logoIcon.Margin = new Thickness(0, 0, 7, 0);
+        var logoIcon = FluentTheme.CreateBrandLogoElement(19.0);
+        logoIcon.Margin = new Thickness(0, 0, 5, 0);
         brandRow.Children.Add(logoIcon);
         brandRow.Children.Add(new TextBlock
         {
             Text = "OpenMeld",
-            FontSize = 14.5,
+            FontSize = 14,
             FontWeight = FontWeights.Bold,
             Foreground = TextPrimary,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 8, 0)
+            Margin = new Thickness(0, 0, 6, 0)
         });
-        brandRow.Children.Add(_statusDotText);
-        headerDock.Children.Add(brandRow);
+        Grid.SetColumn(brandRow, 0);
+        leftHeaderGrid.Children.Add(brandRow);
+
+        _statusDotText.Margin = new Thickness(0, 0, 4, 0);
+        WindowChrome.SetIsHitTestVisibleInChrome(_statusDotText, true);
+        Grid.SetColumn(_statusDotText, 1);
+        leftHeaderGrid.Children.Add(_statusDotText);
+
+        headerDock.Children.Add(leftHeaderGrid);
         headerBar.Child = headerDock;
         Grid.SetRow(headerBar, 0);
         mainLayout.Children.Add(headerBar);
@@ -316,39 +363,58 @@ public sealed class MainWindow : Window
         Grid.SetRow(tabBarBorder, 1);
         mainLayout.Children.Add(tabBarBorder);
 
-        // Row 2: DeviceSwitcher + Context-Sensitive Right Accessory
+        // Row 2: DeviceSwitcher + Scan + Connect + Context-Sensitive Right Accessory
         var switcherBorder = new Border
         {
             Background = BgSurface,
             BorderBrush = BorderSubtle,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(9),
-            Padding = new Thickness(8, 5, 8, 5),
+            Padding = new Thickness(7, 5, 7, 5),
             Margin = new Thickness(12, 0, 12, 6)
         };
         var switcherGrid = new Grid();
         switcherGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         switcherGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         switcherGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        switcherGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         _deviceCombo.SelectionChanged += (_, _) =>
         {
-            RenderDeviceCardsFromCache();
-            if (!string.IsNullOrEmpty(SelectedSerial) && _cachedApps.Count == 0)
-            {
-                RequestInstalledApps();
-            }
+            if (_suppressDeviceComboSelectionChanged) return;
+            HandleSelectedDeviceSwitched();
         };
         Grid.SetColumn(_deviceCombo, 0);
         switcherGrid.Children.Add(_deviceCombo);
 
-        var reconnectBtn = MakeVectorPillButton(FluentIconKind.Bolt, "连接或刷新当前设备", () => ConnectSelectedDevice(fetchApps: true));
-        reconnectBtn.Margin = new Thickness(6, 0, 0, 0);
-        Grid.SetColumn(reconnectBtn, 1);
+        _scanDevicesTopBtn = new Button
+        {
+            Style = FluentTheme.TryGetStyle("FluentCapsuleButton"),
+            Height = 30,
+            Padding = new Thickness(7, 3, 8, 3),
+            Margin = new Thickness(5, 0, 0, 0),
+            Content = FluentTheme.IconLabel(FluentIconKind.Refresh, "扫描", 12.0, TextPrimary, 3.5, 11.5),
+            ToolTip = "扫描已连接的 USB / 无线 ADB 设备"
+        };
+        _scanDevicesTopBtn.Click += (_, _) => _ = ScanAndConnectDevicesFromUiAsync();
+        Grid.SetColumn(_scanDevicesTopBtn, 1);
+        switcherGrid.Children.Add(_scanDevicesTopBtn);
+
+        var reconnectBtn = MakeVectorPillButton(FluentIconKind.Bolt, "连接或刷新当前设备", () =>
+        {
+            if (!string.IsNullOrEmpty(SelectedSerial))
+            {
+                _deviceCardStatusBySerial.Remove(SelectedSerial);
+            }
+            ConnectSelectedDevice(fetchApps: true);
+        });
+        reconnectBtn.Width = 30;
+        reconnectBtn.Margin = new Thickness(4, 0, 0, 0);
+        Grid.SetColumn(reconnectBtn, 2);
         switcherGrid.Children.Add(reconnectBtn);
 
-        _deviceRightAccessory.Margin = new Thickness(5, 0, 0, 0);
-        Grid.SetColumn(_deviceRightAccessory, 2);
+        _deviceRightAccessory.Margin = new Thickness(4, 0, 0, 0);
+        Grid.SetColumn(_deviceRightAccessory, 3);
         switcherGrid.Children.Add(_deviceRightAccessory);
 
         switcherBorder.Child = switcherGrid;
@@ -411,6 +477,8 @@ public sealed class MainWindow : Window
         Content = _outerFrame;
 
         SwitchTab(0);
+        RenderAppsGrid();
+        SyncHeaderStatusDotForSelectedDevice();
 
         MeldClientController.Instance.LogAppended += line =>
         {
@@ -424,7 +492,7 @@ public sealed class MainWindow : Window
         {
             Dispatcher.BeginInvoke(() =>
             {
-                if (ser != SelectedSerial) return;
+                if (!ShouldApplyDeviceScopedUiEvent(SelectedSerial, ser)) return;
                 _transferStatusBar.Visibility = Visibility.Visible;
                 _transferStatusText.Text = completed
                     ? $"传输完成：{fileName} ({StorageDrillDownControl.FormatBytes((ulong)Math.Max(0, total))})"
@@ -432,7 +500,31 @@ public sealed class MainWindow : Window
             });
         };
         MeldClientController.Instance.ControlMessageReceived += OnDeviceControlMessage;
-        MeldClientController.Instance.ConnectedDevicesChanged += () => Dispatcher.BeginInvoke(RenderDeviceCardsFromCache);
+        MeldClientController.Instance.ConnectedDevicesChanged += () => Dispatcher.BeginInvoke(() =>
+        {
+            RenderDeviceCardsFromCache();
+            SyncHeaderStatusDotForSelectedDevice();
+        });
+        MeldClientController.Instance.AdbDevicesSnapshotChanged += arr => Dispatcher.BeginInvoke(() =>
+        {
+            if (arr.Count > 0)
+            {
+                _hasCompletedScanWithZeroDevices = false;
+            }
+            PopulateDeviceComboFromSnapshot(arr);
+            RenderDeviceCardsFromCache();
+            SyncHeaderStatusDotForSelectedDevice();
+
+            string sel = SelectedSerial;
+            if (!string.IsNullOrEmpty(sel)
+                && string.Equals(MeldClientController.Instance.GetCachedAdbDeviceState(sel), "device", StringComparison.OrdinalIgnoreCase)
+                && MeldClientController.Instance.GetDeviceInfo(sel) is not { IsSessionActive: true }
+                && !_connectingSerials.Contains(sel))
+            {
+                _deviceCardStatusBySerial.Remove(sel);
+                ConnectSelectedDevice(fetchApps: true);
+            }
+        });
         MeldClientController.Instance.OpenMirrorWindowsChanged += () => Dispatcher.BeginInvoke(RenderAppsGrid);
         MeldClientController.Instance.UnboundWidgetFrameReceived += (ser, wid, w, h, png) =>
         {
@@ -443,6 +535,7 @@ public sealed class MainWindow : Window
             RenderAppsGrid();
             UpdateSwitcherAccessory();
             UpdateNotificationSectionHeaders();
+            SyncHeaderStatusDotForSelectedDevice();
         });
 
         PreviewDragOver += OnWindowPreviewDragOver;
@@ -578,6 +671,13 @@ public sealed class MainWindow : Window
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (e.Key == Key.Escape && !string.IsNullOrEmpty(_appSearchBox.Text))
+        {
+            _appSearchBox.Clear();
+            e.Handled = true;
+            return;
+        }
+
         if (_isFlyoutMode && e.Key == Key.Escape)
         {
             HideFlyout();
@@ -680,7 +780,7 @@ public sealed class MainWindow : Window
         _showSystemAppsCheck.Checked += (_, _) => RenderAppsGrid();
         _showSystemAppsCheck.Unchecked += (_, _) => RenderAppsGrid();
         rightTools.Children.Add(_showSystemAppsCheck);
-        var refreshBtn = MakeVectorPillButton(FluentIconKind.Refresh, "刷新应用列表与高清图标", RequestInstalledApps);
+        var refreshBtn = MakeVectorPillButton(FluentIconKind.Refresh, "刷新应用列表与高清图标", () => RequestInstalledApps(bypassDedupe: true));
         refreshBtn.Margin = new Thickness(5, 0, 0, 0);
         rightTools.Children.Add(refreshBtn);
         Grid.SetColumn(rightTools, 1);
@@ -693,9 +793,13 @@ public sealed class MainWindow : Window
         DockPanel.SetDock(searchStack, Dock.Top);
         dock.Children.Add(searchStack);
 
+        _appsEmptyStateCard.Margin = new Thickness(0, 6, 0, 6);
+        _appsEmptyStateCard.Visibility = Visibility.Collapsed;
+
         var bodyStack = new StackPanel();
         bodyStack.Children.Add(_pinnedSectionCard);
         bodyStack.Children.Add(_allAppsGrid);
+        bodyStack.Children.Add(_appsEmptyStateCard);
 
         dock.Children.Add(new ScrollViewer
         {
@@ -944,6 +1048,8 @@ public sealed class MainWindow : Window
             ? Visibility.Visible
             : Visibility.Collapsed;
 
+        UpdateAppsEmptyStateCard(query, matchedCount);
+
         if (!string.IsNullOrEmpty(query))
         {
             var planned = OpenContent.Plan(query);
@@ -990,6 +1096,110 @@ public sealed class MainWindow : Window
                             _appSearchBox.Clear();
                         }
                     }));
+            }
+        }
+    }
+
+    public static AppsEmptyStateKind ResolveAppsEmptyStateKind(
+        int renderedAppTileCount,
+        string? selectedSerial,
+        bool isSelectedSessionActive,
+        bool isSelectedAppsLoading,
+        string? searchQuery)
+    {
+        if (renderedAppTileCount > 0) return AppsEmptyStateKind.Hidden;
+        if (!string.IsNullOrEmpty(selectedSerial) && isSelectedAppsLoading) return AppsEmptyStateKind.LoadingApps;
+        if (string.IsNullOrEmpty(selectedSerial) || !isSelectedSessionActive) return AppsEmptyStateKind.DisconnectedGuide;
+        if (!string.IsNullOrEmpty(searchQuery)) return AppsEmptyStateKind.NoSearchMatch;
+        return AppsEmptyStateKind.LoadingApps;
+    }
+
+    private void UpdateAppsEmptyStateCard(string query, int matchedCount)
+    {
+        string sel = SelectedSerial;
+        bool isSessionActive = !string.IsNullOrEmpty(sel)
+            && MeldClientController.Instance.GetDeviceInfo(sel) is { IsSessionActive: true };
+        bool isLoading = !string.IsNullOrEmpty(sel)
+            && (_appsLoadingSerials.Contains(sel) || _connectingSerials.Contains(sel));
+
+        var state = ResolveAppsEmptyStateKind(
+            _allAppsGrid.Children.Count,
+            sel,
+            isSessionActive,
+            isLoading,
+            matchedCount == 0 ? query : "");
+
+        if (state == AppsEmptyStateKind.Hidden)
+        {
+            _appsEmptyStateCard.Visibility = Visibility.Collapsed;
+            _appsEmptyStateCard.Child = null;
+            return;
+        }
+
+        _appsEmptyStateCard.Visibility = Visibility.Visible;
+        switch (state)
+        {
+            case AppsEmptyStateKind.LoadingApps:
+            {
+                string loadingHint = _appsLoadingSerials.Contains(sel) || _connectingSerials.Contains(sel)
+                    ? "正在同步应用列表与高清图标..."
+                    : "正在准备应用列表（可点击右上角刷新同步）...";
+                _appsEmptyStateCard.Background = BgSurface;
+                _appsEmptyStateCard.Padding = new Thickness(14, 16, 14, 16);
+                _appsEmptyStateCard.Child = new StackPanel
+                {
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Children =
+                    {
+                        new TextBlock
+                        {
+                            Text = loadingHint,
+                            FontSize = 12,
+                            Foreground = TextSecondary,
+                            TextAlignment = TextAlignment.Center,
+                            TextWrapping = TextWrapping.Wrap
+                        }
+                    }
+                };
+                break;
+            }
+            case AppsEmptyStateKind.DisconnectedGuide:
+            {
+                _appsEmptyStateCard.Background = BgCard;
+                _appsEmptyStateCard.Padding = new Thickness(14, 14, 14, 12);
+                var stack = new StackPanel();
+                stack.Children.Add(IconSectionTitle(FluentIconKind.Phone, "尚未连接到手机或平板"));
+                stack.Children.Add(new TextBlock
+                {
+                    Text = "插入 USB 数据线并开启手机「开发者选项 -> USB 调试」（小米机型请同时开启「USB 调试(安全设置)」），或使用无线 ADB 连接。",
+                    FontSize = 11.5,
+                    Foreground = TextSecondary,
+                    TextWrapping = TextWrapping.Wrap,
+                    LineHeight = 17.5,
+                    Margin = new Thickness(0, 2, 0, 10)
+                });
+                var actions = new WrapPanel();
+                var scanBtn = MakePrimaryButton("扫描设备", () => _ = ScanAndConnectDevicesFromUiAsync());
+                scanBtn.IsEnabled = !_scanDevicesInFlight;
+                actions.Children.Add(scanBtn);
+                actions.Children.Add(MakeSubtleButton("前往「设备」页无线连接", () => SwitchTab(3)));
+                stack.Children.Add(actions);
+                _appsEmptyStateCard.Child = stack;
+                break;
+            }
+            case AppsEmptyStateKind.NoSearchMatch:
+            {
+                _appsEmptyStateCard.Background = BgSurface;
+                _appsEmptyStateCard.Padding = new Thickness(12, 12, 12, 12);
+                _appsEmptyStateCard.Child = new TextBlock
+                {
+                    Text = "未找到匹配的应用（可使用下方快捷指令直接发送到手机）",
+                    FontSize = 11.5,
+                    Foreground = TextSecondary,
+                    TextAlignment = TextAlignment.Center,
+                    TextWrapping = TextWrapping.Wrap
+                };
+                break;
             }
         }
     }
@@ -2245,7 +2455,7 @@ public sealed class MainWindow : Window
         var stack = new StackPanel();
 
         var headerRow = new DockPanel { Margin = new Thickness(2, 0, 2, 6) };
-        var refreshBtn = MakeMiniTagButton("扫描设备", "在后台扫描 ADB 已连接的设备", () => _ = RefreshDevicesAsync(false));
+        var refreshBtn = MakeMiniTagButton("扫描设备", "在后台扫描 ADB 已连接的设备", () => _ = ScanAndConnectDevicesFromUiAsync());
         DockPanel.SetDock(refreshBtn, Dock.Right);
         headerRow.Children.Add(refreshBtn);
         headerRow.Children.Add(IconSectionTitle(FluentIconKind.Phone, "已发现与已连接设备"));
@@ -2545,30 +2755,151 @@ public sealed class MainWindow : Window
             : "连接设备";
     }
 
-    private void ApplyConnectionFailureStatusDot(string serial, string message)
+    public static bool ShouldApplyDeviceScopedUiEvent(string? selectedSerial, string? eventSerial) =>
+        !string.IsNullOrEmpty(selectedSerial)
+        && string.Equals(selectedSerial, eventSerial, StringComparison.Ordinal);
+
+    public static bool ShouldAutoConnectSelectedDevice(
+        string? serial,
+        bool isSessionActive,
+        bool isConnecting,
+        string? adbState,
+        bool hasActiveFailureStatus)
     {
-        if (MeldClientController.Instance.GetConnectedDevices().Count > 0
-            && !string.Equals(SelectedSerial, serial, StringComparison.Ordinal))
+        if (string.IsNullOrWhiteSpace(serial) || isSessionActive || isConnecting) return false;
+        if (string.Equals(adbState, "offline", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(adbState, "unauthorized", StringComparison.OrdinalIgnoreCase))
         {
-            return;
+            return false;
+        }
+        if (string.Equals(adbState, "device", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        return MeldClientController.IsWirelessAdbSerial(serial) && !hasActiveFailureStatus;
+    }
+
+    public static HeaderStatusDotSpec ResolveHeaderStatusDotState(
+        string? selectedSerial,
+        string? resolvedNickname,
+        bool isSessionActive,
+        bool isDirectTcpP2p,
+        string? adbState,
+        bool isScanning,
+        bool isConnecting,
+        bool isAutoReconnecting,
+        string? failureMessage,
+        int totalKnownDeviceCount,
+        bool hasCompletedScanWithZeroDevices)
+    {
+        if (isScanning)
+        {
+            return new HeaderStatusDotSpec("● 正在扫描...", HeaderStatusTone.Progress, "正在扫描已连接的 USB 与无线 ADB 设备...");
         }
 
-        _statusDotText.Foreground = Brushes.Salmon;
-        _statusDotText.ToolTip = message;
-        if (message.Contains("授权", StringComparison.Ordinal)
-            || message.Contains("unauthorized", StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrEmpty(selectedSerial))
         {
-            _statusDotText.Text = "● 等待手机授权";
+            return totalKnownDeviceCount == 0 && hasCompletedScanWithZeroDevices
+                ? new HeaderStatusDotSpec("● 未检测到设备", HeaderStatusTone.Muted, "未检测到已开启 USB 调试或无线 ADB 的设备")
+                : new HeaderStatusDotSpec("● 未连接", HeaderStatusTone.Muted, "尚未选择或连接设备");
         }
-        else if (message.Contains("offline", StringComparison.OrdinalIgnoreCase)
-                 || message.Contains("离线", StringComparison.Ordinal))
+
+        if (isConnecting)
         {
-            _statusDotText.Text = "● 设备离线";
+            string tip = string.IsNullOrEmpty(failureMessage) ? $"正在连接 {selectedSerial}..." : failureMessage;
+            return new HeaderStatusDotSpec("● 连接中...", HeaderStatusTone.Progress, tip);
         }
-        else
+
+        bool isOffline = !isDirectTcpP2p && string.Equals(adbState, "offline", StringComparison.OrdinalIgnoreCase);
+        bool isUnauthorized = !isDirectTcpP2p && string.Equals(adbState, "unauthorized", StringComparison.OrdinalIgnoreCase);
+
+        if (isSessionActive && !isOffline && !isUnauthorized)
         {
-            _statusDotText.Text = "● 连接失败";
+            string nick = string.IsNullOrWhiteSpace(resolvedNickname) ? selectedSerial : resolvedNickname.Trim();
+            return new HeaderStatusDotSpec($"● {nick}", HeaderStatusTone.Connected, $"{nick} ({selectedSerial}) — 已连接");
         }
+
+        if (isAutoReconnecting)
+        {
+            return new HeaderStatusDotSpec("● 连接闪断，重连中...", HeaderStatusTone.Progress, $"{selectedSerial} 会话重连中...");
+        }
+
+        if (isUnauthorized
+            || (!string.IsNullOrEmpty(failureMessage)
+                && (failureMessage.Contains("授权", StringComparison.Ordinal)
+                    || failureMessage.Contains("unauthorized", StringComparison.OrdinalIgnoreCase))))
+        {
+            string tip = string.IsNullOrEmpty(failureMessage)
+                ? $"请在设备 {selectedSerial} 屏幕上勾选「一律允许」并点击「允许调试」"
+                : failureMessage;
+            return new HeaderStatusDotSpec("● 等待手机授权", HeaderStatusTone.Warning, tip);
+        }
+
+        if (isOffline
+            || (!string.IsNullOrEmpty(failureMessage)
+                && (failureMessage.Contains("offline", StringComparison.OrdinalIgnoreCase)
+                    || failureMessage.Contains("离线", StringComparison.Ordinal))))
+        {
+            string tip = string.IsNullOrEmpty(failureMessage)
+                ? $"设备 {selectedSerial} 当前处于离线状态 (offline)"
+                : failureMessage;
+            return new HeaderStatusDotSpec("● 设备离线", HeaderStatusTone.Warning, tip);
+        }
+
+        if (!string.IsNullOrEmpty(failureMessage))
+        {
+            return new HeaderStatusDotSpec("● 连接失败", HeaderStatusTone.Warning, failureMessage);
+        }
+
+        string pendingNick = string.IsNullOrWhiteSpace(resolvedNickname) ? selectedSerial : resolvedNickname.Trim();
+        return new HeaderStatusDotSpec("● 待连接", HeaderStatusTone.Muted, $"{pendingNick} ({selectedSerial}) — 待连接");
+    }
+
+    private void SyncHeaderStatusDotForSelectedDevice()
+    {
+        string sel = SelectedSerial;
+        var devInfo = !string.IsNullOrEmpty(sel) ? MeldClientController.Instance.GetDeviceInfo(sel) : null;
+        string adbState = !string.IsNullOrEmpty(sel) ? MeldClientController.Instance.GetCachedAdbDeviceState(sel) : "";
+        string rawModel = devInfo?.Model ?? MeldClientController.Instance.GetCachedAdbDeviceModel(sel).Replace('_', '-');
+        if (string.IsNullOrWhiteSpace(rawModel)) rawModel = sel;
+        string nick = !string.IsNullOrEmpty(sel)
+            ? MeldPreferences.Instance.GetDeviceDisplayName(sel, rawModel)
+            : "";
+
+        string? cardMsg = null;
+        bool cardInProgress = false;
+        if (!string.IsNullOrEmpty(sel) && _deviceCardStatusBySerial.TryGetValue(sel, out var st))
+        {
+            cardInProgress = st.IsProgress;
+            cardMsg = st.Message;
+        }
+
+        bool isConnecting = !string.IsNullOrEmpty(sel)
+            && (_connectingSerials.Contains(sel) || cardInProgress);
+        bool isAutoReconnecting = !string.IsNullOrEmpty(sel) && _autoReconnectingSerials.Contains(sel);
+
+        var spec = ResolveHeaderStatusDotState(
+            selectedSerial: sel,
+            resolvedNickname: nick,
+            isSessionActive: devInfo is { IsSessionActive: true },
+            isDirectTcpP2p: devInfo?.IsDirectTcpP2p == true,
+            adbState: adbState,
+            isScanning: _isAdbListScanPhase,
+            isConnecting: isConnecting,
+            isAutoReconnecting: isAutoReconnecting,
+            failureMessage: cardInProgress ? cardMsg : cardMsg,
+            totalKnownDeviceCount: _deviceCombo.Items.Count,
+            hasCompletedScanWithZeroDevices: _hasCompletedScanWithZeroDevices);
+
+        _statusDotText.Text = spec.Text;
+        _statusDotText.ToolTip = spec.ToolTip;
+        _statusDotText.Foreground = spec.Tone switch
+        {
+            HeaderStatusTone.Connected => SuccessGreen,
+            HeaderStatusTone.Progress => AccentBlue,
+            HeaderStatusTone.Warning => Brushes.Salmon,
+            _ => TextSecondary
+        };
     }
 
     private async Task ConnectWirelessDeviceFromUiAsync(string rawHostPort, bool fetchApps)
@@ -2578,6 +2909,7 @@ public sealed class MainWindow : Window
         if (string.IsNullOrEmpty(normalized)) return;
 
         _wadbConnectInFlight = true;
+        _connectingSerials.Add(normalized);
         if (_wadbHostBox != null && string.IsNullOrWhiteSpace(_wadbHostBox.Text))
         {
             _wadbHostBox.Text = normalized;
@@ -2595,17 +2927,24 @@ public sealed class MainWindow : Window
             _wadbStatusText.Visibility = Visibility.Visible;
         }
         _deviceCardStatusBySerial[normalized] = (true, WadbConnectingHandshakeStatusText);
-        _statusDotText.Foreground = AccentBlue;
-        _statusDotText.Text = "● 连接中...";
-        _statusDotText.ToolTip = WadbConnectingHandshakeStatusText;
+        SyncHeaderStatusDotForSelectedDevice();
         RenderDeviceCardsFromCache();
+        if (string.Equals(SelectedSerial, normalized, StringComparison.Ordinal))
+        {
+            RenderAppsGrid();
+        }
 
         try
         {
             var (ok, endpoint, message) = await MeldClientController.Instance.ConnectWirelessAdbAndBootstrapAsync(normalized);
             string targetSerial = !string.IsNullOrEmpty(endpoint) ? endpoint : normalized;
+            _connectingSerials.Remove(normalized);
+            _connectingSerials.Remove(targetSerial);
+
             if (ok)
             {
+                _hasCompletedScanWithZeroDevices = false;
+                _autoReconnectingSerials.Remove(targetSerial);
                 _deviceCardStatusBySerial.Remove(normalized);
                 _deviceCardStatusBySerial.Remove(targetSerial);
             }
@@ -2621,6 +2960,7 @@ public sealed class MainWindow : Window
                 RenderDeviceCardsFromCache();
             }
 
+            SyncHeaderStatusDotForSelectedDevice();
             if (ok)
             {
                 if (_wadbStatusText != null)
@@ -2629,10 +2969,14 @@ public sealed class MainWindow : Window
                     _wadbStatusText.Text = message;
                     _wadbStatusText.Visibility = Visibility.Visible;
                 }
-                _statusDotText.Foreground = SuccessGreen;
-                _statusDotText.Text = "● 已连接";
-                _statusDotText.ToolTip = null;
-                if (fetchApps) RequestInstalledApps();
+                if (fetchApps)
+                {
+                    RequestInstalledAppsFor(targetSerial);
+                }
+                else if (string.Equals(SelectedSerial, targetSerial, StringComparison.Ordinal))
+                {
+                    RenderAppsGrid();
+                }
             }
             else
             {
@@ -2642,11 +2986,15 @@ public sealed class MainWindow : Window
                     _wadbStatusText.Text = message;
                     _wadbStatusText.Visibility = Visibility.Visible;
                 }
-                ApplyConnectionFailureStatusDot(targetSerial, message);
+                if (string.Equals(SelectedSerial, targetSerial, StringComparison.Ordinal))
+                {
+                    RenderAppsGrid();
+                }
             }
         }
         finally
         {
+            _connectingSerials.Remove(normalized);
             _wadbConnectInFlight = false;
             if (_wadbConnectBtn != null)
             {
@@ -2816,6 +3164,7 @@ public sealed class MainWindow : Window
                 string connectBtnText = ResolveDeviceCardConnectButtonLabel(effectiveState);
                 var connectCardBtn = MakeSubtleButton(connectBtnText, () =>
                 {
+                    _deviceCardStatusBySerial.Remove(serial);
                     SelectDeviceInCombo(serial);
                     if (isWirelessAdb)
                     {
@@ -2920,7 +3269,7 @@ public sealed class MainWindow : Window
             {
                 new TextBlock
                 {
-                    Text = "OpenMeld v0.6.4",
+                    Text = "OpenMeld v0.7.0",
                     FontSize = 14,
                     FontWeight = FontWeights.Bold,
                     Foreground = TextPrimary
@@ -3126,6 +3475,76 @@ public sealed class MainWindow : Window
     public void RefreshDevices(bool autoConnectFirstOnline) =>
         _ = RefreshDevicesAsync(autoConnectFirstOnline);
 
+    public async Task ScanAndConnectDevicesFromUiAsync()
+    {
+        if (_scanDevicesInFlight) return;
+        _scanDevicesInFlight = true;
+        _isAdbListScanPhase = true;
+        if (_scanDevicesTopBtn != null) _scanDevicesTopBtn.IsEnabled = false;
+        _statusDotText.Foreground = AccentBlue;
+        _statusDotText.Text = "● 正在扫描...";
+        _statusDotText.ToolTip = "正在扫描已连接的 USB 与无线 ADB 设备...";
+        RenderAppsGrid();
+
+        try
+        {
+            foreach (string key in _deviceCardStatusBySerial.Where(kv => !kv.Value.IsProgress).Select(kv => kv.Key).ToArray())
+            {
+                _deviceCardStatusBySerial.Remove(key);
+            }
+
+            await RefreshDevicesAsync(autoConnectFirstOnline: true);
+            _isAdbListScanPhase = false;
+
+            string sel = SelectedSerial;
+            int totalDevices = _deviceCombo.Items.Count;
+            if (totalDevices == 0 || string.IsNullOrEmpty(sel))
+            {
+                _hasCompletedScanWithZeroDevices = totalDevices == 0;
+                SyncHeaderStatusDotForSelectedDevice();
+                RenderAppsGrid();
+                return;
+            }
+
+            _hasCompletedScanWithZeroDevices = false;
+            var info = MeldClientController.Instance.GetDeviceInfo(sel);
+            if (info is not { IsSessionActive: true })
+            {
+                string adbState = MeldClientController.Instance.GetCachedAdbDeviceState(sel);
+                if (string.Equals(adbState, "device", StringComparison.OrdinalIgnoreCase)
+                    || MeldClientController.IsWirelessAdbSerial(sel))
+                {
+                    await ConnectSelectedDeviceAsync(fetchApps: true);
+                }
+                else
+                {
+                    SyncHeaderStatusDotForSelectedDevice();
+                    RenderAppsGrid();
+                }
+            }
+            else
+            {
+                SyncHeaderStatusDotForSelectedDevice();
+                if (_cachedApps.Count == 0)
+                {
+                    RequestInstalledAppsFor(sel);
+                }
+                else
+                {
+                    RenderAppsGrid();
+                }
+            }
+        }
+        finally
+        {
+            _isAdbListScanPhase = false;
+            _scanDevicesInFlight = false;
+            if (_scanDevicesTopBtn != null) _scanDevicesTopBtn.IsEnabled = true;
+            SyncHeaderStatusDotForSelectedDevice();
+            RenderAppsGrid();
+        }
+    }
+
     public async Task RefreshDevicesAsync(bool autoConnectFirstOnline)
     {
         PopulateDeviceComboFromSnapshot(MeldClientController.Instance.GetCachedAdbDevices());
@@ -3133,59 +3552,190 @@ public sealed class MainWindow : Window
 
         var res = await MeldClientController.Instance.ListAdbDevicesAsync();
         var arr = res?["data"]?.AsArray() ?? MeldClientController.Instance.GetCachedAdbDevices();
+        if (arr.Count > 0)
+        {
+            _hasCompletedScanWithZeroDevices = false;
+        }
         PopulateDeviceComboFromSnapshot(arr);
         RenderDeviceCardsFromCache();
 
         if (autoConnectFirstOnline && !_autoConnectedOnce && !string.IsNullOrEmpty(SelectedSerial))
         {
             _autoConnectedOnce = true;
-            ConnectSelectedDevice(fetchApps: true);
+            if (MeldClientController.Instance.GetDeviceInfo(SelectedSerial) is not { IsSessionActive: true }
+                && !_connectingSerials.Contains(SelectedSerial))
+            {
+                ConnectSelectedDevice(fetchApps: true);
+            }
         }
     }
 
     private void PopulateDeviceComboFromSnapshot(JsonArray? adbArr)
     {
         string prevSerial = SelectedSerial;
-        _deviceCombo.Items.Clear();
-
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var live in MeldClientController.Instance.GetConnectedDevices())
+        _suppressDeviceComboSelectionChanged = true;
+        try
         {
-            seen.Add(live.Serial);
-            string nick = MeldPreferences.Instance.GetDeviceDisplayName(live.Serial, live.Model);
-            var item = new ComboBoxItem
-            {
-                Tag = live.Serial,
-                Content = $"{nick} ({live.TransportType.ToUpperInvariant()})"
-            };
-            _deviceCombo.Items.Add(item);
-            if (live.Serial == prevSerial || _deviceCombo.SelectedItem == null)
-            {
-                _deviceCombo.SelectedItem = item;
-            }
-        }
+            _deviceCombo.Items.Clear();
 
-        if (adbArr != null)
-        {
-            foreach (var d in adbArr)
+            ComboBoxItem? matchPrev = null;
+            ComboBoxItem? firstConnected = null;
+            ComboBoxItem? firstOnlineAdb = null;
+            ComboBoxItem? firstAny = null;
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var live in MeldClientController.Instance.GetConnectedDevices())
             {
-                string serial = d?["serial"]?.GetValue<string>() ?? "";
-                if (string.IsNullOrEmpty(serial) || !seen.Add(serial)) continue;
-                string state = d?["state"]?.GetValue<string>() ?? "";
-                string model = d?["model"]?.GetValue<string>() ?? serial;
-                string transport = d?["transport_type"]?.GetValue<string>() ?? "usb";
-                string nick = MeldPreferences.Instance.GetDeviceDisplayName(serial, model);
+                seen.Add(live.Serial);
+                string nick = MeldPreferences.Instance.GetDeviceDisplayName(live.Serial, live.Model);
+                string caption = $"{nick} ({live.TransportType.ToUpperInvariant()})";
                 var item = new ComboBoxItem
                 {
-                    Tag = serial,
-                    Content = $"{nick} ({transport.ToUpperInvariant()} · {state})"
+                    Tag = live.Serial,
+                    Content = caption,
+                    ToolTip = $"{nick} · {live.Serial} ({live.TransportType.ToUpperInvariant()} · 已连接)"
                 };
                 _deviceCombo.Items.Add(item);
-                if (serial == prevSerial || (state == "device" && _deviceCombo.SelectedItem == null))
+                firstConnected ??= item;
+                firstAny ??= item;
+                if (string.Equals(live.Serial, prevSerial, StringComparison.Ordinal))
                 {
-                    _deviceCombo.SelectedItem = item;
+                    matchPrev = item;
                 }
             }
+
+            if (adbArr != null)
+            {
+                foreach (var d in adbArr)
+                {
+                    string serial = d?["serial"]?.GetValue<string>() ?? "";
+                    if (string.IsNullOrEmpty(serial) || !seen.Add(serial)) continue;
+                    string state = d?["state"]?.GetValue<string>() ?? "";
+                    string rawModel = (d?["model"]?.GetValue<string>() ?? serial).Replace('_', '-');
+                    string transport = d?["transport_type"]?.GetValue<string>() ?? (MeldClientController.IsWirelessAdbSerial(serial) ? "wifi" : "usb");
+                    string nick = MeldPreferences.Instance.GetDeviceDisplayName(serial, rawModel);
+                    string caption = $"{nick} ({transport.ToUpperInvariant()} · {state})";
+                    var item = new ComboBoxItem
+                    {
+                        Tag = serial,
+                        Content = caption,
+                        ToolTip = $"{nick} · {serial} ({transport.ToUpperInvariant()} · {state})"
+                    };
+                    _deviceCombo.Items.Add(item);
+                    if (string.Equals(state, "device", StringComparison.OrdinalIgnoreCase))
+                    {
+                        firstOnlineAdb ??= item;
+                    }
+                    firstAny ??= item;
+                    if (string.Equals(serial, prevSerial, StringComparison.Ordinal))
+                    {
+                        matchPrev = item;
+                    }
+                }
+            }
+
+            var targetSelection = matchPrev ?? firstConnected ?? firstOnlineAdb ?? firstAny;
+            if (targetSelection != null)
+            {
+                _deviceCombo.SelectedItem = targetSelection;
+            }
+            _deviceCombo.ToolTip = (_deviceCombo.SelectedItem as ComboBoxItem)?.ToolTip;
+        }
+        finally
+        {
+            _suppressDeviceComboSelectionChanged = false;
+        }
+
+        string nowSerial = SelectedSerial;
+        if (!string.Equals(_activeRenderedSerial, nowSerial, StringComparison.Ordinal))
+        {
+            HandleSelectedDeviceSwitched();
+        }
+        else
+        {
+            SyncHeaderStatusDotForSelectedDevice();
+        }
+    }
+
+    private void HandleSelectedDeviceSwitched()
+    {
+        string newSerial = SelectedSerial;
+        _activeRenderedSerial = newSerial;
+        _deviceCombo.ToolTip = (_deviceCombo.SelectedItem as ComboBoxItem)?.ToolTip;
+
+        // 1. Update top header status dot strictly for SelectedSerial
+        SyncHeaderStatusDotForSelectedDevice();
+
+        // 2. Immediately swap _cachedApps to newSerial's cache (never keep stale apps from previous device!)
+        _cachedApps = string.IsNullOrEmpty(newSerial)
+            ? new JsonArray()
+            : MeldClientController.Instance.GetCachedApps(newSerial);
+
+        // 3. Restore foreground handoff card & storage analysis strictly for newSerial (zero cross-device bleed)
+        ApplyForegroundHandoffForSelectedDevice();
+        _transferStatusBar.Visibility = Visibility.Collapsed;
+        _cacheReleaseStatusText.Visibility = Visibility.Collapsed;
+        if (!string.IsNullOrEmpty(newSerial) && _storageAnalysisBySerial.TryGetValue(newSerial, out var savedStorageNode))
+        {
+            RenderStorageAnalysis(savedStorageNode);
+        }
+        else
+        {
+            _lastStorageAnalyzeNode = null;
+            _storageDynamicHost.Content = null;
+        }
+
+        RenderDeviceCardsFromCache();
+
+        // 4. Refresh app list if active, or auto-connect if newSerial is online/wireless
+        if (string.IsNullOrEmpty(newSerial))
+        {
+            RenderAppsGrid();
+            return;
+        }
+
+        var devInfo = MeldClientController.Instance.GetDeviceInfo(newSerial);
+        if (devInfo is { IsSessionActive: true })
+        {
+            _appsLoadingSerials.Add(newSerial);
+            RenderAppsGrid();
+            RequestInstalledAppsFor(newSerial);
+        }
+        else
+        {
+            RenderAppsGrid();
+            string adbState = MeldClientController.Instance.GetCachedAdbDeviceState(newSerial);
+            bool hasFailure = _deviceCardStatusBySerial.TryGetValue(newSerial, out var cardSt)
+                && !cardSt.IsProgress
+                && !string.IsNullOrEmpty(cardSt.Message);
+            bool isConnecting = _connectingSerials.Contains(newSerial) || _wadbConnectInFlight;
+
+            if (ShouldAutoConnectSelectedDevice(newSerial, isSessionActive: false, isConnecting, adbState, hasFailure))
+            {
+                ConnectSelectedDevice(fetchApps: true);
+            }
+        }
+    }
+
+    private void ApplyForegroundHandoffForSelectedDevice()
+    {
+        string sel = SelectedSerial;
+        if (!string.IsNullOrEmpty(sel) && _foregroundHandoffBySerial.TryGetValue(sel, out var fg))
+        {
+            _currentHandoffPackage = fg.Pkg;
+            _currentHandoffUserId = fg.UserId;
+            var (resolvedLbl, profName) = ResolveFriendlyAppLabelAndProfile(fg.Pkg, fg.Label, fg.UserId, sel);
+            _currentHandoffLabel = resolvedLbl;
+            string suffix = fg.UserId > 0 ? $" ({(string.IsNullOrEmpty(profName) ? "工作资料" : profName)})" : "";
+            _handoffText.Text = $"手机正在使用：{_currentHandoffLabel}{suffix}";
+            _handoffCard.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _currentHandoffPackage = "";
+            _currentHandoffLabel = "";
+            _currentHandoffUserId = 0;
+            _handoffCard.Visibility = Visibility.Collapsed;
         }
     }
 
@@ -3201,7 +3751,10 @@ public sealed class MainWindow : Window
         }
     }
 
-    public async void ConnectSelectedDevice(bool fetchApps)
+    public void ConnectSelectedDevice(bool fetchApps) =>
+        _ = ConnectSelectedDeviceAsync(fetchApps);
+
+    public async Task ConnectSelectedDeviceAsync(bool fetchApps)
     {
         string serial = SelectedSerial;
         if (string.IsNullOrEmpty(serial))
@@ -3209,7 +3762,17 @@ public sealed class MainWindow : Window
             await RefreshDevicesAsync(false);
             serial = SelectedSerial;
         }
-        if (string.IsNullOrEmpty(serial)) return;
+        if (string.IsNullOrEmpty(serial))
+        {
+            SyncHeaderStatusDotForSelectedDevice();
+            RenderAppsGrid();
+            return;
+        }
+
+        if (_connectingSerials.Contains(serial))
+        {
+            return;
+        }
 
         var existingInfo = MeldClientController.Instance.GetDeviceInfo(serial);
         if (MeldClientController.IsWirelessAdbSerial(serial) && existingInfo?.IsDirectTcpP2p != true)
@@ -3218,30 +3781,55 @@ public sealed class MainWindow : Window
             return;
         }
 
-        _statusDotText.Foreground = AccentBlue;
-        _statusDotText.Text = "● 连接中...";
-        _statusDotText.ToolTip = null;
-        var res = await MeldClientController.Instance.ConnectUsbAsync(serial);
-        if (res?["ok"]?.GetValue<bool>() == true)
+        _connectingSerials.Add(serial);
+        _deviceCardStatusBySerial.Remove(serial);
+        SyncHeaderStatusDotForSelectedDevice();
+        RenderDeviceCardsFromCache();
+        if (string.Equals(SelectedSerial, serial, StringComparison.Ordinal))
         {
-            _deviceCardStatusBySerial.Remove(serial);
-            _statusDotText.Foreground = SuccessGreen;
-            _statusDotText.Text = "● 已连接";
-            _statusDotText.ToolTip = null;
-            PopulateDeviceComboFromSnapshot(MeldClientController.Instance.GetCachedAdbDevices());
-            RenderDeviceCardsFromCache();
-            if (fetchApps) RequestInstalledApps();
+            RenderAppsGrid();
         }
-        else
+
+        try
         {
-            _ = await MeldClientController.Instance.ListAdbDevicesAsync();
-            string adbState = MeldClientController.Instance.GetCachedAdbDeviceState(serial);
-            string rawErr = res?["error"]?.GetValue<string>() ?? "";
-            string formattedErr = MeldClientController.FormatAdbConnectionError(serial, rawErr, adbState);
-            _deviceCardStatusBySerial[serial] = (false, formattedErr);
-            ApplyConnectionFailureStatusDot(serial, formattedErr);
-            PopulateDeviceComboFromSnapshot(MeldClientController.Instance.GetCachedAdbDevices());
-            RenderDeviceCardsFromCache();
+            var res = await MeldClientController.Instance.ConnectUsbAsync(serial);
+            _connectingSerials.Remove(serial);
+            if (res?["ok"]?.GetValue<bool>() == true)
+            {
+                _hasCompletedScanWithZeroDevices = false;
+                _autoReconnectingSerials.Remove(serial);
+                _deviceCardStatusBySerial.Remove(serial);
+                PopulateDeviceComboFromSnapshot(MeldClientController.Instance.GetCachedAdbDevices());
+                RenderDeviceCardsFromCache();
+                SyncHeaderStatusDotForSelectedDevice();
+                if (fetchApps)
+                {
+                    RequestInstalledAppsFor(serial);
+                }
+                else if (string.Equals(SelectedSerial, serial, StringComparison.Ordinal))
+                {
+                    RenderAppsGrid();
+                }
+            }
+            else
+            {
+                _ = await MeldClientController.Instance.ListAdbDevicesAsync();
+                string adbState = MeldClientController.Instance.GetCachedAdbDeviceState(serial);
+                string rawErr = res?["error"]?.GetValue<string>() ?? "";
+                string formattedErr = MeldClientController.FormatAdbConnectionError(serial, rawErr, adbState);
+                _deviceCardStatusBySerial[serial] = (false, formattedErr);
+                PopulateDeviceComboFromSnapshot(MeldClientController.Instance.GetCachedAdbDevices());
+                RenderDeviceCardsFromCache();
+                SyncHeaderStatusDotForSelectedDevice();
+                if (string.Equals(SelectedSerial, serial, StringComparison.Ordinal))
+                {
+                    RenderAppsGrid();
+                }
+            }
+        }
+        finally
+        {
+            _connectingSerials.Remove(serial);
         }
     }
 
@@ -3341,7 +3929,7 @@ public sealed class MainWindow : Window
             return;
         }
 
-        var (resolvedLabel, resolvedProfName) = ResolveFriendlyAppLabelAndProfile(packageName, label, uid);
+        var (resolvedLabel, resolvedProfName) = ResolveFriendlyAppLabelAndProfile(packageName, label, uid, serial);
         ImageSource? resolvedIcon = appIcon ?? ResolveCachedAppIcon(serial, packageName, uid);
         string fallbackModel = MeldClientController.Instance.GetDeviceInfo(serial)?.Model ?? serial;
         string devName = MeldPreferences.Instance.GetDeviceDisplayName(serial, fallbackModel);
@@ -3365,13 +3953,21 @@ public sealed class MainWindow : Window
     private string ResolveFriendlyAppLabel(string packageName, string? fallback, int userId = 0) =>
         ResolveFriendlyAppLabelAndProfile(packageName, fallback, userId).Label;
 
-    private (string Label, string ProfileName) ResolveFriendlyAppLabelAndProfile(string packageName, string? fallback, int userId = 0)
+    private (string Label, string ProfileName) ResolveFriendlyAppLabelAndProfile(
+        string packageName,
+        string? fallback,
+        int userId = 0,
+        string? targetSerial = null)
     {
         int targetUid = Math.Max(0, userId);
         string resolvedProfile = "";
         string? matchedLabel = null;
+        string lookupSerial = string.IsNullOrEmpty(targetSerial) ? SelectedSerial : targetSerial;
+        var sourceApps = string.Equals(lookupSerial, SelectedSerial, StringComparison.Ordinal) && _cachedApps.Count > 0
+            ? _cachedApps
+            : MeldClientController.Instance.GetCachedApps(lookupSerial);
 
-        foreach (var app in _cachedApps)
+        foreach (var app in sourceApps)
         {
             string? p = app?["package_name"]?.GetValue<string>();
             var (uid, isWork, profName) = WorkProfileAppIdentity.ReadFromJson(app);
@@ -3398,7 +3994,10 @@ public sealed class MainWindow : Window
     private ImageSource? ResolveCachedAppIcon(string serial, string packageName, int userId = 0)
     {
         int targetUid = Math.Max(0, userId);
-        foreach (var app in _cachedApps)
+        var sourceApps = string.Equals(serial, SelectedSerial, StringComparison.Ordinal) && _cachedApps.Count > 0
+            ? _cachedApps
+            : MeldClientController.Instance.GetCachedApps(serial);
+        foreach (var app in sourceApps)
         {
             string? p = app?["package_name"]?.GetValue<string>();
             var (uid, _, _) = WorkProfileAppIdentity.ReadFromJson(app);
@@ -3427,10 +4026,34 @@ public sealed class MainWindow : Window
         }
     }
 
-    private void RequestInstalledApps()
+    private void RequestInstalledApps() => RequestInstalledApps(bypassDedupe: false);
+
+    private void RequestInstalledApps(bool bypassDedupe)
     {
         if (string.IsNullOrEmpty(SelectedSerial)) return;
-        MeldClientController.Instance.SendControl(SelectedSerial, new
+        RequestInstalledAppsFor(SelectedSerial, bypassDedupe);
+    }
+
+    private void RequestInstalledAppsFor(string serial, bool bypassDedupe = false)
+    {
+        if (string.IsNullOrEmpty(serial)) return;
+        long nowTick = Environment.TickCount64;
+        if (!bypassDedupe
+            && _appsLoadingSerials.Contains(serial)
+            && _lastAppsRequestTickBySerial.TryGetValue(serial, out long lastTick)
+            && nowTick - lastTick >= 0
+            && nowTick - lastTick < 4000)
+        {
+            return;
+        }
+
+        _appsLoadingSerials.Add(serial);
+        _lastAppsRequestTickBySerial[serial] = nowTick;
+        if (ShouldApplyDeviceScopedUiEvent(SelectedSerial, serial) && _allAppsGrid.Children.Count == 0)
+        {
+            RenderAppsGrid();
+        }
+        MeldClientController.Instance.SendControl(serial, new
         {
             type = "list_apps_request",
             include_icons = true
@@ -3454,30 +4077,53 @@ public sealed class MainWindow : Window
             {
                 case "device_hello":
                 {
+                    _hasCompletedScanWithZeroDevices = false;
+                    _connectingSerials.Remove(serial);
+                    _autoReconnectingSerials.Remove(serial);
                     _deviceCardStatusBySerial.Remove(serial);
                     string model = node["model"]?.GetValue<string>() ?? serial;
                     string nick = MeldPreferences.Instance.GetDeviceDisplayName(serial, model);
-                    _statusDotText.Foreground = SuccessGreen;
-                    _statusDotText.Text = $"● {nick}";
-                    _statusDotText.ToolTip = null;
                     PopulateDeviceComboFromSnapshot(MeldClientController.Instance.GetCachedAdbDevices());
                     RenderDeviceCardsFromCache();
+                    SyncHeaderStatusDotForSelectedDevice();
+                    if (ShouldApplyDeviceScopedUiEvent(SelectedSerial, serial) && _cachedApps.Count == 0)
+                    {
+                        RequestInstalledAppsFor(serial);
+                    }
                     _ = MeldClientController.Instance.MountDeviceInExplorerAsync(serial, nick);
                     break;
                 }
                 case "session_disconnected":
                 {
-                    if (string.Equals(serial, SelectedSerial, StringComparison.Ordinal))
+                    _appsLoadingSerials.Remove(serial);
+                    _connectingSerials.Remove(serial);
+                    bool autoReconnecting = MeldClientController.Instance.HasOpenStreamWindow(serial);
+                    if (autoReconnecting)
                     {
-                        bool autoReconnecting = MeldClientController.Instance.HasOpenStreamWindow(serial);
-                        _statusDotText.Foreground = autoReconnecting ? AccentBlue : Brushes.Salmon;
-                        _statusDotText.Text = autoReconnecting ? "● 连接闪断，重连中..." : "● 连接已断开";
+                        _autoReconnectingSerials.Add(serial);
                     }
+                    else
+                    {
+                        _autoReconnectingSerials.Remove(serial);
+                        string reason = node["reason"]?.GetValue<string>() ?? "连接已断开";
+                        _deviceCardStatusBySerial[serial] = (false, reason);
+                    }
+                    PopulateDeviceComboFromSnapshot(MeldClientController.Instance.GetCachedAdbDevices());
                     RenderDeviceCardsFromCache();
+                    SyncHeaderStatusDotForSelectedDevice();
+                    if (ShouldApplyDeviceScopedUiEvent(SelectedSerial, serial) && _cachedApps.Count == 0)
+                    {
+                        RenderAppsGrid();
+                    }
                     break;
                 }
                 case "list_apps_response":
                 {
+                    _appsLoadingSerials.Remove(serial);
+                    if (!ShouldApplyDeviceScopedUiEvent(SelectedSerial, serial))
+                    {
+                        break;
+                    }
                     _cachedApps = MeldClientController.Instance.GetCachedApps(serial);
                     if (_cachedApps.Count == 0 && node["apps"] is JsonArray arr)
                     {
@@ -3496,13 +4142,11 @@ public sealed class MainWindow : Window
                         && !pkg.Contains("systemui", StringComparison.OrdinalIgnoreCase)
                         && !pkg.Contains("openmeld.helper", StringComparison.OrdinalIgnoreCase))
                     {
-                        _currentHandoffPackage = pkg;
-                        _currentHandoffUserId = fgUid;
-                        var (resolvedLbl, profName) = ResolveFriendlyAppLabelAndProfile(pkg, lbl, fgUid);
-                        _currentHandoffLabel = resolvedLbl;
-                        string suffix = fgUid > 0 ? $" ({(string.IsNullOrEmpty(profName) ? "工作资料" : profName)})" : "";
-                        _handoffText.Text = $"手机正在使用：{_currentHandoffLabel}{suffix}";
-                        _handoffCard.Visibility = Visibility.Visible;
+                        _foregroundHandoffBySerial[serial] = (pkg, lbl, fgUid);
+                        if (ShouldApplyDeviceScopedUiEvent(SelectedSerial, serial))
+                        {
+                            ApplyForegroundHandoffForSelectedDevice();
+                        }
                     }
                     break;
                 }
@@ -3547,11 +4191,20 @@ public sealed class MainWindow : Window
                 }
                 case "storage_analyze_response":
                 {
-                    RenderStorageAnalysis(node);
+                    var clonedStorage = JsonNode.Parse(node.ToJsonString())!;
+                    _storageAnalysisBySerial[serial] = clonedStorage;
+                    if (ShouldApplyDeviceScopedUiEvent(SelectedSerial, serial))
+                    {
+                        RenderStorageAnalysis(clonedStorage);
+                    }
                     break;
                 }
                 case "list_widgets_response":
                 {
+                    if (!ShouldApplyDeviceScopedUiEvent(SelectedSerial, serial))
+                    {
+                        break;
+                    }
                     _widgetsWrapPanel.Children.Clear();
                     if (node["providers"] is JsonArray provs)
                     {
@@ -3726,12 +4379,12 @@ public sealed class MainWindow : Window
         var b = new Button
         {
             Style = FluentTheme.TryGetStyle("FluentCapsuleButton"),
-            Width = 30,
+            Width = 28,
             Height = 26,
             Padding = new Thickness(0),
             Content = FluentTheme.Icon(icon, 13.0, TextPrimary),
             ToolTip = tooltip,
-            Margin = new Thickness(3, 0, 3, 0)
+            Margin = new Thickness(1.5, 0, 1.5, 0)
         };
         WindowChrome.SetIsHitTestVisibleInChrome(b, true);
         b.Click += (_, _) => onClick();

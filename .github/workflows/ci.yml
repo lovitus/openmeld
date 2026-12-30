@@ -3,9 +3,13 @@ name: OpenMeld CI
 on:
   push:
     branches: [ main, "**" ]
+    tags: [ "v*" ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -145,9 +149,147 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/openmeld-win-x64/web | Out-Null
           Copy-Item -Recurse -Force web/* dist/openmeld-win-x64/web/
 
+      - name: Bundle Self-Contained Android Platform-Tools (ADB)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $destPt = "dist/openmeld-win-x64/Payload/platform-tools"
+          New-Item -ItemType Directory -Force -Path $destPt | Out-Null
+
+          $requiredBinaries = @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")
+          $optionalMeta = @("NOTICE.txt", "source.properties")
+
+          $sdkPt = $null
+          if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_HOME)) {
+            $sdkPt = Join-Path $env:ANDROID_HOME "platform-tools"
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:ANDROID_SDK_ROOT)) {
+            $sdkPt = Join-Path $env:ANDROID_SDK_ROOT "platform-tools"
+          }
+
+          $useRunnerSdk = $false
+          if ($sdkPt -and (Test-Path $sdkPt)) {
+            $useRunnerSdk = $true
+            foreach ($bin in $requiredBinaries) {
+              if (-not (Test-Path (Join-Path $sdkPt $bin))) {
+                $useRunnerSdk = $false
+                break
+              }
+            }
+          }
+
+          if ($useRunnerSdk) {
+            Write-Host "Bundling Android platform-tools from runner SDK ($sdkPt)..."
+            $sourcePt = $sdkPt
+          } else {
+            Write-Host "Downloading official Android platform-tools-latest-windows.zip..."
+            $tmpZip = Join-Path ([System.IO.Path]::GetTempPath()) "platform-tools-latest-windows.zip"
+            $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) "openmeld-platform-tools"
+            if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
+            Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $tmpZip
+            Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force
+            $sourcePt = Join-Path $tmpDir "platform-tools"
+          }
+
+          foreach ($bin in $requiredBinaries) {
+            Copy-Item -Force (Join-Path $sourcePt $bin) (Join-Path $destPt $bin)
+          }
+          foreach ($meta in $optionalMeta) {
+            $metaSrc = Join-Path $sourcePt $meta
+            if (Test-Path $metaSrc) {
+              Copy-Item -Force $metaSrc (Join-Path $destPt $meta)
+            }
+          }
+
+          if (-not $useRunnerSdk) {
+            Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
+            Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+          }
+
+          foreach ($bin in $requiredBinaries) {
+            $bundledPath = Join-Path $destPt $bin
+            if (-not (Test-Path $bundledPath)) {
+              throw "Hard verification failed: missing bundled $bundledPath"
+            }
+          }
+
+          & .\dist\openmeld-win-x64\Payload\platform-tools\adb.exe version
+          if ($LASTEXITCODE -ne 0) {
+            throw "Bundled adb.exe version verification failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Package Distributable Release Assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          if (Test-Path release-assets) { Remove-Item -Recurse -Force release-assets }
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+
+          Compress-Archive -Path dist/openmeld-win-x64/* -DestinationPath release-assets/OpenMeld-win-x64.zip -Force
+          Copy-Item -Force dist/openmeld-win-x64/Payload/openmeld-helper.apk release-assets/openmeld-helper.apk
+
+          $assets = @("OpenMeld-win-x64.zip", "openmeld-helper.apk")
+          $sumLines = foreach ($asset in $assets) {
+            $assetPath = Join-Path "release-assets" $asset
+            if (-not (Test-Path $assetPath)) {
+              throw "Missing packaged release asset: $assetPath"
+            }
+            $sha256 = (Get-FileHash -Algorithm SHA256 -Path $assetPath).Hash.ToLowerInvariant()
+            "$sha256  $asset"
+          }
+          $sumsFile = Join-Path (Get-Location).Path "release-assets/SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsFile, (($sumLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+          Get-Content $sumsFile
+
       - name: Upload Windows Full Native Release Bundle
         uses: actions/upload-artifact@v4
         with:
           name: openmeld-windows-x64
           path: dist/openmeld-win-x64/**
           if-no-files-found: error
+
+      - name: Upload Distributable Release Assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: openmeld-release-assets
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ build-android, build-macos-core, build-windows ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Distributable Release Assets
+        uses: actions/download-artifact@v4
+        with:
+          name: openmeld-release-assets
+          path: release-assets
+
+      - name: Version Release Assets & Regenerate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          mv "OpenMeld-win-x64.zip" "OpenMeld-${GITHUB_REF_NAME}-win-x64.zip"
+          mv "openmeld-helper.apk" "openmeld-helper-${GITHUB_REF_NAME}.apk"
+          sha256sum "OpenMeld-${GITHUB_REF_NAME}-win-x64.zip" "openmeld-helper-${GITHUB_REF_NAME}.apk" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Official GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: OpenMeld ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/OpenMeld-${{ github.ref_name }}-win-x64.zip
+            release-assets/openmeld-helper-${{ github.ref_name }}.apk
+            release-assets/SHA256SUMS.txt

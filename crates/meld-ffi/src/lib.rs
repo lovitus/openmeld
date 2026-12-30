@@ -3,8 +3,8 @@ use meld_apk::inspect_package_file;
 use meld_protocol::{ControlMessage, FastInputEvent};
 use meld_storage::ConnectCode;
 use meld_transport::{
-    start_daemon_ipc_listener, AdbBridge, MeldSession, SessionEvent, WirelessAdbQrPayload,
-    DEFAULT_DAEMON_IPC_PORT,
+    start_daemon_ipc_listener, AdbBridge, AdbDeviceInfo, MeldSession, SessionEvent,
+    WirelessAdbQrPayload, DEFAULT_DAEMON_IPC_PORT,
 };
 use meld_web_host::{start_web_desktop_host, RunningWebHost};
 use parking_lot::{Mutex, RwLock};
@@ -52,7 +52,38 @@ pub struct MeldEngine {
     web_host: Mutex<Option<RunningWebHost>>,
     last_wireless_qr: RwLock<Option<WirelessAdbQrPayload>>,
     ipc_abort: Mutex<Option<tokio::task::AbortHandle>>,
+    tracker_abort: Mutex<Option<tokio::task::AbortHandle>>,
     rt: Option<Runtime>,
+}
+
+struct TaskAbortGuard(tokio::task::AbortHandle);
+
+impl Drop for TaskAbortGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn adb_devices_snapshot_key(devs: &[AdbDeviceInfo]) -> Vec<(String, String, String, String)> {
+    devs.iter()
+        .map(|d| {
+            (
+                d.serial.clone(),
+                d.state.clone(),
+                d.model.clone(),
+                d.transport_type.clone(),
+            )
+        })
+        .collect()
+}
+
+fn format_adb_devices_changed_json(devs: &[AdbDeviceInfo]) -> Option<CString> {
+    let payload = serde_json::json!({
+        "type": "adb_devices_changed",
+        "devices": devs,
+    });
+    let json = serde_json::to_string(&payload).ok()?;
+    CString::new(json.replace('\0', " ")).ok()
 }
 
 impl MeldEngine {
@@ -144,7 +175,15 @@ pub extern "C" fn meld_engine_create(ipc_port: u16) -> *mut MeldEngine {
         return ptr::null_mut();
     };
 
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let adb = AdbBridge::discover(None);
     let sessions = Arc::new(RwLock::new(HashMap::new()));
+    let callbacks = Arc::new(RwLock::new(CallbackSink {
+        user_data: 0,
+        on_control: None,
+        on_binary: None,
+    }));
+
     let port = if ipc_port == 0 {
         DEFAULT_DAEMON_IPC_PORT
     } else {
@@ -155,19 +194,59 @@ pub extern "C" fn meld_engine_create(ipc_port: u16) -> *mut MeldEngine {
         let _ = start_daemon_ipc_listener(sessions_ipc, port).await;
     });
 
+    let adb_clone = adb.clone();
+    let callbacks_tracker = callbacks.clone();
+    let shutting_tracker = shutting_down.clone();
+    let tracker_join = rt.spawn(async move {
+        let mut last_key: Option<Vec<(String, String, String, String)>> = None;
+        let mut backoff_attempt = 0u32;
+        loop {
+            if shutting_tracker.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Ok((mut rx, inner_abort)) = adb_clone.track_devices().await {
+                let _inner_guard = TaskAbortGuard(inner_abort);
+                backoff_attempt = 0;
+                while let Some(devs) = rx.recv().await {
+                    if shutting_tracker.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let key = adb_devices_snapshot_key(&devs);
+                    if last_key.as_ref() == Some(&key) {
+                        continue;
+                    }
+                    let Some((user_data, f)) =
+                        snapshot_control_cb(&callbacks_tracker, &shutting_tracker)
+                    else {
+                        continue;
+                    };
+                    last_key = Some(key);
+                    if let Some(c_json) = format_adb_devices_changed_json(&devs) {
+                        if !shutting_tracker.load(Ordering::SeqCst) {
+                            f(user_data as *mut c_void, c"".as_ptr(), c_json.as_ptr());
+                        }
+                    }
+                }
+            }
+            if shutting_tracker.load(Ordering::SeqCst) {
+                return;
+            }
+            let delay_ms = (1_000u64 << backoff_attempt.min(5)).min(30_000);
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            backoff_attempt = backoff_attempt.saturating_add(1);
+        }
+    });
+
     let engine = Box::new(MeldEngine {
-        shutting_down: Arc::new(AtomicBool::new(false)),
-        adb: AdbBridge::discover(None),
+        shutting_down,
+        adb,
         sessions,
-        callbacks: Arc::new(RwLock::new(CallbackSink {
-            user_data: 0,
-            on_control: None,
-            on_binary: None,
-        })),
+        callbacks,
         pump_aborts: Mutex::new(HashMap::new()),
         web_host: Mutex::new(None),
         last_wireless_qr: RwLock::new(None),
         ipc_abort: Mutex::new(Some(ipc_join.abort_handle())),
+        tracker_abort: Mutex::new(Some(tracker_join.abort_handle())),
         rt: Some(rt),
     });
     LIVE_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
@@ -186,6 +265,9 @@ pub extern "C" fn meld_engine_destroy(handle: *mut MeldEngine) {
                 cb.on_binary = None;
             }
             if let Some(h) = engine.ipc_abort.lock().take() {
+                h.abort();
+            }
+            if let Some(h) = engine.tracker_abort.lock().take() {
                 h.abort();
             }
             {
@@ -1115,6 +1197,7 @@ mod tests {
         let baseline = meld_debug_live_allocations();
         let eng = meld_engine_create(37183);
         assert!(!eng.is_null());
+        assert!(unsafe { (*eng).tracker_abort.lock().is_some() });
 
         let qr_ptr = meld_generate_wireless_adb_qr_json(eng);
         let qr_str = unsafe { CStr::from_ptr(qr_ptr).to_str().unwrap().to_string() };
@@ -1357,5 +1440,37 @@ mod tests {
         meld_register_callbacks(eng, ptr::null_mut(), None, None);
         meld_engine_destroy(eng);
         assert_eq!(meld_debug_live_allocations(), baseline);
+    }
+
+    #[test]
+    fn adb_devices_tracker_dedup_key_and_payload_format() {
+        let dev_unauth = AdbDeviceInfo {
+            serial: "R9TX405TZDP".into(),
+            state: "unauthorized".into(),
+            model: String::new(),
+            product: String::new(),
+            transport_type: "usb".into(),
+        };
+        let dev_ready = AdbDeviceInfo {
+            serial: "R9TX405TZDP".into(),
+            state: "device".into(),
+            model: "SM X210".into(),
+            product: "gta9pwifi".into(),
+            transport_type: "usb".into(),
+        };
+
+        let k1 = adb_devices_snapshot_key(std::slice::from_ref(&dev_unauth));
+        let k1_dup = adb_devices_snapshot_key(std::slice::from_ref(&dev_unauth));
+        let k2 = adb_devices_snapshot_key(std::slice::from_ref(&dev_ready));
+        assert_eq!(k1, k1_dup, "identical snapshot must deduplicate");
+        assert_ne!(k1, k2, "unauthorized -> device transition must emit");
+
+        let c_json = format_adb_devices_changed_json(std::slice::from_ref(&dev_ready)).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(c_json.to_str().unwrap()).unwrap();
+        assert_eq!(parsed["type"], "adb_devices_changed");
+        assert_eq!(parsed["devices"][0]["serial"], "R9TX405TZDP");
+        assert_eq!(parsed["devices"][0]["state"], "device");
+        assert_eq!(parsed["devices"][0]["model"], "SM X210");
+        assert_eq!(parsed["devices"][0]["transport_type"], "usb");
     }
 }
