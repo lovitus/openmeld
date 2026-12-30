@@ -35,7 +35,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        startForegroundService(new Intent(this, MeldBridgeService.class));
+        try {
+            startService(new Intent(this, MeldBridgeService.class));
+        } catch (Throwable ignored) {
+        }
         HelperWire.ensureStarted();
 
         ScrollView scroll = new ScrollView(this);

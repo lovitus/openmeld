@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
@@ -299,16 +299,33 @@ fn parse_pm_install_session_id(out: &str) -> Option<String> {
     }
 }
 
+type SerialServerInitLockMap = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
+
+fn shared_server_init_locks() -> Arc<SerialServerInitLockMap> {
+    static SERVER_INIT_LOCKS: OnceLock<Arc<SerialServerInitLockMap>> = OnceLock::new();
+    SERVER_INIT_LOCKS
+        .get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+        .clone()
+}
+
 #[derive(Clone)]
 pub struct AdbBridge {
     adb_path: PathBuf,
+    server_init_locks: Arc<SerialServerInitLockMap>,
 }
 
 impl AdbBridge {
+    fn with_path(adb_path: PathBuf) -> Self {
+        Self {
+            adb_path,
+            server_init_locks: shared_server_init_locks(),
+        }
+    }
+
     pub fn discover(explicit_path: Option<PathBuf>) -> Self {
         if let Some(p) = explicit_path {
             if p.exists() {
-                return Self { adb_path: p };
+                return Self::with_path(p);
             }
         }
         if let Ok(exe) = std::env::current_exe() {
@@ -319,7 +336,7 @@ impl AdbBridge {
                     "adb"
                 });
                 if bundled.exists() {
-                    return Self { adb_path: bundled };
+                    return Self::with_path(bundled);
                 }
             }
         }
@@ -328,12 +345,21 @@ impl AdbBridge {
                 .join("platform-tools")
                 .join(if cfg!(windows) { "adb.exe" } else { "adb" });
             if candidate.exists() {
-                return Self { adb_path: candidate };
+                return Self::with_path(candidate);
             }
         }
-        Self {
-            adb_path: PathBuf::from(if cfg!(windows) { "adb.exe" } else { "adb" }),
+        Self::with_path(PathBuf::from(if cfg!(windows) { "adb.exe" } else { "adb" }))
+    }
+
+    fn server_init_lock(&self, serial: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = serial.trim();
+        let mut map = self.server_init_locks.lock();
+        if let Some(existing) = map.get(key) {
+            return Arc::clone(existing);
         }
+        let created = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(key.to_string(), Arc::clone(&created));
+        created
     }
 
     /// Spawns `adb` CLI ONLY to `start-server` when `127.0.0.1:5037` is not yet listening.
@@ -740,6 +766,9 @@ impl AdbBridge {
         lan_listen_port: u16,
         force_restart: bool,
     ) -> Result<()> {
+        let serial_lock = self.server_init_lock(serial);
+        let _serial_init_guard = serial_lock.lock().await;
+
         let dex_bytes = tokio::fs::read(dex_local_path)
             .await
             .with_context(|| format!("server DEX missing at {:?}", dex_local_path))?;
@@ -5017,5 +5046,45 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
         assert!(saw_opened, "DisplayOpened must never drop under video flood");
         assert!(saw_failed, "DisplayOpenFailed must never drop under video flood");
         assert!(saw_disconnected, "Disconnected must be delivered cleanly");
+    }
+
+    #[tokio::test]
+    async fn per_serial_server_init_locks_deduplicate_same_serial_and_isolate_distinct_serials() {
+        let bridge_a = AdbBridge::discover(None);
+        let bridge_b = bridge_a.clone();
+        let bridge_c = AdbBridge::discover(None);
+
+        let lock_same_1 = bridge_a.server_init_lock("R9TX405TZDP");
+        let lock_same_2 = bridge_b.server_init_lock("R9TX405TZDP");
+        let lock_same_trimmed = bridge_c.server_init_lock("  R9TX405TZDP  ");
+        let lock_other = bridge_a.server_init_lock("192.168.234.226:5555");
+
+        assert!(
+            Arc::ptr_eq(&lock_same_1, &lock_same_2),
+            "identical serial must share the exact same Arc<tokio::sync::Mutex<()>> across clones"
+        );
+        assert!(
+            Arc::ptr_eq(&lock_same_1, &lock_same_trimmed),
+            "identical serial must share the same lock across independent AdbBridge::discover instances"
+        );
+        assert!(
+            !Arc::ptr_eq(&lock_same_1, &lock_other),
+            "different serials must get independent async locks"
+        );
+
+        let held_guard = lock_same_1.lock().await;
+        assert!(
+            lock_same_2.try_lock().is_err(),
+            "concurrent init for the same serial must serialize behind the held lock"
+        );
+        assert!(
+            lock_other.try_lock().is_ok(),
+            "concurrent init for a different serial must proceed without blocking"
+        );
+        drop(held_guard);
+        assert!(
+            lock_same_2.try_lock().is_ok(),
+            "same-serial lock must become immediately acquirable once first caller finishes"
+        );
     }
 }

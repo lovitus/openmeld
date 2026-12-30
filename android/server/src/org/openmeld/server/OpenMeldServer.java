@@ -26,6 +26,7 @@ import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
@@ -275,6 +276,45 @@ public final class OpenMeldServer {
     }
 
     public void start(final int tcpPort) {
+        // Bind @openmeld synchronously FIRST as the singleton server lock so racing duplicate app_process spawns exit immediately
+        final LocalServerSocket primaryUsbSocket;
+        try {
+            primaryUsbSocket = new LocalServerSocket("openmeld");
+        } catch (IOException bindErr) {
+            System.err.println("[OpenMeld] Primary abstract socket @openmeld already bound (" + bindErr + "); exiting duplicate server.");
+            System.exit(0);
+            return;
+        }
+
+        // Bind companion Helper APK loopback listener (127.0.0.1:27186) synchronously with SO_REUSEADDR & 15 x 40ms retry
+        ServerSocket boundHelperSocket = null;
+        IOException lastHelperBindErr = null;
+        for (int attempt = 0; attempt < 15; attempt++) {
+            ServerSocket candidate = null;
+            try {
+                candidate = new ServerSocket();
+                candidate.setReuseAddress(true);
+                candidate.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 27186), 8);
+                boundHelperSocket = candidate;
+                break;
+            } catch (IOException e) {
+                lastHelperBindErr = e;
+                if (candidate != null) {
+                    try { candidate.close(); } catch (Throwable ignored) {}
+                }
+                if (attempt + 1 < 15) {
+                    SystemClock.sleep(40L);
+                }
+            }
+        }
+        if (boundHelperSocket == null) {
+            System.err.println("[OpenMeld] Failed to bind helper loopback 127.0.0.1:27186: " + lastHelperBindErr);
+            try { primaryUsbSocket.close(); } catch (Throwable ignored) {}
+            System.exit(1);
+            return;
+        }
+        final ServerSocket primaryHelperTcpSocket = boundHelperSocket;
+
         Thread bootstrapThread = new Thread(() -> {
             try {
                 colorOsGrantBlocked = ShellAttributionContext.autoGrantHelperPermissions();
@@ -308,8 +348,7 @@ public final class OpenMeldServer {
 
         // 1. Companion Helper APK localhost-only TCP loopback listener (127.0.0.1:27186)
         Thread helperTcpAccept = new Thread(() -> {
-            try (ServerSocket hss = new ServerSocket(27186, 8, InetAddress.getByName("127.0.0.1"))) {
-                hss.setReuseAddress(true);
+            try (ServerSocket hss = primaryHelperTcpSocket) {
                 while (true) {
                     final Socket sock = hss.accept();
                     tuneTcpSocket(sock);
@@ -338,7 +377,7 @@ public final class OpenMeldServer {
 
         // 2. USB ADB forward abstract socket listener
         Thread usbAccept = new Thread(() -> {
-            try (LocalServerSocket lss = new LocalServerSocket("openmeld")) {
+            try (LocalServerSocket lss = primaryUsbSocket) {
                 while (true) {
                     final LocalSocket sock = lss.accept();
                     tuneLocalSocket(sock);
@@ -445,18 +484,14 @@ public final class OpenMeldServer {
                 svc.setComponent(new ComponentName(
                         ShellAttributionContext.HELPER_PACKAGE,
                         ShellAttributionContext.HELPER_PACKAGE + ".MeldBridgeService"));
-                if (Build.VERSION.SDK_INT >= 26) {
-                    systemContext.startForegroundService(svc);
-                } else {
-                    systemContext.startService(svc);
-                }
+                systemContext.startService(svc);
                 return;
             }
         } catch (Throwable ignored) {
         }
         try {
             WireProtocol.execShellCapture(
-                    "am start-foreground-service -n " + ShellAttributionContext.HELPER_PACKAGE
+                    "am startservice -n " + ShellAttributionContext.HELPER_PACKAGE
                             + "/.MeldBridgeService >/dev/null 2>&1 || true");
         } catch (Throwable ignored) {
         }

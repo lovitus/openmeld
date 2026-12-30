@@ -7,9 +7,11 @@ import android.app.Service;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.net.Uri;
+import android.os.Build;
 import android.os.IBinder;
 import android.util.Base64;
 
@@ -225,7 +227,11 @@ public final class MeldBridgeService extends Service implements HelperWire.Messa
                 .setOngoing(true)
                 .build();
         try {
-            startForeground(1001, notif);
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(1001, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                startForeground(1001, notif);
+            }
         } catch (Throwable ignored) {
         }
     }
