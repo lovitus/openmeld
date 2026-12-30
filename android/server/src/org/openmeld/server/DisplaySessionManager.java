@@ -85,6 +85,7 @@ public final class DisplaySessionManager {
     private static final int VD_FLAG_AUTO_MIRROR                    = 1 << 4;  // 16
     private static final int VD_FLAG_SUPPORTS_TOUCH                 = 1 << 6;  // 64
     private static final int VD_FLAG_ROTATES_WITH_CONTENT           = 1 << 7;  // 128
+    private static final int VD_FLAG_DESTROY_CONTENT_ON_REMOVAL     = 1 << 8;  // 256
     private static final int VD_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS = 1 << 9;  // 512
     private static final int VD_FLAG_TRUSTED                        = 1 << 10; // 1024
     private static final int VD_FLAG_OWN_DISPLAY_GROUP              = 1 << 11; // 2048
@@ -92,12 +93,12 @@ public final class DisplaySessionManager {
     private static final int VD_FLAG_TOUCH_FEEDBACK_DISABLED        = 1 << 13; // 8192
     private static final int VD_FLAG_OWN_FOCUS                      = 1 << 14; // 16384
     private static final int VD_FLAG_DEVICE_DISPLAY_GROUP           = 1 << 15; // 32768
-    private static final int FUSION_BASE_FLAGS                      = 0xFECB;  // 65227
+    private static final int FUSION_BASE_FLAGS                      = 0xFFCB;  // 65483 (includes VD_FLAG_DESTROY_CONTENT_ON_REMOVAL)
     // Flags managed directly by Android 16+ VirtualDeviceManager (`X0.C0188u0`: 512 | 2048 | 4096 | 32768 = 0x9A00 = 39424)
     private static final int VDM_STRIPPED_FLAGS_MASK                = 0x9A00;
 
     private static final int DISPLAY_IME_POLICY_LOCAL = 0;
-    public static final int REMOVE_MODE_MOVE_CONTENT_TO_PRIMARY = 0;
+    public static final int REMOVE_MODE_MOVE_CONTENT_TO_PRIMARY = 1;
     public static final int REMOVE_MODE_DESTROY_CONTENT = 2;
     private static final int MOVE_TASK_NO_USER_ACTION = 2;
     private static final int SCALED_MAX_CAP = 2400;
@@ -1331,6 +1332,9 @@ public final class DisplaySessionManager {
             if (activeStreams.get(vdId) == stream) {
                 keepAwakeController.acquireForDisplay(vdId);
                 keepAwakeController.awaitDisplayStateOn(vdId, 90L);
+                if (vdId > 0) {
+                    setDisplayRemoveContentMode(vdId, REMOVE_MODE_DESTROY_CONTENT);
+                }
             }
             notifyStreamOpened();
 
@@ -2078,6 +2082,17 @@ public final class DisplaySessionManager {
                 // Mode 1: Do NOT remove or destroy the task explicitly handed off to physical Display 0
                 setDisplayRemoveContentMode(displayId, REMOVE_MODE_MOVE_CONTENT_TO_PRIMARY);
                 target.clearForwardedTopInsetNow();
+                List<ScannedTaskInfo> handoffTasks = scanRecentTasksInProcess(null);
+                if (handoffTasks != null) {
+                    for (ScannedTaskInfo candidate : handoffTasks) {
+                        if (candidate != null
+                                && candidate.taskId > 0
+                                && !candidate.isSecondaryHome
+                                && candidate.displayId == displayId) {
+                            moveTaskToDisplayIfExists(candidate.taskId, candidate.token, 0);
+                        }
+                    }
+                }
             } else if ("minimize".equalsIgnoreCase(normalizedMode)) {
                 // Mode 2: Close Window & Minimize App / Preserve Live State Without Showing or Waking Display 0
                 setDisplayRemoveContentMode(displayId, REMOVE_MODE_MOVE_CONTENT_TO_PRIMARY);
@@ -4255,7 +4270,8 @@ public final class DisplaySessionManager {
             }
             if (virtualDisplay == null) {
                 int fallbackFlags = VD_FLAG_PUBLIC | VD_FLAG_PRESENTATION | VD_FLAG_OWN_CONTENT_ONLY
-                        | VD_FLAG_SUPPORTS_TOUCH | VD_FLAG_ROTATES_WITH_CONTENT | VD_FLAG_TRUSTED
+                        | VD_FLAG_SUPPORTS_TOUCH | VD_FLAG_ROTATES_WITH_CONTENT
+                        | VD_FLAG_DESTROY_CONTENT_ON_REMOVAL | VD_FLAG_TRUSTED
                         | VD_FLAG_OWN_DISPLAY_GROUP | VD_FLAG_ALWAYS_UNLOCKED
                         | VD_FLAG_TOUCH_FEEDBACK_DISABLED | VD_FLAG_OWN_FOCUS;
                 virtualDisplay = createVirtualDisplayReflect(
@@ -4264,7 +4280,7 @@ public final class DisplaySessionManager {
             if (virtualDisplay == null) {
                 virtualDisplay = createVirtualDisplayReflect(
                         ctx, "OpenMeld-Compat", width, height, dpi, surface,
-                        VD_FLAG_PUBLIC | VD_FLAG_OWN_CONTENT_ONLY, false, uniqueId);
+                        VD_FLAG_PUBLIC | VD_FLAG_OWN_CONTENT_ONLY | VD_FLAG_DESTROY_CONTENT_ON_REMOVAL, false, uniqueId);
             }
             if (virtualDisplay == null) {
                 if (vdmHandle != null) {
