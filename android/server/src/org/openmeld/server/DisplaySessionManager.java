@@ -57,6 +57,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -96,6 +97,7 @@ public final class DisplaySessionManager {
     private static final int VDM_STRIPPED_FLAGS_MASK                = 0x9A00;
 
     private static final int DISPLAY_IME_POLICY_LOCAL = 0;
+    private static final int MOVE_TASK_NO_USER_ACTION = 2;
     private static final int SCALED_MAX_CAP = 2400;
     private static final int PINNED_COMPAT_MAX_CAP = 2400;
     private static final int MIN_DIMENSION = 240;
@@ -864,7 +866,9 @@ public final class DisplaySessionManager {
         final long[] delaysMs = new long[]{120L, 400L};
         for (final long delayMs : delaysMs) {
             insetHandler.postDelayed(() -> {
-                if (activeStreams.get(displayId) != expectedStream || !expectedStream.running.get()) {
+                if (activeStreams.get(displayId) != expectedStream
+                        || !expectedStream.running.get()
+                        || expectedStream.closing) {
                     return;
                 }
                 if (!keepAwakeController.isDisplayInteractive(displayId)) {
@@ -897,11 +901,23 @@ public final class DisplaySessionManager {
             insetHandler.postDelayed(() -> {
                 if (activeStreams.get(displayId) != expectedStream
                         || !expectedStream.running.get()
+                        || expectedStream.closing
                         || expectedStream.handedOffToPhysicalDisplay) {
                     return;
                 }
                 if (!isTargetAppVisibleTopOnDisplay(displayId, packageName, userId)) {
-                    launchAppOnDisplay(packageName, activityOpt, displayId, userId);
+                    if ((activityOpt == null || activityOpt.isEmpty()) && expectedStream.lastKnownTaskId > 0) {
+                        ScannedTaskInfo existingTask = findTaskByIdInProcess(expectedStream.lastKnownTaskId);
+                        if (existingTask != null && existingTask.numActivities > 0 && !existingTask.isSecondaryHome) {
+                            if (existingTask.displayId != displayId) {
+                                moveTaskToDisplayIfExists(existingTask.taskId, existingTask.token, displayId);
+                            }
+                            moveTaskToFrontInProcess(existingTask.taskId, existingTask.token, displayId, false);
+                        }
+                    }
+                    if (!isTargetAppVisibleTopOnDisplay(displayId, packageName, userId)) {
+                        launchAppOnDisplay(packageName, activityOpt, displayId, userId);
+                    }
                     expectedStream.requestSyncFrame();
                 }
             }, delayMs);
@@ -915,12 +931,13 @@ public final class DisplaySessionManager {
         try {
             Class<?> atmCls = Class.forName("android.app.ActivityTaskManager");
             Object atm = atmCls.getMethod("getInstance").invoke(null);
-            Object listObj = atmCls.getMethod("getTasks", int.class).invoke(atm, 32);
+            Object listObj = atmCls.getMethod("getTasks", int.class).invoke(atm, 64);
             if (!(listObj instanceof List)) {
                 return false;
             }
             Field dispField = null;
             Field topActField = null;
+            Field baseActField = null;
             Field actTypeField = null;
             Field visibleField = null;
             Field userIdField = null;
@@ -931,6 +948,7 @@ public final class DisplaySessionManager {
                     Class<?> tc = task.getClass();
                     dispField = findField(tc, "displayId");
                     topActField = findField(tc, "topActivity");
+                    baseActField = findField(tc, "baseActivity");
                     actTypeField = findField(tc, "topActivityType");
                     visibleField = findField(tc, "isVisible");
                     userIdField = findField(tc, "userId");
@@ -953,6 +971,13 @@ public final class DisplaySessionManager {
                         clsName = ((ComponentName) cn).getClassName();
                     }
                 }
+                String basePkg = "";
+                if (baseActField != null) {
+                    Object bcn = baseActField.get(task);
+                    if (bcn instanceof ComponentName) {
+                        basePkg = ((ComponentName) bcn).getPackageName();
+                    }
+                }
                 if (ShellAttributionContext.HELPER_PACKAGE.equals(pkg)
                         && clsName.endsWith("FusionSecondaryHomeActivity")) {
                     return false;
@@ -963,7 +988,8 @@ public final class DisplaySessionManager {
                 } else if (effectiveUidField != null) {
                     taskUserId = Math.max(0, effectiveUidField.getInt(task) / 100000);
                 }
-                return expectedPkg.equals(pkg) && taskUserId == Math.max(0, expectedUserId);
+                return (expectedPkg.equals(pkg) || expectedPkg.equals(basePkg))
+                        && taskUserId == Math.max(0, expectedUserId);
             }
         } catch (Throwable ignored) {
         }
@@ -1211,8 +1237,37 @@ public final class DisplaySessionManager {
                 stream.applyNightMode(darkPref.booleanValue());
             }
 
-            // Launch requested Android application (Personal or Work Profile `safeUserId`) onto this dedicated VirtualDisplay
-            launchAppOnDisplay(packageName, activityOpt, vdId, safeUserId);
+            // Seamless Fusion Resume: if an existing live background task for `(packageName, safeUserId)` is on Display 0
+            // (e.g. minimized via `close_mode="minimize"`), migrate & bring that exact task to front without resetting its stack!
+            boolean resumedExistingTask = false;
+            if (activityOpt == null || activityOpt.isEmpty()) {
+                ScannedTaskInfo existing = findStreamTaskForMigration(stream, 0);
+                if (existing != null && existing.taskId > 0) {
+                    if (safeUserId > 0) {
+                        ensureUserProfileUnpaused(FileAndPackageEngine.userHandleForId(safeUserId), safeUserId);
+                    }
+                    stream.lastKnownTaskId = existing.taskId;
+                    moveTaskToDisplayIfExists(existing.taskId, existing.token, vdId);
+                    moveTaskToFrontInProcess(existing.taskId, existing.token, vdId, false);
+                    resumedExistingTask = isTargetAppVisibleTopOnDisplay(vdId, packageName, safeUserId);
+                    if (!resumedExistingTask) {
+                        for (int waitStep = 0; waitStep < 3 && !resumedExistingTask; waitStep++) {
+                            SystemClock.sleep(20L);
+                            resumedExistingTask = isTargetAppVisibleTopOnDisplay(vdId, packageName, safeUserId);
+                        }
+                    }
+                    if (resumedExistingTask) {
+                        notifyTopologyChanged();
+                        Log.i(LOG_TAG, "Resumed existing background task " + existing.taskId
+                                + " for " + packageName + " (user=" + safeUserId + ") onto VirtualDisplay " + vdId);
+                    }
+                }
+            }
+
+            if (!resumedExistingTask) {
+                // Launch requested Android application (Personal or Work Profile `safeUserId`) onto this dedicated VirtualDisplay
+                launchAppOnDisplay(packageName, activityOpt, vdId, safeUserId);
+            }
 
             JSONObject opened = new JSONObject();
             opened.put("type", "display_opened");
@@ -1825,6 +1880,100 @@ public final class DisplaySessionManager {
     }
 
     public void closeDisplay(int displayId, WireProtocol.Writer writer, boolean notify) {
+        closeDisplay(displayId, "", writer, notify);
+    }
+
+    public void closeDisplay(int displayId, String closeMode, WireProtocol.Writer writer, boolean notify) {
+        final String normalizedMode = (closeMode != null) ? closeMode.trim() : "";
+        final ActiveStream target = (displayId > 0) ? activeStreams.get(displayId) : null;
+        boolean runMinimizePostGuard = false;
+        ScannedTaskInfo prevTop0 = null;
+        final Set<Integer> minimizedTaskIds = new LinkedHashSet<>();
+        final Set<Integer> removedTaskIds = new LinkedHashSet<>();
+
+        if (displayId > 0 && target != null && target.isVirtual) {
+            target.closing = true;
+            boolean keepHandoff = "keep_handoff".equalsIgnoreCase(normalizedMode)
+                    || (target.handedOffToPhysicalDisplay && normalizedMode.isEmpty());
+            if (keepHandoff) {
+                // Mode 1: Do NOT remove or reorder the task explicitly handed off to physical Display 0
+                target.clearForwardedTopInsetNow();
+            } else if ("minimize".equalsIgnoreCase(normalizedMode)) {
+                // Mode 2: Close Window & Minimize App / Preserve Live State Without Showing on Physical Display 0
+                // NEVER wake Display 0 (PowerManager)! Snapshot Display 0's top visible task BEFORE moving anything.
+                prevTop0 = findTopVisibleTaskOnDisplay0();
+                target.clearForwardedTopInsetNow();
+
+                List<ScannedTaskInfo> allTasks = scanRecentTasksInProcess(null);
+                List<ScannedTaskInfo> tasksToMinimize = new ArrayList<>();
+                if (allTasks != null) {
+                    for (ScannedTaskInfo candidate : allTasks) {
+                        if (candidate == null || candidate.taskId <= 0 || candidate.isSecondaryHome) {
+                            continue;
+                        }
+                        if (candidate.displayId == displayId) {
+                            tasksToMinimize.add(candidate);
+                            minimizedTaskIds.add(candidate.taskId);
+                        }
+                    }
+                    if (target.lastKnownTaskId > 0 && !minimizedTaskIds.contains(target.lastKnownTaskId)) {
+                        for (ScannedTaskInfo candidate : allTasks) {
+                            if (candidate != null
+                                    && candidate.taskId == target.lastKnownTaskId
+                                    && candidate.displayId == displayId
+                                    && !candidate.isSecondaryHome) {
+                                tasksToMinimize.add(candidate);
+                                minimizedTaskIds.add(candidate.taskId);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                runMinimizePostGuard = true;
+                for (ScannedTaskInfo task : tasksToMinimize) {
+                    moveTaskToDisplayIfExists(task.taskId, task.token, 0);
+                    reorderTaskToBottomInProcess(task.taskId, task.token);
+                }
+            } else {
+                // Mode 3 (Default: "", "remove_task", "stop"): Stop/Remove Task Like Swiping Away in Android Recents
+                target.clearForwardedTopInsetNow();
+
+                List<ScannedTaskInfo> allTasks = scanRecentTasksInProcess(null);
+                if (allTasks != null) {
+                    for (ScannedTaskInfo candidate : allTasks) {
+                        if (candidate == null || candidate.taskId <= 0 || candidate.isSecondaryHome) {
+                            continue;
+                        }
+                        if (candidate.displayId == displayId) {
+                            removedTaskIds.add(candidate.taskId);
+                        } else if (!target.handedOffToPhysicalDisplay
+                                && target.lastKnownTaskId > 0
+                                && candidate.taskId == target.lastKnownTaskId
+                                && candidate.displayId == displayId) {
+                            removedTaskIds.add(candidate.taskId);
+                        }
+                    }
+                } else if (!target.handedOffToPhysicalDisplay && target.lastKnownTaskId > 0) {
+                    removedTaskIds.add(target.lastKnownTaskId);
+                }
+
+                for (Integer taskIdObj : removedTaskIds) {
+                    if (taskIdObj != null && taskIdObj.intValue() > 0) {
+                        removeTaskInProcess(taskIdObj.intValue());
+                    }
+                }
+                if (!removedTaskIds.isEmpty()) {
+                    for (int step = 0; step < 4; step++) {
+                        if (!hasAnyTaskOnDisplayInProcess(displayId, removedTaskIds)) {
+                            break;
+                        }
+                        SystemClock.sleep(15L);
+                    }
+                }
+            }
+        }
+
         final ActiveStream old;
         synchronized (displayLifecycleLock) {
             old = activeStreams.remove(displayId);
@@ -1832,6 +1981,34 @@ public final class DisplaySessionManager {
                 old.stop();
             }
         }
+
+        if (runMinimizePostGuard && !minimizedTaskIds.isEmpty()) {
+            ScannedTaskInfo topAfter = findTopVisibleTaskOnDisplay0();
+            if (topAfter != null && minimizedTaskIds.contains(topAfter.taskId)) {
+                boolean restoredPrev = false;
+                if (prevTop0 != null
+                        && !prevTop0.isSecondaryHome
+                        && prevTop0.taskId > 0
+                        && !minimizedTaskIds.contains(prevTop0.taskId)) {
+                    moveTaskToFrontInProcess(prevTop0.taskId, prevTop0.token, 0, true);
+                    ScannedTaskInfo verifyTop = findTopVisibleTaskOnDisplay0();
+                    restoredPrev = (verifyTop == null || !minimizedTaskIds.contains(verifyTop.taskId));
+                }
+                if (!restoredPrev) {
+                    startHomeOnDisplay0Quietly();
+                }
+            }
+        } else if (!removedTaskIds.isEmpty()) {
+            List<ScannedTaskInfo> remaining = scanRecentTasksInProcess(null);
+            if (remaining != null) {
+                for (ScannedTaskInfo rem : remaining) {
+                    if (rem != null && rem.taskId > 0 && removedTaskIds.contains(rem.taskId)) {
+                        removeTaskInProcess(rem.taskId);
+                    }
+                }
+            }
+        }
+
         if (!activeStreams.containsKey(displayId)) {
             keepAwakeController.releaseForDisplay(displayId, activeStreams.isEmpty());
             if (displayId == 0) {
@@ -1854,7 +2031,8 @@ public final class DisplaySessionManager {
                 } catch (Exception ignored) {
                 }
             }
-            Log.i(LOG_TAG, "Closed display " + displayId);
+            Log.i(LOG_TAG, "Closed display " + displayId
+                    + (displayId > 0 ? " (mode=" + (normalizedMode.isEmpty() ? "remove_task" : normalizedMode) + ")" : ""));
         }
     }
 
@@ -1937,7 +2115,9 @@ public final class DisplaySessionManager {
         final long[] delaysMs = new long[]{45L, 160L};
         for (final long delayMs : delaysMs) {
             insetHandler.postDelayed(() -> {
-                if (activeStreams.get(displayId) != expectedStream || !expectedStream.running.get()) {
+                if (activeStreams.get(displayId) != expectedStream
+                        || !expectedStream.running.get()
+                        || expectedStream.closing) {
                     return;
                 }
                 expectedStream.requestSyncFrame();
@@ -1967,6 +2147,305 @@ public final class DisplaySessionManager {
                 monitorLock.notifyAll();
             }
         }, targetUptime);
+    }
+
+    private Object getActivityTaskManagerService() {
+        Object atmSvc = this.iActivityTaskManager;
+        if (atmSvc != null) {
+            return atmSvc;
+        }
+        try {
+            Class<?> smCls = Class.forName("android.os.ServiceManager");
+            IBinder binder = (IBinder) smCls.getMethod("getService", String.class).invoke(null, "activity_task");
+            if (binder != null) {
+                atmSvc = Class.forName("android.app.IActivityTaskManager$Stub")
+                        .getMethod("asInterface", IBinder.class)
+                        .invoke(null, binder);
+            }
+        } catch (Throwable ignored) {
+        }
+        if (atmSvc == null) {
+            try {
+                Class<?> atmCls = Class.forName("android.app.ActivityTaskManager");
+                Method getSvc = atmCls.getDeclaredMethod("getService");
+                getSvc.setAccessible(true);
+                atmSvc = getSvc.invoke(null);
+            } catch (Throwable ignored) {
+            }
+        }
+        return atmSvc;
+    }
+
+    private ScannedTaskInfo findTopVisibleTaskOnDisplay0() {
+        List<ScannedTaskInfo> tasks = scanRecentTasksInProcess(null);
+        if (tasks == null || tasks.isEmpty()) {
+            return null;
+        }
+        ScannedTaskInfo firstOnDisplay0 = null;
+        for (ScannedTaskInfo t : tasks) {
+            if (t == null || t.displayId != 0 || t.taskId <= 0) {
+                continue;
+            }
+            if (firstOnDisplay0 == null) {
+                firstOnDisplay0 = t;
+            }
+            if (t.isVisible) {
+                return t;
+            }
+        }
+        return firstOnDisplay0;
+    }
+
+    private ScannedTaskInfo findTaskByIdInProcess(int taskId) {
+        if (taskId <= 0) {
+            return null;
+        }
+        List<ScannedTaskInfo> tasks = scanRecentTasksInProcess(null);
+        if (tasks == null) {
+            return null;
+        }
+        for (ScannedTaskInfo t : tasks) {
+            if (t != null && t.taskId == taskId) {
+                return t;
+            }
+        }
+        return null;
+    }
+
+    private boolean hasAnyTaskOnDisplayInProcess(int targetDisplayId, Set<Integer> candidateIds) {
+        if (candidateIds == null || candidateIds.isEmpty()) {
+            return false;
+        }
+        List<ScannedTaskInfo> tasks = scanRecentTasksInProcess(null);
+        if (tasks == null) {
+            return false;
+        }
+        for (ScannedTaskInfo t : tasks) {
+            if (t != null && t.displayId == targetDisplayId && candidateIds.contains(t.taskId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void reorderTaskToBottomInProcess(int taskId, Object taskTokenOpt) {
+        Object token = taskTokenOpt;
+        if (token == null && taskId > 0) {
+            ScannedTaskInfo refreshed = findTaskByIdInProcess(taskId);
+            if (refreshed != null) {
+                token = refreshed.token;
+            }
+        }
+        if (token == null) {
+            return;
+        }
+        try {
+            Class<?> wctCls = Class.forName("android.window.WindowContainerTransaction");
+            Class<?> tokenCls = Class.forName("android.window.WindowContainerToken");
+            Object wct = wctCls.getConstructor().newInstance();
+            try {
+                wctCls.getMethod("setWindowingMode", tokenCls, int.class)
+                        .invoke(wct, token, Integer.valueOf(1));
+            } catch (Throwable ignored) {
+            }
+            try {
+                wctCls.getMethod("setBounds", tokenCls, Rect.class)
+                        .invoke(wct, token, (Rect) null);
+            } catch (Throwable ignored) {
+            }
+            wctCls.getMethod("reorder", tokenCls, boolean.class)
+                    .invoke(wct, token, Boolean.FALSE);
+            Class<?> orgCls = Class.forName("android.window.WindowOrganizer");
+            Object org = orgCls.getConstructor().newInstance();
+            orgCls.getMethod("applyTransaction", wctCls).invoke(org, wct);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void moveTaskToFrontInProcess(int taskId, int targetDisplayId) {
+        moveTaskToFrontInProcess(taskId, null, targetDisplayId, false);
+    }
+
+    private void moveTaskToFrontInProcess(int taskId, Object taskTokenOpt, int targetDisplayId, boolean noUserAction) {
+        if (taskId <= 0) {
+            return;
+        }
+        Object token = taskTokenOpt;
+        if (token == null) {
+            ScannedTaskInfo refreshed = findTaskByIdInProcess(taskId);
+            if (refreshed != null) {
+                token = refreshed.token;
+            }
+        }
+        if (token != null) {
+            try {
+                Class<?> wctCls = Class.forName("android.window.WindowContainerTransaction");
+                Class<?> tokenCls = Class.forName("android.window.WindowContainerToken");
+                Object wct = wctCls.getConstructor().newInstance();
+                try {
+                    wctCls.getMethod("setWindowingMode", tokenCls, int.class)
+                            .invoke(wct, token, Integer.valueOf(1));
+                } catch (Throwable ignored) {
+                }
+                try {
+                    wctCls.getMethod("setBounds", tokenCls, Rect.class)
+                            .invoke(wct, token, (Rect) null);
+                } catch (Throwable ignored) {
+                }
+                wctCls.getMethod("reorder", tokenCls, boolean.class)
+                        .invoke(wct, token, Boolean.TRUE);
+                Class<?> orgCls = Class.forName("android.window.WindowOrganizer");
+                Object org = orgCls.getConstructor().newInstance();
+                orgCls.getMethod("applyTransaction", wctCls).invoke(org, wct);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        Bundle opts = null;
+        if (targetDisplayId >= 0) {
+            ActivityOptions ao = ActivityOptions.makeBasic();
+            ao.setLaunchDisplayId(targetDisplayId);
+            try {
+                Method setWinMode = ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class);
+                setWinMode.invoke(ao, Integer.valueOf(1));
+            } catch (Throwable ignored) {
+            }
+            opts = ao.toBundle();
+        }
+        int flags = noUserAction ? MOVE_TASK_NO_USER_ACTION : 0;
+
+        boolean movedToFront = false;
+        Object atmSvc = getActivityTaskManagerService();
+        if (atmSvc != null) {
+            try {
+                for (Method m : atmSvc.getClass().getMethods()) {
+                    if ("moveTaskToFront".equals(m.getName())) {
+                        Class<?>[] pts = m.getParameterTypes();
+                        if (pts.length == 5
+                                && pts[1] == String.class
+                                && pts[2] == int.class
+                                && pts[3] == int.class
+                                && pts[4] == Bundle.class) {
+                            m.invoke(
+                                    atmSvc,
+                                    null,
+                                    ShellAttributionContext.SHELL_PACKAGE,
+                                    Integer.valueOf(taskId),
+                                    Integer.valueOf(flags),
+                                    opts);
+                            movedToFront = true;
+                            break;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (!movedToFront) {
+                try {
+                    Method startFromRecents = atmSvc.getClass().getMethod(
+                            "startActivityFromRecents", int.class, Bundle.class);
+                    Object rc = startFromRecents.invoke(atmSvc, Integer.valueOf(taskId), opts);
+                    if (!(rc instanceof Integer) || ((Integer) rc).intValue() >= 0) {
+                        movedToFront = true;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        if (!movedToFront) {
+            try {
+                Method getAm = Class.forName("android.app.ActivityManager").getDeclaredMethod("getService");
+                getAm.setAccessible(true);
+                Object amSvc = getAm.invoke(null);
+                if (amSvc != null) {
+                    for (Method m : amSvc.getClass().getMethods()) {
+                        if ("moveTaskToFront".equals(m.getName())) {
+                            Class<?>[] pts = m.getParameterTypes();
+                            if (pts.length == 5
+                                    && pts[1] == String.class
+                                    && pts[2] == int.class
+                                    && pts[3] == int.class
+                                    && pts[4] == Bundle.class) {
+                                m.invoke(
+                                        amSvc,
+                                        null,
+                                        ShellAttributionContext.SHELL_PACKAGE,
+                                        Integer.valueOf(taskId),
+                                        Integer.valueOf(flags),
+                                        opts);
+                                break;
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * Quietly starts Launcher/Home on physical {@code Display 0} WITHOUT waking {@link PowerManager}
+     * so minimized Fusion tasks never remain visible on top of {@code Display 0}.
+     */
+    private void startHomeOnDisplay0Quietly() {
+        Intent homeIntent = new Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_HOME)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ActivityOptions ao = ActivityOptions.makeBasic();
+        ao.setLaunchDisplayId(0);
+        Bundle opts = ao.toBundle();
+        if (tryStartActivityAsUserInProcess(systemContext, homeIntent, opts, 0)) {
+            return;
+        }
+        if (systemContext != null) {
+            try {
+                systemContext.startActivity(homeIntent, opts);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        WireProtocol.execShellCapture(
+                "cmd activity start-activity --user 0 --display 0"
+                        + " -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true");
+    }
+
+    /**
+     * Removes {@code taskId} 1:1 with swiping away in Android Recents (NEVER {@code am force-stop},
+     * preserving background push notifications and services).
+     */
+    private void removeTaskInProcess(int taskId) {
+        if (taskId <= 0) {
+            return;
+        }
+        boolean removed = false;
+        Object atmSvc = getActivityTaskManagerService();
+        if (atmSvc != null) {
+            try {
+                Method m = atmSvc.getClass().getMethod("removeTask", int.class);
+                Object res = m.invoke(atmSvc, Integer.valueOf(taskId));
+                removed = !(res instanceof Boolean) || ((Boolean) res).booleanValue();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!removed) {
+            try {
+                Method getAm = Class.forName("android.app.ActivityManager").getDeclaredMethod("getService");
+                getAm.setAccessible(true);
+                Object amSvc = getAm.invoke(null);
+                if (amSvc != null) {
+                    Method m = amSvc.getClass().getMethod("removeTask", int.class);
+                    Object res = m.invoke(amSvc, Integer.valueOf(taskId));
+                    removed = !(res instanceof Boolean) || ((Boolean) res).booleanValue();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!removed) {
+            WireProtocol.execShellCapture(
+                    "cmd activity stack remove " + taskId + " >/dev/null 2>&1 || "
+                            + "am stack remove " + taskId + " >/dev/null 2>&1 || "
+                            + "am task remove " + taskId + " >/dev/null 2>&1 || true");
+        }
     }
 
     private void moveTaskToDisplayIfExists(int taskId, int targetDisplayId) {
@@ -2001,13 +2480,7 @@ public final class DisplaySessionManager {
 
         boolean movedInProcess = false;
         try {
-            Object atmSvc = this.iActivityTaskManager;
-            if (atmSvc == null) {
-                Class<?> atmCls = Class.forName("android.app.ActivityTaskManager");
-                Method getSvc = atmCls.getDeclaredMethod("getService");
-                getSvc.setAccessible(true);
-                atmSvc = getSvc.invoke(null);
-            }
+            Object atmSvc = getActivityTaskManagerService();
             if (atmSvc != null) {
                 try {
                     Method moveRoot = atmSvc.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class);
@@ -2069,7 +2542,7 @@ public final class DisplaySessionManager {
         try {
             Class<?> atmCls = Class.forName("android.app.ActivityTaskManager");
             Object atm = atmCls.getMethod("getInstance").invoke(null);
-            Object listObj = atmCls.getMethod("getTasks", int.class).invoke(atm, 32);
+            Object listObj = atmCls.getMethod("getTasks", int.class).invoke(atm, 128);
             if (listObj instanceof List) {
                 Field dispField = null;
                 Field taskIdField = null;
@@ -2161,6 +2634,12 @@ public final class DisplaySessionManager {
             if (candidate == null || candidate.isSecondaryHome || candidate.numActivities <= 0) {
                 continue;
             }
+            if (preferredSourceDisplayId == 0
+                    && candidate.displayId > 0
+                    && candidate.displayId != s.displayId
+                    && activeStreams.containsKey(candidate.displayId)) {
+                continue;
+            }
             if (s.lastKnownTaskId > 0 && candidate.taskId == s.lastKnownTaskId) {
                 if (candidate.displayId == preferredSourceDisplayId) {
                     return candidate;
@@ -2214,7 +2693,7 @@ public final class DisplaySessionManager {
         long now = SystemClock.uptimeMillis();
         boolean anyChanged = false;
         for (ActiveStream s : activeStreams.values()) {
-            if (!s.isVirtual || s.displayId <= 0 || !s.running.get()) continue;
+            if (!s.isVirtual || s.displayId <= 0 || !s.running.get() || s.closing) continue;
             if (s.handedOffToPhysicalDisplay) {
                 s.emptyCandidateSinceUptimeMs = 0L;
                 continue;
@@ -2979,6 +3458,7 @@ public final class DisplaySessionManager {
         Boolean lastSecureCovered = null;
 
         // Task-escape pinning & debounced exit detection state
+        volatile boolean closing = false;
         volatile boolean handedOffToPhysicalDisplay = false;
         volatile int lastKnownTaskId = -1;
         volatile long lastAppVisibleUptimeMs = 0L;
@@ -3688,15 +4168,26 @@ public final class DisplaySessionManager {
             }
         }
 
+        void clearForwardedTopInsetNow() {
+            insetRequestGeneration.incrementAndGet();
+            pendingInsetRetry = false;
+            forwardedTopInsetPx = 0;
+            clearInsetSourceOnHandler();
+        }
+
         private void clearInsetSourceOnHandler() {
-            if (insetTaskToken != null) {
-                removeInsetsSourceReflect(insetTaskToken, insetsOwnerBinder);
+            final Object tok;
+            synchronized (insetsOwnerBinder) {
+                tok = insetTaskToken;
                 insetTaskToken = null;
+            }
+            if (tok != null) {
+                removeInsetsSourceReflect(tok, insetsOwnerBinder);
             }
         }
 
         private void attemptApplyInsetWithRetry(final int gen, final int topPx, final int attempt) {
-            if (gen != insetRequestGeneration.get() || displayId <= 0 || (!running.get() && topPx > 0)) {
+            if (gen != insetRequestGeneration.get() || displayId <= 0 || closing || (!running.get() && topPx > 0)) {
                 return;
             }
             try {
@@ -3708,7 +4199,7 @@ public final class DisplaySessionManager {
 
                 Object taskToken = findTopTaskTokenOnDisplay(displayId);
                 if (taskToken == null) {
-                    if (attempt + 1 < MAX_INSET_RETRIES && insetHandler != null && running.get()) {
+                    if (attempt + 1 < MAX_INSET_RETRIES && insetHandler != null && running.get() && !closing) {
                         pendingInsetRetry = true;
                         insetHandler.postDelayed(
                                 () -> attemptApplyInsetWithRetry(gen, topPx, attempt + 1),
@@ -3721,7 +4212,9 @@ public final class DisplaySessionManager {
 
                 clearInsetSourceOnHandler();
                 addInsetsSourceReflect(taskToken, insetsOwnerBinder, new Rect(0, 0, width, topPx));
-                insetTaskToken = taskToken;
+                synchronized (insetsOwnerBinder) {
+                    insetTaskToken = taskToken;
+                }
                 pendingInsetRetry = false;
             } catch (Throwable t) {
                 System.err.println("[OpenMeld] set_forwarded_insets(" + displayId + ", " + topPx + ") notice: " + t);

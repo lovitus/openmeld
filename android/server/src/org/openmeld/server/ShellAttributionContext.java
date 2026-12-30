@@ -3,13 +3,24 @@ package org.openmeld.server;
 import android.content.AttributionSource;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.os.Build;
+import android.os.UserHandle;
+import android.os.UserManager;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Wraps the UID 2000 system context in a ContextWrapper attributed to ("com.android.shell", uid=2000)
@@ -20,6 +31,10 @@ public final class ShellAttributionContext extends ContextWrapper {
     public static final String SHELL_PACKAGE = "com.android.shell";
     public static final String HELPER_PACKAGE = "org.openmeld.helper";
     public static final int SHELL_UID = 2000;
+
+    private static final Pattern PM_LIST_USER_ID_PATTERN = Pattern.compile("UserInfo\\{(\\d+):");
+    private static final Set<Integer> provisionedUsers = ConcurrentHashMap.newKeySet();
+    private static final Object PROVISION_LOCK = new Object();
 
     private final AttributionSource attributionSource;
     private final WeakReference<Context> appContextRef;
@@ -132,12 +147,23 @@ public final class ShellAttributionContext extends ContextWrapper {
 
     /**
      * Best-effort auto-grant of runtime, AppOps, appwidget bind, battery optimization whitelist,
-     * and privileged permissions (WRITE_SECURE_SETTINGS, DUMP) for org.openmeld.helper.
+     * and privileged permissions (WRITE_SECURE_SETTINGS, DUMP) for org.openmeld.helper on User 0.
      *
      * @return true if ColorOS / RealmeUI / OxygenOS blocked WRITE_SECURE_SETTINGS ("Permission Monitoring" active).
      */
     public static boolean autoGrantHelperPermissions() {
-        String checkPkg = WireProtocol.execShellCapture("pm path " + HELPER_PACKAGE);
+        return autoGrantHelperPermissionsForUser(0);
+    }
+
+    /**
+     * Best-effort per-user auto-grant of runtime permissions, AppOps, and appwidget bind for org.openmeld.helper,
+     * plus battery optimization whitelist and ColorOS WRITE_SECURE_SETTINGS probe on {@code userId == 0}.
+     *
+     * @return true if {@code userId == 0} and ColorOS / RealmeUI / OxygenOS blocked WRITE_SECURE_SETTINGS.
+     */
+    public static boolean autoGrantHelperPermissionsForUser(int userId) {
+        int safeUserId = Math.max(0, userId);
+        String checkPkg = WireProtocol.execShellCapture("pm path --user " + safeUserId + " " + HELPER_PACKAGE);
         if (!checkPkg.contains("package:")) {
             return false;
         }
@@ -162,21 +188,201 @@ public final class ShellAttributionContext extends ContextWrapper {
                 "android.permission.PACKAGE_USAGE_STATS"
         };
         for (String perm : perms) {
-            cmds.add("pm grant --user 0 " + HELPER_PACKAGE + " " + perm + " >/dev/null 2>&1 || true");
+            cmds.add("pm grant --user " + safeUserId + " " + HELPER_PACKAGE + " " + perm + " >/dev/null 2>&1 || true");
         }
-        cmds.add("appops set --user 0 " + HELPER_PACKAGE + " MANAGE_EXTERNAL_STORAGE allow >/dev/null 2>&1 || true");
-        cmds.add("appops set --user 0 " + HELPER_PACKAGE + " SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1 || true");
-        cmds.add("cmd appwidget grantbind --package " + HELPER_PACKAGE + " --user 0 >/dev/null 2>&1 || true");
-        cmds.add("dumpsys deviceidle whitelist +" + HELPER_PACKAGE + " >/dev/null 2>&1 || true");
+        cmds.add("appops set --user " + safeUserId + " " + HELPER_PACKAGE + " MANAGE_EXTERNAL_STORAGE allow >/dev/null 2>&1 || true");
+        cmds.add("appops set --user " + safeUserId + " " + HELPER_PACKAGE + " SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1 || true");
+        cmds.add("cmd appwidget grantbind --package " + HELPER_PACKAGE + " --user " + safeUserId + " >/dev/null 2>&1 || true");
+        if (safeUserId == 0) {
+            cmds.add("dumpsys deviceidle whitelist +" + HELPER_PACKAGE + " >/dev/null 2>&1 || true");
+        } else {
+            cmds.add("pm grant --user " + safeUserId + " " + HELPER_PACKAGE
+                    + " android.permission.WRITE_SECURE_SETTINGS >/dev/null 2>&1 || true");
+        }
         WireProtocol.execShellCapture(String.join("; ", cmds));
+        provisionedUsers.add(safeUserId);
 
-        // Probe WRITE_SECURE_SETTINGS specifically to detect OPPO/OnePlus/realme ColorOS Permission Monitoring block
-        int exitCode = WireProtocol.execShellExitCode(
-                "pm grant --user 0 " + HELPER_PACKAGE + " android.permission.WRITE_SECURE_SETTINGS >/dev/null 2>&1");
-        if (exitCode != 0 && isColorOsFamily()) {
-            return true;
+        if (safeUserId == 0) {
+            // Probe WRITE_SECURE_SETTINGS specifically to detect OPPO/OnePlus/realme ColorOS Permission Monitoring block
+            int exitCode = WireProtocol.execShellExitCode(
+                    "pm grant --user 0 " + HELPER_PACKAGE + " android.permission.WRITE_SECURE_SETTINGS >/dev/null 2>&1");
+            if (exitCode != 0 && isColorOsFamily()) {
+                return true;
+            }
         }
         return false;
+    }
+
+    private static boolean isHelperInstalledWithExpectedVersion(Context sysCtx, int userId) {
+        int safeUserId = Math.max(0, userId);
+        if (sysCtx != null) {
+            try {
+                PackageManager pm = sysCtx.getPackageManager();
+                if (pm != null) {
+                    Method getPkgAsUser = null;
+                    try {
+                        getPkgAsUser = pm.getClass().getMethod(
+                                "getPackageInfoAsUser", String.class, int.class, int.class);
+                    } catch (NoSuchMethodException nsme) {
+                        getPkgAsUser = PackageManager.class.getMethod(
+                                "getPackageInfoAsUser", String.class, int.class, int.class);
+                    }
+                    PackageInfo pi = (PackageInfo) getPkgAsUser.invoke(pm, HELPER_PACKAGE, 0, safeUserId);
+                    if (pi == null) {
+                        return false;
+                    }
+                    if (pi.applicationInfo != null
+                            && (pi.applicationInfo.flags & ApplicationInfo.FLAG_INSTALLED) == 0) {
+                        return false;
+                    }
+                    String ver = pi.versionName != null ? pi.versionName.trim() : "";
+                    return OpenMeldServer.SERVER_VERSION.equals(ver);
+                }
+            } catch (InvocationTargetException ite) {
+                Throwable cause = ite.getCause();
+                if (cause instanceof PackageManager.NameNotFoundException) {
+                    return false;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        String pathOut = WireProtocol.execShellCapture("pm path --user " + safeUserId + " " + HELPER_PACKAGE);
+        return pathOut.contains("package:");
+    }
+
+    /**
+     * Ensures {@code org.openmeld.helper} is installed in {@code userId} (auto-repairing Work Profiles via
+     * {@code install-existing} when installed on User 0) and auto-granted once per provisioned profile user.
+     */
+    public static boolean ensureHelperInstalledAndGrantedForUser(Context sysCtx, int userId) {
+        int safeUserId = Math.max(0, userId);
+        if (isHelperInstalledWithExpectedVersion(sysCtx, safeUserId) && provisionedUsers.contains(safeUserId)) {
+            return true;
+        }
+        synchronized (PROVISION_LOCK) {
+            boolean installed = isHelperInstalledWithExpectedVersion(sysCtx, safeUserId);
+            if (installed && provisionedUsers.contains(safeUserId)) {
+                return true;
+            }
+            if (!installed) {
+                provisionedUsers.remove(safeUserId);
+                if (safeUserId <= 0) {
+                    String path0 = WireProtocol.execShellCapture("pm path --user 0 " + HELPER_PACKAGE);
+                    if (!path0.contains("package:")) {
+                        return false;
+                    }
+                } else {
+                    boolean user0Installed = isHelperInstalledWithExpectedVersion(sysCtx, 0)
+                            || WireProtocol.execShellCapture("pm path --user 0 " + HELPER_PACKAGE).contains("package:");
+                    if (!user0Installed) {
+                        return false;
+                    }
+                    WireProtocol.execShellCapture(
+                            "cmd package install-existing --user " + safeUserId + " " + HELPER_PACKAGE + " >/dev/null 2>&1 || "
+                                    + "pm install-existing --user " + safeUserId + " " + HELPER_PACKAGE + " >/dev/null 2>&1 || true");
+                    String reverify = WireProtocol.execShellCapture("pm path --user " + safeUserId + " " + HELPER_PACKAGE);
+                    if (!reverify.contains("package:")) {
+                        return false;
+                    }
+                }
+            }
+            if (!provisionedUsers.contains(safeUserId)) {
+                autoGrantHelperPermissionsForUser(safeUserId);
+                provisionedUsers.add(safeUserId);
+            }
+            return true;
+        }
+    }
+
+    /**
+     * Discovers all active secondary/Work Profile users ({@code userId > 0}) via {@link UserManager} / {@code IUserManager}
+     * reflection ({@code getUsers()} / {@code getUserProfiles()}) with {@code pm list users} regex fallback, ensures
+     * {@code org.openmeld.helper} is installed & granted in each profile, and best-effort starts {@code .MeldBridgeService}.
+     */
+    public static void ensureHelperProvisionedAcrossProfiles(Context sysCtx) {
+        Set<Integer> profileUserIds = new LinkedHashSet<>();
+        boolean discoveredInProcess = false;
+
+        try {
+            List<FileAndPackageEngine.UserProfileInfo> profiles = FileAndPackageEngine.discoverUserProfiles(sysCtx);
+            if (profiles != null && !profiles.isEmpty()) {
+                discoveredInProcess = true;
+                for (FileAndPackageEngine.UserProfileInfo p : profiles) {
+                    if (p != null && p.userId > 0) {
+                        profileUserIds.add(p.userId);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        if (sysCtx != null) {
+            try {
+                UserManager um = sysCtx.getSystemService(UserManager.class);
+                if (um != null) {
+                    try {
+                        for (Method m : um.getClass().getMethods()) {
+                            if ("getUsers".equals(m.getName()) && m.getParameterCount() == 0) {
+                                Object listObj = m.invoke(um);
+                                if (listObj instanceof List) {
+                                    discoveredInProcess = true;
+                                    for (Object ui : (List<?>) listObj) {
+                                        if (ui == null) continue;
+                                        int uid = ui.getClass().getField("id").getInt(ui);
+                                        if (uid > 0) {
+                                            profileUserIds.add(uid);
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        List<UserHandle> handles = um.getUserProfiles();
+                        if (handles != null) {
+                            discoveredInProcess = true;
+                            for (UserHandle uh : handles) {
+                                int uid = FileAndPackageEngine.extractUserId(uh);
+                                if (uid > 0) {
+                                    profileUserIds.add(uid);
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        if (!discoveredInProcess) {
+            try {
+                String out = WireProtocol.execShellCapture("pm list users");
+                Matcher matcher = PM_LIST_USER_ID_PATTERN.matcher(out);
+                while (matcher.find()) {
+                    int uid = Integer.parseInt(matcher.group(1));
+                    if (uid > 0) {
+                        profileUserIds.add(uid);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        for (Integer uidObj : profileUserIds) {
+            if (uidObj == null || uidObj.intValue() <= 0) continue;
+            int uid = uidObj.intValue();
+            try {
+                if (ensureHelperInstalledAndGrantedForUser(sysCtx, uid)) {
+                    WireProtocol.execShellCapture(
+                            "am startservice --user " + uid + " -n " + HELPER_PACKAGE
+                                    + "/.MeldBridgeService >/dev/null 2>&1 || true");
+                }
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     public static boolean isColorOsFamily() {

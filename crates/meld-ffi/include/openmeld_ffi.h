@@ -1,6 +1,6 @@
 #pragma once
 /*
- * Canonical C99 / Swift / C++ FFI Header for OpenMeld Core (`crates/meld-ffi`, v0.7.0+)
+ * Canonical C99 / Swift / C++ FFI Header for OpenMeld Core (`crates/meld-ffi`, v0.7.1+)
  *
  * Linked library:
  *   - macOS:   libmeld_ffi.dylib (universal arm64 + x86_64)

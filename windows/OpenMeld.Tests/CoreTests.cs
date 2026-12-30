@@ -1017,7 +1017,7 @@ public class CoreTests
     }
 
     [Fact]
-    public void ResolveEffectivePcKeyboardMode_DetachesPhoneScreenLockscreenWhilePreservingFusionIme_AndVersionIs070()
+    public void ResolveEffectivePcKeyboardMode_DetachesPhoneScreenLockscreenWhilePreservingFusionIme_AndVersionIs071()
     {
         // 1. PhoneScreen (!isVirtualApp) while deviceKeyguardLocked == true ALWAYS forces raw hardware key mode (false)
         //    so 0-9, Numpad 0-9, Backspace, and Enter unlock scrcpy-style even when PC is in Chinese Pinyin IME!
@@ -1042,13 +1042,43 @@ public class CoreTests
         Assert.False(AndroidStreamWindow.ResolveEffectivePcKeyboardMode(
             userImeBridgeEnabled: false, isVirtualApp: true, deviceKeyguardLocked: false));
 
-        // 4. Desktop assembly version is 0.7.0
-        Assert.Equal(new Version(0, 7, 0, 0), typeof(AndroidStreamWindow).Assembly.GetName().Version);
+        // 4. Desktop assembly version is 0.7.1
+        Assert.Equal(new Version(0, 7, 1, 0), typeof(AndroidStreamWindow).Assembly.GetName().Version);
         string? infoVer = System.Reflection.CustomAttributeExtensions
             .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(AndroidStreamWindow).Assembly)
             ?.InformationalVersion;
         Assert.NotNull(infoVer);
-        Assert.StartsWith("0.7.0", infoVer, StringComparison.Ordinal);
+        Assert.StartsWith("0.7.1", infoVer, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ResolveCloseDisplayMode_CoversMainMirrorDefaultRemoveMinimizeAndPhysicalHandoff()
+    {
+        // 1. Main screen mirror (!isMeldVirtualApp) or unbound/zero displayId (displayId <= 0) -> null (plain close_display)
+        Assert.Null(AndroidStreamWindow.ResolveCloseDisplayMode(
+            isMeldVirtualApp: false, displayId: 0, handedOffToPhysicalDisplay: false, FusionCloseDisposition.RemoveTaskDefault));
+        Assert.Null(AndroidStreamWindow.ResolveCloseDisplayMode(
+            isMeldVirtualApp: false, displayId: 0, handedOffToPhysicalDisplay: false, FusionCloseDisposition.MinimizeKeepState));
+        Assert.Null(AndroidStreamWindow.ResolveCloseDisplayMode(
+            isMeldVirtualApp: false, displayId: 4, handedOffToPhysicalDisplay: false, FusionCloseDisposition.RemoveTaskDefault));
+        Assert.Null(AndroidStreamWindow.ResolveCloseDisplayMode(
+            isMeldVirtualApp: true, displayId: 0, handedOffToPhysicalDisplay: false, FusionCloseDisposition.RemoveTaskDefault));
+        Assert.Null(AndroidStreamWindow.ResolveCloseDisplayMode(
+            isMeldVirtualApp: true, displayId: -1, handedOffToPhysicalDisplay: false, FusionCloseDisposition.MinimizeKeepState));
+
+        // 2. Normal Fusion close (✕ / Alt+F4 / taskbar close) -> "remove_task"
+        Assert.Equal("remove_task", AndroidStreamWindow.ResolveCloseDisplayMode(
+            isMeldVirtualApp: true, displayId: 4, handedOffToPhysicalDisplay: false, FusionCloseDisposition.RemoveTaskDefault));
+
+        // 3. ⋯ Menu "关闭窗口并最小化程序（保留后台现场）" -> "minimize"
+        Assert.Equal("minimize", AndroidStreamWindow.ResolveCloseDisplayMode(
+            isMeldVirtualApp: true, displayId: 4, handedOffToPhysicalDisplay: false, FusionCloseDisposition.MinimizeKeepState));
+
+        // 4. Physical screen handoff active -> "keep_handoff" (leaves handed-off app untouched on physical Display 0)
+        Assert.Equal("keep_handoff", AndroidStreamWindow.ResolveCloseDisplayMode(
+            isMeldVirtualApp: true, displayId: 4, handedOffToPhysicalDisplay: true, FusionCloseDisposition.RemoveTaskDefault));
+        Assert.Equal("keep_handoff", AndroidStreamWindow.ResolveCloseDisplayMode(
+            isMeldVirtualApp: true, displayId: 4, handedOffToPhysicalDisplay: true, FusionCloseDisposition.MinimizeKeepState));
     }
 
     [Fact]

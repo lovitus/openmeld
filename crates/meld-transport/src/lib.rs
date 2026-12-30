@@ -31,9 +31,113 @@ pub const REMOTE_APK_SHA256_PATH: &str = "/data/local/tmp/openmeld-helper.apk.sh
 pub const LEGACY_REMOTE_LOG_PATH: &str = "/data/local/tmp/openmeld-server.log";
 pub const LEGACY_REMOTE_ICON_CACHE_PATH: &str = "/data/local/tmp/OpenMeldLock/app_icons_96_v1.dat";
 pub const SERVER_MAIN_CLASS: &str = "org.openmeld.server.OpenMeldServer";
-pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.7.0";
+pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.7.1";
 /// Bulk `FileChunk` slice cap (`32 KiB`) so an in-flight chunk yields to `InputFast` in `< 0.5 ms`.
 pub const FILE_CHUNK_SLICE_BYTES: usize = 32 * 1024;
+
+/// POSIX shell command that enumerates every secondary Android user (`uid > 0`) from `pm list users`
+/// and provisions `org.openmeld.helper` via `install-existing` when missing, printing `MISSING_UID:<uid>`
+/// for any secondary profile where `install-existing` was blocked by ROM policy so the caller can
+/// fall back to direct streaming APK install (`--user <uid>`).
+pub const WORK_PROFILE_HELPER_PROVISION_SHELL_CMD: &str = concat!(
+    "for uid in $(pm list users 2>/dev/null | sed -n 's/.*UserInfo{\\([0-9][0-9]*\\):.*/\\1/p'); do ",
+    "if [ \"$uid\" -gt 0 ] 2>/dev/null; then ",
+    "if ! pm path --user \"$uid\" org.openmeld.helper 2>/dev/null | grep -q 'package:'; then ",
+    "cmd package install-existing --user \"$uid\" org.openmeld.helper >/dev/null 2>&1 || ",
+    "pm install-existing --user \"$uid\" org.openmeld.helper >/dev/null 2>&1 || true; ",
+    "if ! pm path --user \"$uid\" org.openmeld.helper 2>/dev/null | grep -q 'package:'; then ",
+    "pm install-existing --user \"$uid\" org.openmeld.helper >/dev/null 2>&1 || true; ",
+    "if ! pm path --user \"$uid\" org.openmeld.helper 2>/dev/null | grep -q 'package:'; then ",
+    "printf 'MISSING_UID:%s\\n' \"$uid\"; ",
+    "fi; ",
+    "fi; ",
+    "fi; ",
+    "fi; ",
+    "done"
+);
+
+/// Builds the single-round-trip POSIX shell readiness probe returning 4 space-separated flags:
+/// `DEX_OK SOCK_OK APK_OK PROFILE_APK_OK`.
+fn build_device_readiness_probe_cmd(dex_sha256: &str, apk_sha256: Option<&str>) -> String {
+    let user_enum_sed = "sed -n 's/.*UserInfo{\\([0-9][0-9]*\\):.*/\\1/p'";
+    let apk_probe_clause = if let Some(apk_sha) = apk_sha256 {
+        format!(
+            concat!(
+                "APK_OK=0; ",
+                "if [ \"$(cat {remote_apk_sha} 2>/dev/null)\" = '{apk_sha}' ] && ",
+                "dumpsys package org.openmeld.helper 2>/dev/null | grep -q 'versionName={expected_ver}' && ",
+                "pm path --user 0 org.openmeld.helper 2>/dev/null | grep -q 'package:'; ",
+                "then APK_OK=1; fi; ",
+                "PROFILE_APK_OK=1; ",
+                "for uid in $(pm list users 2>/dev/null | {user_enum_sed}); do ",
+                "if [ \"$uid\" -gt 0 ] 2>/dev/null; then ",
+                "if ! pm path --user \"$uid\" org.openmeld.helper 2>/dev/null | grep -q 'package:'; then ",
+                "PROFILE_APK_OK=0; break; ",
+                "fi; ",
+                "fi; ",
+                "done"
+            ),
+            remote_apk_sha = REMOTE_APK_SHA256_PATH,
+            apk_sha = apk_sha,
+            expected_ver = HELPER_EXPECTED_VERSION_NAME,
+            user_enum_sed = user_enum_sed,
+        )
+    } else {
+        "APK_OK=1; PROFILE_APK_OK=1".to_string()
+    };
+
+    format!(
+        concat!(
+            "if [ -e {legacy_log} ] || [ -e {legacy_icon} ] || [ -e {legacy_icon}.tmp ]; then ",
+            "rm -f {legacy_log} {legacy_icon} {legacy_icon}.tmp >/dev/null 2>&1 || true; ",
+            "fi; ",
+            "DEX_OK=0; if [ -s {remote_dex} ] && [ \"$(cat {remote_dex_sha} 2>/dev/null)\" = '{dex_sha}' ]; then DEX_OK=1; fi; ",
+            "SOCK_OK=0; if grep -q ' @openmeld$' /proc/net/unix 2>/dev/null; then SOCK_OK=1; fi; ",
+            "{apk_probe_clause}; ",
+            "printf '%s %s %s %s\\n' \"$DEX_OK\" \"$SOCK_OK\" \"$APK_OK\" \"$PROFILE_APK_OK\""
+        ),
+        legacy_log = LEGACY_REMOTE_LOG_PATH,
+        legacy_icon = LEGACY_REMOTE_ICON_CACHE_PATH,
+        remote_dex = REMOTE_DEX_PATH,
+        remote_dex_sha = REMOTE_DEX_SHA256_PATH,
+        dex_sha = dex_sha256,
+        apk_probe_clause = apk_probe_clause,
+    )
+}
+
+/// Parses the 4 space-separated readiness flags (`DEX_OK SOCK_OK APK_OK PROFILE_APK_OK`)
+/// emitted on the final non-empty line of `build_device_readiness_probe_cmd`.
+fn parse_device_readiness_probe(output: &str) -> (bool, bool, bool, bool) {
+    let line = output
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    let mut flags = line.split_whitespace();
+    let dex_ok = flags.next() == Some("1");
+    let sock_ok = flags.next() == Some("1");
+    let apk_ok = flags.next() == Some("1");
+    let profile_apk_ok = flags.next() == Some("1");
+    (dex_ok, sock_ok, apk_ok, profile_apk_ok)
+}
+
+/// Parses `MISSING_UID:<uid>` markers emitted by `WORK_PROFILE_HELPER_PROVISION_SHELL_CMD`,
+/// returning sorted, deduplicated secondary Android user IDs (`uid > 0`) that still require
+/// direct streaming APK installation (`--user <uid>`).
+pub fn parse_missing_profile_uids(output: &str) -> Vec<u32> {
+    let mut uids = BTreeSet::new();
+    for line in output.lines() {
+        if let Some((_, rest)) = line.trim().split_once("MISSING_UID:") {
+            let token = rest.split_whitespace().next().unwrap_or("");
+            if let Ok(uid) = token.parse::<u32>() {
+                if uid > 0 {
+                    uids.insert(uid);
+                }
+            }
+        }
+    }
+    uids.into_iter().collect()
+}
 
 /// Mandatory safety command clamping both Android `STREAM_MUSIC` (3) and `STREAM_VOICE_CALL` (0) to `1`.
 pub const SAFE_VOLUME_CLAMP_SHELL_CMD: &str =
@@ -984,16 +1088,19 @@ impl AdbBridge {
         Ok(())
     }
 
-    /// Ensures `openmeld-server.dex` and `openmeld-helper.apk` (`versionName == 0.7.0`) are up to date
-    /// and `@openmeld` abstract Unix socket is listening.
+    /// Ensures `openmeld-server.dex` and `openmeld-helper.apk` (`versionName == 0.7.1`) are up to date
+    /// across both primary `User 0` and any secondary Work Profiles (`uid > 0`), and that `@openmeld`
+    /// abstract Unix socket is listening.
     ///
-    /// Fast warm path (`< 50 ms`): performs a single combined SHA-256 + `versionName` + `/proc/net/unix`
-    /// readiness probe over `shell,v2,raw:`. When DEX SHA-256, APK SHA-256 + `versionName=0.7.0`, and
+    /// Fast warm path (`< 50 ms`): performs a single combined 4-flag readiness probe
+    /// (`DEX_OK SOCK_OK APK_OK PROFILE_APK_OK`) over `shell,v2,raw:`. When DEX SHA-256, User 0 APK
+    /// SHA-256 + `versionName=0.7.1` + `pm path --user 0`, all secondary user `pm path --user <uid>`, and
     /// `@openmeld` all match and `!force_restart`, returns immediately without re-pushing DEX or restarting
     /// `OpenMeldServer`. Whenever `openmeld-server.dex` changed (or `force_restart` is true), cleanly
     /// terminates the older server (`pkill -f` + `pkill -9 -f`) + any legacy `openmeld_ime_watchdog`
     /// processes, waits for the old `@openmeld` socket to vanish, pushes the updated DEX + `.sha256`,
-    /// installs the `0.7.0` helper APK, and launches the updated DEX with `>/dev/null 2>&1` (`0` Android flash disk writes).
+    /// installs/repairs the `0.7.1` helper APK on User 0 and all Work Profiles (`install-existing` with
+    /// `--user <uid>` streaming fallback), and launches the updated DEX with `>/dev/null 2>&1` (`0` Android flash disk writes).
     pub async fn ensure_device_server_ready(
         &self,
         serial: &str,
@@ -1033,36 +1140,18 @@ impl AdbBridge {
             _ => None,
         };
 
-        let apk_probe_clause = if let Some((_, _, ref apk_sha)) = apk_bundle {
-            format!(
-                "if [ \"$(cat {REMOTE_APK_SHA256_PATH} 2>/dev/null)\" = '{apk_sha}' ] && \
-                 dumpsys package org.openmeld.helper 2>/dev/null | grep -q 'versionName={HELPER_EXPECTED_VERSION_NAME}'; \
-                 then APK_OK=1; fi"
-            )
-        } else {
-            "APK_OK=1".to_string()
-        };
-
-        let probe_cmd = format!(
-            "if [ -e {LEGACY_REMOTE_LOG_PATH} ] || [ -e {LEGACY_REMOTE_ICON_CACHE_PATH} ] || [ -e {LEGACY_REMOTE_ICON_CACHE_PATH}.tmp ]; then \
-                 rm -f {LEGACY_REMOTE_LOG_PATH} {LEGACY_REMOTE_ICON_CACHE_PATH} {LEGACY_REMOTE_ICON_CACHE_PATH}.tmp >/dev/null 2>&1 || true; \
-             fi; \
-             DEX_OK=0; if [ -s {REMOTE_DEX_PATH} ] && [ \"$(cat {REMOTE_DEX_SHA256_PATH} 2>/dev/null)\" = '{dex_sha256}' ]; then DEX_OK=1; fi; \
-             SOCK_OK=0; if grep -q ' @openmeld$' /proc/net/unix 2>/dev/null; then SOCK_OK=1; fi; \
-             APK_OK=0; {apk_probe_clause}; \
-             printf '%s %s %s\\n' \"$DEX_OK\" \"$SOCK_OK\" \"$APK_OK\""
+        let probe_cmd = build_device_readiness_probe_cmd(
+            &dex_sha256,
+            apk_bundle.as_ref().map(|(_, _, sha)| sha.as_str()),
         );
 
         let (probe_out, _, _) = self
-            .smart_shell_v2(serial, &probe_cmd, &[], Duration::from_secs(5))
+            .smart_shell_v2(serial, &probe_cmd, &[], Duration::from_secs(8))
             .await
             .unwrap_or_default();
-        let mut flags = probe_out.split_whitespace();
-        let dex_ok = flags.next() == Some("1");
-        let sock_ok = flags.next() == Some("1");
-        let apk_ok = flags.next() == Some("1");
+        let (dex_ok, sock_ok, apk_ok, profile_apk_ok) = parse_device_readiness_probe(&probe_out);
 
-        if !force_restart && dex_ok && sock_ok && apk_ok {
+        if !force_restart && dex_ok && sock_ok && apk_ok && profile_apk_ok {
             return Ok(());
         }
 
@@ -1143,11 +1232,12 @@ impl AdbBridge {
             }
         }
 
+        let mut installed_ok = false;
         if !apk_ok {
             if let Some((apk_path, ref apk_bytes, ref apk_sha)) = apk_bundle {
                 let apk_len = apk_bytes.len() as u64;
                 let mut apk_cursor = std::io::Cursor::new(apk_bytes.as_slice());
-                let mut installed_ok = self
+                installed_ok = self
                     .smart_install_apk_stream(serial, &mut apk_cursor, apk_len, "-g")
                     .await
                     .is_ok();
@@ -1191,6 +1281,53 @@ impl AdbBridge {
             }
         }
 
+        if (!apk_ok || !profile_apk_ok) && (installed_ok || apk_ok) {
+            let prov_out = match self
+                .smart_shell_v2(
+                    serial,
+                    WORK_PROFILE_HELPER_PROVISION_SHELL_CMD,
+                    &[],
+                    Duration::from_secs(12),
+                )
+                .await
+            {
+                Ok((stdout, _, _)) => stdout,
+                Err(_) => self
+                    .run_adb(
+                        Some(serial),
+                        &["shell", WORK_PROFILE_HELPER_PROVISION_SHELL_CMD],
+                    )
+                    .await
+                    .unwrap_or_default(),
+            };
+
+            let missing_uids = parse_missing_profile_uids(&prov_out);
+            if !missing_uids.is_empty() {
+                if let Some((apk_path, ref apk_bytes, _)) = apk_bundle {
+                    let apk_len = apk_bytes.len() as u64;
+                    for uid in missing_uids {
+                        let mut cursor = std::io::Cursor::new(apk_bytes.as_slice());
+                        let extra_flags = format!("-g --user {uid}");
+                        let stream_ok = self
+                            .smart_install_apk_stream(serial, &mut cursor, apk_len, &extra_flags)
+                            .await
+                            .is_ok();
+                        if !stream_ok {
+                            if let Some(apk_str) = apk_path.to_str() {
+                                let uid_str = uid.to_string();
+                                let _ = self
+                                    .run_adb(
+                                        Some(serial),
+                                        &["install", "-r", "-t", "-g", "--user", &uid_str, apk_str],
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if need_server_restart {
             // 2) Launch OpenMeldServer in its own detached session (`setsid` with `nohup` fallback)
             //    redirected to `>/dev/null 2>&1` (ZERO Android flash storage writes!),
@@ -1225,9 +1362,9 @@ impl AdbBridge {
         Ok(())
     }
 
-    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.7.0`)
-    /// entirely over native ADB TCP smart-sockets, starts the UID 2000 server if needed, and forwards
-    /// a local TCP port to `localabstract:openmeld`.
+    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.7.1`)
+    /// across User 0 and secondary Work Profiles entirely over native ADB TCP smart-sockets, starts the
+    /// UID 2000 server if needed, and forwards a local TCP port to `localabstract:openmeld`.
     pub async fn bootstrap_device_server(
         &self,
         serial: &str,
@@ -4899,13 +5036,78 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
 
     #[test]
     fn mandatory_volume_safety_and_helper_version_constants() {
-        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.7.0");
+        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.7.1");
         assert_eq!(FILE_CHUNK_SLICE_BYTES, 32 * 1024);
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 3 --set 1"));
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("--stream 0 --set 1"));
         assert_eq!(
             parse_pm_install_session_id("Success: created install session [9182736]\n"),
             Some("9182736".to_string())
+        );
+    }
+
+    #[test]
+    fn work_profile_readiness_probe_and_missing_uid_parser() {
+        // 1) Readiness probe builder with local APK SHA-256 checks User 0 (`--user 0`) + secondary users (`uid > 0`)
+        let probe_with_apk = build_device_readiness_probe_cmd("dex_sha_abc", Some("apk_sha_def"));
+        assert!(probe_with_apk.contains("versionName=0.7.1"));
+        assert!(probe_with_apk.contains("pm path --user 0 org.openmeld.helper"));
+        assert!(
+            probe_with_apk
+                .contains("sed -n 's/.*UserInfo{\\([0-9][0-9]*\\):.*/\\1/p'")
+        );
+        assert!(probe_with_apk.contains("PROFILE_APK_OK=1"));
+        assert!(probe_with_apk.contains("PROFILE_APK_OK=0"));
+        assert!(probe_with_apk.contains(
+            "printf '%s %s %s %s\\n' \"$DEX_OK\" \"$SOCK_OK\" \"$APK_OK\" \"$PROFILE_APK_OK\""
+        ));
+
+        let probe_without_apk = build_device_readiness_probe_cmd("dex_sha_abc", None);
+        assert!(probe_without_apk.contains("APK_OK=1; PROFILE_APK_OK=1"));
+
+        // 2) 4-flag probe output parser (`DEX_OK SOCK_OK APK_OK PROFILE_APK_OK`)
+        assert_eq!(
+            parse_device_readiness_probe("1 1 1 1\n"),
+            (true, true, true, true)
+        );
+        assert_eq!(
+            parse_device_readiness_probe("1 1 1 0\n"),
+            (true, true, true, false)
+        );
+        assert_eq!(
+            parse_device_readiness_probe("1 1 0 0\r\n"),
+            (true, true, false, false)
+        );
+        assert_eq!(
+            parse_device_readiness_probe("warning banner\n1 0 1 0\n"),
+            (true, false, true, false)
+        );
+        assert_eq!(
+            parse_device_readiness_probe(""),
+            (false, false, false, false)
+        );
+        // Legacy 3-flag output must never falsely report `profile_apk_ok = true`
+        assert_eq!(
+            parse_device_readiness_probe("1 1 1\n"),
+            (true, true, true, false)
+        );
+
+        // 3) Provisioning command & `parse_missing_profile_uids`
+        assert!(WORK_PROFILE_HELPER_PROVISION_SHELL_CMD
+            .contains("cmd package install-existing --user \"$uid\" org.openmeld.helper"));
+        assert!(WORK_PROFILE_HELPER_PROVISION_SHELL_CMD
+            .contains("pm install-existing --user \"$uid\" org.openmeld.helper"));
+        assert!(WORK_PROFILE_HELPER_PROVISION_SHELL_CMD
+            .contains("printf 'MISSING_UID:%s\\n' \"$uid\""));
+
+        assert!(parse_missing_profile_uids("").is_empty());
+        assert!(parse_missing_profile_uids("Package org.openmeld.helper installed for user: 10\n").is_empty());
+        assert_eq!(parse_missing_profile_uids("MISSING_UID:10\n"), vec![10]);
+        assert_eq!(
+            parse_missing_profile_uids(
+                "  MISSING_UID:999\r\nnoise line\nMISSING_UID:0\nMISSING_UID:10\nMISSING_UID:10\nMISSING_UID:invalid\nwarning MISSING_UID:150 trailing\n"
+            ),
+            vec![10, 150, 999]
         );
     }
 

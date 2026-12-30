@@ -628,6 +628,8 @@ pub enum ControlMessage {
     CloseDisplay {
         #[serde(default)]
         display_id: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        close_mode: Option<String>,
     },
     DisplayOpened {
         #[serde(default)]
@@ -1639,7 +1641,35 @@ mod tests {
             max_fps: 60,
         }
         .is_realtime_priority());
-        assert!(ControlMessage::CloseDisplay { display_id: 3 }.is_realtime_priority());
+        assert!(ControlMessage::CloseDisplay {
+            display_id: 3,
+            close_mode: None,
+        }
+        .is_realtime_priority());
+        assert!(ControlMessage::CloseDisplay {
+            display_id: 3,
+            close_mode: Some("minimize".into()),
+        }
+        .is_realtime_priority());
+
+        for mode in ["remove_task", "minimize", "keep_handoff"] {
+            let raw = format!(
+                r#"{{"type":"close_display","display_id":3,"close_mode":"{mode}"}}"#
+            );
+            let parsed: ControlMessage = serde_json::from_str(&raw).unwrap();
+            let reencoded = serde_json::to_string(&parsed).unwrap();
+            assert!(
+                reencoded.contains(&format!(r#""close_mode":"{mode}""#)),
+                "close_mode must survive ControlMessage roundtrip: {reencoded}"
+            );
+        }
+        let plain_close: ControlMessage =
+            serde_json::from_str(r#"{"type":"close_display","display_id":0}"#).unwrap();
+        let plain_reencoded = serde_json::to_string(&plain_close).unwrap();
+        assert_eq!(
+            plain_reencoded,
+            r#"{"type":"close_display","display_id":0}"#
+        );
         assert!(ControlMessage::LaunchApp {
             package_name: "com.android.calendar".into(),
             in_meld_window: false,

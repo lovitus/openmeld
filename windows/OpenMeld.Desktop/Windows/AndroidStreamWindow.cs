@@ -34,6 +34,12 @@ namespace OpenMeld.Desktop.Windows;
 ///   stage mask (corner_radius_px from DeviceHello), toggleable 310 DIP left McpConsolePanel ("Android Use"),
 ///   two-column ClipboardPopoverWindow, Multi-Window Peel button, and OLED physical Screen-Off.
 /// </summary>
+public enum FusionCloseDisposition
+{
+    RemoveTaskDefault,
+    MinimizeKeepState
+}
+
 public sealed class AndroidStreamWindow : Window
 {
     private const double FusionHeaderHeightDip = 36.0;
@@ -79,6 +85,7 @@ public sealed class AndroidStreamWindow : Window
     private int _lockedFusionSessionDpi;
     private bool _darkModeSyncEnabled = true;
     private bool _appConfirmedOnVirtualDisplay;
+    private FusionCloseDisposition _fusionCloseDisposition = FusionCloseDisposition.RemoveTaskDefault;
     private readonly FusionLaunchRecovery _launchRecovery = new();
     private MirrorViewport? _pendingResizeTarget;
     private (MirrorViewport Viewport, bool PinsDensity)? _lastSentFusionViewport;
@@ -365,7 +372,7 @@ public sealed class AndroidStreamWindow : Window
                 Width = 28,
                 Padding = new Thickness(0),
                 Content = FluentTheme.Icon(FluentIconKind.MoreHorizontal, 14.0, FluentTheme.TextPrimaryBrush),
-                ToolTip = "更多窗口控制（缩放、兼容分辨率、切换应用、导航快捷键、游戏键位映射、剪贴板、截图、录屏、音频、置顶、全屏）",
+                ToolTip = "更多窗口控制（缩放、兼容分辨率、切换应用、导航快捷键、游戏键位映射、剪贴板、截图、录屏、音频、置顶、全屏、关闭窗口并最小化程序）",
                 Focusable = false,
                 Margin = new Thickness(0, 0, 4, 0)
             };
@@ -408,7 +415,9 @@ public sealed class AndroidStreamWindow : Window
             Width = 36,
             Height = _headerBar.Height,
             Content = FluentTheme.Icon(FluentIconKind.Close, 11.5, FluentTheme.TextSecondaryBrush),
-            ToolTip = "关闭",
+            ToolTip = _isMeldVirtualApp
+                ? "关闭并退出应用（可在 ⋯ 菜单选择「关闭窗口并最小化程序」）"
+                : "关闭",
             Focusable = false
         };
         WindowChrome.SetIsHitTestVisibleInChrome(closeBtn, true);
@@ -965,6 +974,38 @@ public sealed class AndroidStreamWindow : Window
             : (FluentIconKind.Lock, false, "立即锁定手机物理主屏幕（不影响融合应用窗口继续使用）");
     }
 
+    public static string? ResolveCloseDisplayMode(
+        bool isMeldVirtualApp,
+        int displayId,
+        bool handedOffToPhysicalDisplay,
+        FusionCloseDisposition disposition)
+    {
+        if (!isMeldVirtualApp || displayId <= 0)
+        {
+            return null;
+        }
+        if (handedOffToPhysicalDisplay)
+        {
+            return "keep_handoff";
+        }
+        if (disposition == FusionCloseDisposition.MinimizeKeepState)
+        {
+            return "minimize";
+        }
+        return "remove_task";
+    }
+
+    private void CloseAndMinimizeFusionApp()
+    {
+        if (!_isMeldVirtualApp)
+        {
+            Close();
+            return;
+        }
+        _fusionCloseDisposition = FusionCloseDisposition.MinimizeKeepState;
+        Close();
+    }
+
     private void RefreshRailActiveStates()
     {
         if (_railPinBtn != null)
@@ -1193,6 +1234,7 @@ public sealed class AndroidStreamWindow : Window
     private void OpenOrRebindFusionVirtualDisplay(string targetPkg, bool showLaunchingVeil)
     {
         if (string.IsNullOrEmpty(targetPkg)) return;
+        bool wasHandedOffToPhysicalDisplay = _handedOffToPhysicalDisplay;
         _appConfirmedOnVirtualDisplay = false;
         _handedOffToPhysicalDisplay = false;
         _lastHostReportedSecure = false;
@@ -1203,9 +1245,10 @@ public sealed class AndroidStreamWindow : Window
         {
             int oldId = _displayId;
             _displayId = -1;
+            string oldCloseMode = wasHandedOffToPhysicalDisplay ? "keep_handoff" : "remove_task";
             MeldClientController.Instance.DisplayClaims.Release(_serial, oldId, this);
             MeldClientController.Instance.UnregisterVideoSink(_serial, oldId);
-            MeldClientController.Instance.SendControl(_serial, new { type = "close_display", display_id = oldId });
+            MeldClientController.Instance.SendControl(_serial, new { type = "close_display", display_id = oldId, close_mode = oldCloseMode });
         }
 
         _stageOverlay?.HideRelaunchVeil();
@@ -1541,7 +1584,26 @@ public sealed class AndroidStreamWindow : Window
         mFull.Click += (_, _) => ToggleFullScreen();
         menu.Items.Add(mFull);
 
-        menu.Closed += (_, _) => _streamHost.FocusNativeSurface();
+        if (_isMeldVirtualApp)
+        {
+            menu.Items.Add(new Separator());
+            var mCloseMinimize = new MenuItem
+            {
+                Header = "关闭窗口并最小化程序（保留后台现场）",
+                IsEnabled = _displayId > 0 && !_handedOffToPhysicalDisplay,
+                ToolTip = "关闭电脑端融合窗口但保留应用运行现场，不显示在手机主屏；下次在手机或电脑打开时直接恢复"
+            };
+            mCloseMinimize.Click += (_, _) => CloseAndMinimizeFusionApp();
+            menu.Items.Add(mCloseMinimize);
+        }
+
+        menu.Closed += (_, _) =>
+        {
+            if (IsLoaded && IsVisible)
+            {
+                _streamHost.FocusNativeSurface();
+            }
+        };
         menu.PlacementTarget = anchor;
         menu.Placement = PlacementMode.Bottom;
         menu.IsOpen = true;
@@ -3621,9 +3683,21 @@ public sealed class AndroidStreamWindow : Window
 
         if (_displayId >= 0)
         {
+            string? closeMode = ResolveCloseDisplayMode(
+                _isMeldVirtualApp,
+                _displayId,
+                _handedOffToPhysicalDisplay,
+                _fusionCloseDisposition);
             MeldClientController.Instance.DisplayClaims.Release(_serial, _displayId, this);
             MeldClientController.Instance.UnregisterVideoSink(_serial, _displayId);
-            MeldClientController.Instance.SendControl(_serial, new { type = "close_display", display_id = _displayId });
+            if (closeMode != null)
+            {
+                MeldClientController.Instance.SendControl(_serial, new { type = "close_display", display_id = _displayId, close_mode = closeMode });
+            }
+            else
+            {
+                MeldClientController.Instance.SendControl(_serial, new { type = "close_display", display_id = _displayId });
+            }
         }
         base.OnClosed(e);
     }

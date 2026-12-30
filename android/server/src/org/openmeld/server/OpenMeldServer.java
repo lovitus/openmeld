@@ -57,7 +57,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * - `asyncQueryExecutor` -> parallel background pool for `list_apps_request`, `fs_*`, `storage_analyze_request`, `mcp_observe_request`.
  */
 public final class OpenMeldServer {
-    public static final String SERVER_VERSION = "0.7.0";
+    public static final String SERVER_VERSION = "0.7.1";
     private static final String MELD_IME_ID = ImeWatchdogMain.MELD_IME_ID;
     private static final int SOCKET_RECV_BUF_BYTES = 256 * 1024;
     private static final int SOCKET_SEND_BUF_BYTES = 512 * 1024;
@@ -330,6 +330,10 @@ public final class OpenMeldServer {
             } catch (Throwable ignored) {
             }
             ensureHelperBridgeStartedBestEffort();
+            try {
+                ShellAttributionContext.ensureHelperProvisionedAcrossProfiles(systemContext);
+            } catch (Throwable ignored) {
+            }
             try {
                 notificationEngine.start();
             } catch (Throwable ignored) {
@@ -783,6 +787,12 @@ public final class OpenMeldServer {
             activateCollaborativeImeIfAvailable();
         }
         ensureHelperBridgeStartedBestEffort();
+        asyncQueryExecutor.execute(() -> {
+            try {
+                ShellAttributionContext.ensureHelperProvisionedAcrossProfiles(systemContext);
+            } catch (Throwable ignored) {
+            }
+        });
         setLeasedHelperActivitiesEnabled(true);
         try {
             writer.sendJson(buildDeviceHello());
@@ -1157,9 +1167,11 @@ public final class OpenMeldServer {
                         msg.optBoolean("pins_density", false),
                         writer);
                 break;
-            case "close_display":
-                displayManager.closeDisplay(msg.getInt("display_id"), writer, true);
+            case "close_display": {
+                String closeMode = msg.optString("close_mode", "");
+                displayManager.closeDisplay(msg.getInt("display_id"), closeMode, writer, true);
                 break;
+            }
             case "lock_main_display":
                 displayManager.lockMainDisplay(inputAndCall);
                 break;
@@ -1652,9 +1664,7 @@ public final class OpenMeldServer {
                 return;
             }
             try {
-                String checkPkg = WireProtocol.execShellCapture(
-                        "pm path --user " + profileUserId + " " + ShellAttributionContext.HELPER_PACKAGE);
-                if (!checkPkg.contains("package:")) {
+                if (!ShellAttributionContext.ensureHelperInstalledAndGrantedForUser(systemContext, profileUserId)) {
                     return;
                 }
                 String cur = WireProtocol.execShellCapture(
@@ -1663,9 +1673,12 @@ public final class OpenMeldServer {
                     savedProfileUserImes.putIfAbsent(profileUserId, cur);
                 }
                 enabledProfileImeUsers.add(profileUserId);
-                // Enable MELD_IME_ID for the profile user without touching User 0's lease file or savedUserIme
+                // Enable MELD_IME_ID for the profile user without touching User 0's lease file or savedUserIme,
+                // and kick MeldBridgeService for the profile user best-effort
                 WireProtocol.execShellCapture(
-                        "ime enable --user " + profileUserId + " " + MELD_IME_ID + " >/dev/null 2>&1 || true");
+                        "ime enable --user " + profileUserId + " " + MELD_IME_ID + " >/dev/null 2>&1 || true; "
+                                + "am startservice --user " + profileUserId + " -n "
+                                + ShellAttributionContext.HELPER_PACKAGE + "/.MeldBridgeService >/dev/null 2>&1 || true");
             } catch (Throwable ignored) {
             }
         });
