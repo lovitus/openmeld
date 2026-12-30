@@ -161,25 +161,15 @@ public final class OpenMeldServer {
         }
     }
 
-    private final Runnable delayedTelemetryCheck180 = () -> {
+    private void runDelayedTelemetryAndKeyguardCheck() {
         displayManager.emitKeyguardStateIfChanged(false);
         emitDeviceTelemetryIfChanged(false);
-    };
+    }
 
-    private final Runnable delayedTelemetryCheck550 = () -> {
-        displayManager.emitKeyguardStateIfChanged(false);
-        emitDeviceTelemetryIfChanged(false);
-    };
-
-    private final Runnable delayedUnlockCheck220 = () -> {
-        displayManager.emitKeyguardStateIfChanged(false);
-        emitDeviceTelemetryIfChanged(false);
-    };
-
-    private final Runnable delayedUnlockCheck650 = () -> {
-        displayManager.emitKeyguardStateIfChanged(false);
-        emitDeviceTelemetryIfChanged(false);
-    };
+    private final Runnable delayedTelemetryCheck180 = () -> runDelayedTelemetryAndKeyguardCheck();
+    private final Runnable delayedTelemetryCheck550 = () -> runDelayedTelemetryAndKeyguardCheck();
+    private final Runnable delayedUnlockCheck220 = () -> runDelayedTelemetryAndKeyguardCheck();
+    private final Runnable delayedUnlockCheck650 = () -> runDelayedTelemetryAndKeyguardCheck();
 
     private static ExecutorService newSingleDaemonExecutor(final String name, final int priority) {
         return Executors.newSingleThreadExecutor(r -> {
