@@ -482,6 +482,36 @@ fn bundled_adb_candidates(base_dir: &Path, adb_name: &str) -> [PathBuf; 4] {
     ]
 }
 
+fn macos_app_bundle_parent_adb_candidates(exe_parent: &Path, adb_name: &str) -> [PathBuf; 3] {
+    [
+        exe_parent
+            .join("Resources")
+            .join("Payload")
+            .join("platform-tools")
+            .join(adb_name),
+        exe_parent
+            .join("Resources")
+            .join("platform-tools")
+            .join(adb_name),
+        exe_parent
+            .join("Helpers")
+            .join("platform-tools")
+            .join(adb_name),
+    ]
+}
+
+#[cfg(any(unix, test))]
+fn unix_system_adb_fallbacks() -> [&'static Path; 5] {
+    [
+        Path::new("/opt/homebrew/bin/adb"),
+        Path::new("/usr/local/bin/adb"),
+        Path::new("/opt/homebrew/share/android-commandlinetools/platform-tools/adb"),
+        Path::new("/usr/local/share/android-commandlinetools/platform-tools/adb"),
+        Path::new("/opt/local/bin/adb"),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_adb_path_from_env(
     explicit_path: Option<PathBuf>,
     exe_dir: Option<&Path>,
@@ -489,6 +519,8 @@ fn resolve_adb_path_from_env(
     android_home: Option<&std::ffi::OsStr>,
     android_sdk_root: Option<&std::ffi::OsStr>,
     local_app_data: Option<&std::ffi::OsStr>,
+    home_dir: Option<&std::ffi::OsStr>,
+    system_fallbacks: &[&Path],
     adb_name: &str,
 ) -> PathBuf {
     if let Some(p) = explicit_path {
@@ -500,12 +532,30 @@ fn resolve_adb_path_from_env(
                 return candidate;
             }
         }
+        for candidate in macos_app_bundle_parent_adb_candidates(&p, adb_name) {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        let contents_dir = p.join("Contents");
+        for candidate in macos_app_bundle_parent_adb_candidates(&contents_dir, adb_name) {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
     }
 
     if let Some(dir) = exe_dir {
         for candidate in bundled_adb_candidates(dir, adb_name) {
             if candidate.is_file() {
                 return candidate;
+            }
+        }
+        if let Some(exe_parent) = dir.parent() {
+            for candidate in macos_app_bundle_parent_adb_candidates(exe_parent, adb_name) {
+                if candidate.is_file() {
+                    return candidate;
+                }
             }
         }
     }
@@ -540,6 +590,36 @@ fn resolve_adb_path_from_env(
         }
     }
 
+    if let Some(home) = home_dir {
+        if !home.is_empty() {
+            let home_path = PathBuf::from(home);
+            let home_sdk_candidates = [
+                home_path
+                    .join("Library")
+                    .join("Android")
+                    .join("sdk")
+                    .join("platform-tools")
+                    .join(adb_name),
+                home_path
+                    .join("Android")
+                    .join("Sdk")
+                    .join("platform-tools")
+                    .join(adb_name),
+            ];
+            for candidate in home_sdk_candidates {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+
+    for fallback in system_fallbacks {
+        if fallback.is_file() {
+            return (*fallback).to_path_buf();
+        }
+    }
+
     PathBuf::from(adb_name)
 }
 
@@ -569,6 +649,13 @@ impl AdbBridge {
         let local_app_data = std::env::var_os("LOCALAPPDATA");
         #[cfg(not(windows))]
         let local_app_data: Option<std::ffi::OsString> = None;
+        let home_dir = std::env::var_os("HOME");
+        #[cfg(unix)]
+        let unix_fallbacks = unix_system_adb_fallbacks();
+        #[cfg(unix)]
+        let system_fallbacks: &[&Path] = &unix_fallbacks;
+        #[cfg(not(unix))]
+        let system_fallbacks: &[&Path] = &[];
 
         Self::with_path(resolve_adb_path_from_env(
             explicit_path,
@@ -577,6 +664,8 @@ impl AdbBridge {
             android_home.as_deref(),
             android_sdk_root.as_deref(),
             local_app_data.as_deref(),
+            home_dir.as_deref(),
+            system_fallbacks,
             adb_name,
         ))
     }
@@ -5694,6 +5783,8 @@ R9TX405TZDP            device product:gta9pwifi model:SM_X210 device:gta9pwifi t
             Some(sdk_dir.as_os_str()),
             Some(sdk_dir.as_os_str()),
             Some(local_appdata.as_os_str()),
+            None,
+            &[],
             "adb.exe",
         );
         assert_eq!(resolved_from_exe, bundled_win_adb);
@@ -5707,6 +5798,8 @@ R9TX405TZDP            device product:gta9pwifi model:SM_X210 device:gta9pwifi t
             Some(sdk_dir.as_os_str()),
             None,
             Some(local_appdata.as_os_str()),
+            None,
+            &[],
             "adb.exe",
         );
         assert_eq!(resolved_from_cwd, bundled_win_adb);
@@ -5718,6 +5811,8 @@ R9TX405TZDP            device product:gta9pwifi model:SM_X210 device:gta9pwifi t
             None,
             Some(sdk_dir.as_os_str()),
             Some(local_appdata.as_os_str()),
+            None,
+            &[],
             "adb.exe",
         );
         assert_eq!(resolved_from_sdk, sdk_adb);
@@ -5729,6 +5824,8 @@ R9TX405TZDP            device product:gta9pwifi model:SM_X210 device:gta9pwifi t
             None,
             None,
             Some(local_appdata.as_os_str()),
+            None,
+            &[],
             "adb.exe",
         );
         assert_eq!(resolved_from_local, local_adb);
@@ -5740,9 +5837,294 @@ R9TX405TZDP            device product:gta9pwifi model:SM_X210 device:gta9pwifi t
             None,
             None,
             None,
+            None,
+            &[],
             "adb.exe",
         );
         assert_eq!(resolved_fallback, PathBuf::from("adb.exe"));
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn adb_bridge_discover_supports_macos_app_bundle_resources_and_home_sdk_fallback() {
+        let default_fallbacks = unix_system_adb_fallbacks();
+        assert_eq!(default_fallbacks[0], Path::new("/opt/homebrew/bin/adb"));
+        assert_eq!(default_fallbacks[1], Path::new("/usr/local/bin/adb"));
+        assert_eq!(
+            default_fallbacks[2],
+            Path::new("/opt/homebrew/share/android-commandlinetools/platform-tools/adb")
+        );
+        assert_eq!(
+            default_fallbacks[3],
+            Path::new("/usr/local/share/android-commandlinetools/platform-tools/adb")
+        );
+        assert_eq!(default_fallbacks[4], Path::new("/opt/local/bin/adb"));
+
+        let unique = format!(
+            "openmeld_macos_adb_discover_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        );
+        let temp_root = std::env::temp_dir().join(unique);
+        let app_root = temp_root.join("OpenMeld.app");
+        let contents_dir = app_root.join("Contents");
+        let macos_exe_dir = contents_dir.join("MacOS");
+        let bundle_res_payload_pt = contents_dir
+            .join("Resources")
+            .join("Payload")
+            .join("platform-tools");
+        let bundle_res_direct_pt = contents_dir.join("Resources").join("platform-tools");
+        let bundle_helpers_pt = contents_dir.join("Helpers").join("platform-tools");
+
+        let android_home_dir = temp_root.join("env_android_home");
+        let android_home_pt = android_home_dir.join("platform-tools");
+
+        let fake_home = temp_root.join("Users").join("openmeld");
+        let macos_home_sdk_pt = fake_home
+            .join("Library")
+            .join("Android")
+            .join("sdk")
+            .join("platform-tools");
+        let linux_home_sdk_pt = fake_home
+            .join("Android")
+            .join("Sdk")
+            .join("platform-tools");
+
+        let fake_homebrew_bin = temp_root.join("opt").join("homebrew").join("bin");
+        let fake_usr_local_bin = temp_root.join("usr").join("local").join("bin");
+        let fake_cmdtools_pt = temp_root
+            .join("opt")
+            .join("homebrew")
+            .join("share")
+            .join("android-commandlinetools")
+            .join("platform-tools");
+
+        let unbundled_exe_dir = temp_root.join("unbundled").join("bin");
+
+        for dir in [
+            &macos_exe_dir,
+            &bundle_res_payload_pt,
+            &bundle_res_direct_pt,
+            &bundle_helpers_pt,
+            &android_home_pt,
+            &macos_home_sdk_pt,
+            &linux_home_sdk_pt,
+            &fake_homebrew_bin,
+            &fake_usr_local_bin,
+            &fake_cmdtools_pt,
+            &unbundled_exe_dir,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let bundle_res_payload_adb = bundle_res_payload_pt.join("adb");
+        let bundle_res_direct_adb = bundle_res_direct_pt.join("adb");
+        let bundle_helpers_adb = bundle_helpers_pt.join("adb");
+        let android_home_adb = android_home_pt.join("adb");
+        let macos_home_sdk_adb = macos_home_sdk_pt.join("adb");
+        let linux_home_sdk_adb = linux_home_sdk_pt.join("adb");
+        let fake_homebrew_adb = fake_homebrew_bin.join("adb");
+        let fake_usr_local_adb = fake_usr_local_bin.join("adb");
+        let fake_cmdtools_adb = fake_cmdtools_pt.join("adb");
+
+        for file in [
+            &bundle_res_payload_adb,
+            &bundle_res_direct_adb,
+            &bundle_helpers_adb,
+            &android_home_adb,
+            &macos_home_sdk_adb,
+            &linux_home_sdk_adb,
+            &fake_homebrew_adb,
+            &fake_usr_local_adb,
+            &fake_cmdtools_adb,
+        ] {
+            std::fs::write(file, b"stub").unwrap();
+        }
+
+        let fallbacks = [
+            fake_homebrew_adb.as_path(),
+            fake_usr_local_adb.as_path(),
+            fake_cmdtools_adb.as_path(),
+        ];
+
+        // 1) OpenMeld.app/Contents/MacOS resolves Contents/Resources/Payload/platform-tools/adb
+        //    ahead of Resources/platform-tools, Helpers/platform-tools, $ANDROID_HOME,
+        //    $HOME/Library/Android/sdk, and Homebrew fallbacks.
+        let resolved_bundle_payload = resolve_adb_path_from_env(
+            None,
+            Some(&macos_exe_dir),
+            Some(&unbundled_exe_dir),
+            Some(android_home_dir.as_os_str()),
+            None,
+            None,
+            Some(fake_home.as_os_str()),
+            &fallbacks,
+            "adb",
+        );
+        assert_eq!(resolved_bundle_payload, bundle_res_payload_adb);
+
+        // Explicit OpenMeld.app directory also resolves Contents/Resources/Payload/platform-tools/adb.
+        let resolved_explicit_app = resolve_adb_path_from_env(
+            Some(app_root.clone()),
+            Some(&unbundled_exe_dir),
+            Some(&unbundled_exe_dir),
+            Some(android_home_dir.as_os_str()),
+            None,
+            None,
+            Some(fake_home.as_os_str()),
+            &fallbacks,
+            "adb",
+        );
+        assert_eq!(resolved_explicit_app, bundle_res_payload_adb);
+
+        // 2) Secondary .app bundle locations: Contents/Resources/platform-tools/adb then Contents/Helpers/platform-tools/adb.
+        std::fs::remove_file(&bundle_res_payload_adb).unwrap();
+        let resolved_bundle_res = resolve_adb_path_from_env(
+            None,
+            Some(&macos_exe_dir),
+            Some(&unbundled_exe_dir),
+            Some(android_home_dir.as_os_str()),
+            None,
+            None,
+            Some(fake_home.as_os_str()),
+            &fallbacks,
+            "adb",
+        );
+        assert_eq!(resolved_bundle_res, bundle_res_direct_adb);
+
+        std::fs::remove_file(&bundle_res_direct_adb).unwrap();
+        let resolved_bundle_helpers = resolve_adb_path_from_env(
+            None,
+            Some(&macos_exe_dir),
+            Some(&unbundled_exe_dir),
+            Some(android_home_dir.as_os_str()),
+            None,
+            None,
+            Some(fake_home.as_os_str()),
+            &fallbacks,
+            "adb",
+        );
+        assert_eq!(resolved_bundle_helpers, bundle_helpers_adb);
+
+        // Direct exe_dir/Payload/platform-tools/adb still outranks <exe_parent>/Helpers/platform-tools/adb.
+        let direct_exe_payload_pt = macos_exe_dir.join("Payload").join("platform-tools");
+        std::fs::create_dir_all(&direct_exe_payload_pt).unwrap();
+        let direct_exe_payload_adb = direct_exe_payload_pt.join("adb");
+        std::fs::write(&direct_exe_payload_adb, b"stub").unwrap();
+        let resolved_direct_exe = resolve_adb_path_from_env(
+            None,
+            Some(&macos_exe_dir),
+            Some(&unbundled_exe_dir),
+            Some(android_home_dir.as_os_str()),
+            None,
+            None,
+            Some(fake_home.as_os_str()),
+            &fallbacks,
+            "adb",
+        );
+        assert_eq!(resolved_direct_exe, direct_exe_payload_adb);
+
+        // 3) Unbundled: $ANDROID_HOME outranks $HOME/Library/Android/sdk and Homebrew.
+        let resolved_unbundled_env_sdk = resolve_adb_path_from_env(
+            None,
+            Some(&unbundled_exe_dir),
+            Some(&unbundled_exe_dir),
+            Some(android_home_dir.as_os_str()),
+            None,
+            None,
+            Some(fake_home.as_os_str()),
+            &fallbacks,
+            "adb",
+        );
+        assert_eq!(resolved_unbundled_env_sdk, android_home_adb);
+
+        // 4) Unbundled GUI Finder/Dock launch (no ANDROID_HOME/ANDROID_SDK_ROOT):
+        //    $HOME/Library/Android/sdk/platform-tools/adb resolves first, then $HOME/Android/Sdk/platform-tools/adb.
+        let resolved_macos_home_sdk = resolve_adb_path_from_env(
+            None,
+            Some(&unbundled_exe_dir),
+            Some(&unbundled_exe_dir),
+            None,
+            None,
+            None,
+            Some(fake_home.as_os_str()),
+            &fallbacks,
+            "adb",
+        );
+        assert_eq!(resolved_macos_home_sdk, macos_home_sdk_adb);
+
+        std::fs::remove_file(&macos_home_sdk_adb).unwrap();
+        let resolved_linux_home_sdk = resolve_adb_path_from_env(
+            None,
+            Some(&unbundled_exe_dir),
+            Some(&unbundled_exe_dir),
+            None,
+            None,
+            None,
+            Some(fake_home.as_os_str()),
+            &fallbacks,
+            "adb",
+        );
+        assert_eq!(resolved_linux_home_sdk, linux_home_sdk_adb);
+
+        // 5) Unbundled without SDK in $HOME: Homebrew /opt/homebrew/bin/adb -> /usr/local/bin/adb
+        //    -> /opt/homebrew/share/android-commandlinetools/platform-tools/adb -> bare "adb".
+        std::fs::remove_file(&linux_home_sdk_adb).unwrap();
+        let resolved_homebrew = resolve_adb_path_from_env(
+            None,
+            Some(&unbundled_exe_dir),
+            Some(&unbundled_exe_dir),
+            None,
+            None,
+            None,
+            Some(fake_home.as_os_str()),
+            &fallbacks,
+            "adb",
+        );
+        assert_eq!(resolved_homebrew, fake_homebrew_adb);
+
+        std::fs::remove_file(&fake_homebrew_adb).unwrap();
+        let resolved_usr_local = resolve_adb_path_from_env(
+            None,
+            Some(&unbundled_exe_dir),
+            Some(&unbundled_exe_dir),
+            None,
+            None,
+            None,
+            Some(fake_home.as_os_str()),
+            &fallbacks,
+            "adb",
+        );
+        assert_eq!(resolved_usr_local, fake_usr_local_adb);
+
+        std::fs::remove_file(&fake_usr_local_adb).unwrap();
+        let resolved_cmdtools = resolve_adb_path_from_env(
+            None,
+            Some(&unbundled_exe_dir),
+            Some(&unbundled_exe_dir),
+            None,
+            None,
+            None,
+            Some(fake_home.as_os_str()),
+            &fallbacks,
+            "adb",
+        );
+        assert_eq!(resolved_cmdtools, fake_cmdtools_adb);
+
+        std::fs::remove_file(&fake_cmdtools_adb).unwrap();
+        let resolved_bare = resolve_adb_path_from_env(
+            None,
+            Some(&unbundled_exe_dir),
+            Some(&unbundled_exe_dir),
+            None,
+            None,
+            None,
+            Some(fake_home.as_os_str()),
+            &fallbacks,
+            "adb",
+        );
+        assert_eq!(resolved_bare, PathBuf::from("adb"));
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }
