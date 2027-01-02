@@ -1,4 +1,4 @@
-# macOS Module 3: Phone Calls, CoreMediaIO Webcam, Work-Profile Notifications, Spotlight & Widgets (`v0.7.3`)
+# macOS Module 3: Phone Calls, CoreMediaIO Webcam, Work-Profile Notifications, Spotlight & Widgets (`v0.7.4`)
 
 Reference Windows counterparts:
 - [`windows/OpenMeld.Desktop/Windows/CallOverlayWindow.cs`](../../windows/OpenMeld.Desktop/Windows/CallOverlayWindow.cs), [`Windows/IncomingCallBannerWindow.cs`](../../windows/OpenMeld.Desktop/Windows/IncomingCallBannerWindow.cs), [`Services/DirectPhoneCallService.cs`](../../windows/OpenMeld.Desktop/Services/DirectPhoneCallService.cs) & [`OpenMeld.Native.Shell/src/wasapi_audio.cpp`](../../windows/OpenMeld.Native.Shell/src/wasapi_audio.cpp)
@@ -58,7 +58,7 @@ Reference Windows counterparts:
 
 ---
 
-## 4. Work-Profile-Aware Spotlight / Raycast App Launchers & Desktop Widgets (`v0.6.0`–`v0.7.3`)
+## 4. Work-Profile-Aware Spotlight / Raycast App Launchers & Desktop Widgets (`v0.6.0`–`v0.7.4`)
 
 1. **On-Demand / Dirty-Checked Spotlight Launchers (`openmeld://launch`)**:
    - Register custom URL scheme `openmeld://launch/<serial>/<package_name>?user=<user_id>` (matching `WorkProfileAppIdentity` in `ContinuityHelpers.cs`, e.g. `CoolApk (壶中界).app` for `user_id = 10` vs `CoolApk.app` for `user_id = 0` so personal and work instances never overwrite each other!).

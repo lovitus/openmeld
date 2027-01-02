@@ -789,6 +789,76 @@ public sealed class MeldClientController : IDisposable
             : $"设备连接失败 ({serial})：{err}";
     }
 
+    private void SyncAdbSnapshotAndHistory(JsonArray arr)
+    {
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var onlineAdbSerials = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyList<DeviceHistoryEntry>? currentHistory = null;
+
+        foreach (var item in arr)
+        {
+            string ser = (item?["serial"]?.GetValue<string>() ?? "").Trim();
+            string state = (item?["state"]?.GetValue<string>() ?? "").Trim();
+            if (string.IsNullOrEmpty(ser)) continue;
+
+            if (string.Equals(state, "device", StringComparison.OrdinalIgnoreCase))
+            {
+                onlineAdbSerials.Add(ser);
+                string? mdl = item?["model"]?.GetValue<string>();
+                string? transport = item?["transport_type"]?.GetValue<string>();
+                if (string.IsNullOrWhiteSpace(transport))
+                {
+                    transport = ser.Contains(':') ? "wifi" : "usb";
+                }
+
+                currentHistory ??= MeldPreferences.Instance.GetDeviceHistory();
+                var existing = currentHistory.FirstOrDefault(h =>
+                    (h.Serial.Contains(':') || ser.Contains(':'))
+                        ? string.Equals(h.Serial, ser, StringComparison.OrdinalIgnoreCase)
+                        : string.Equals(h.Serial, ser, StringComparison.Ordinal));
+
+                if (existing != null)
+                {
+                    string expectedModel = MeldPreferences.ResolvePreferredDeviceModel(ser, mdl, existing.Model);
+                    string expectedTransport = MeldPreferences.ResolvePreferredTransportType(ser, transport, existing.TransportType);
+                    if (string.Equals(existing.Model, expectedModel, StringComparison.Ordinal)
+                        && string.Equals(existing.TransportType, expectedTransport, StringComparison.Ordinal)
+                        && nowMs >= existing.LastSeenUnixMs
+                        && (nowMs - existing.LastSeenUnixMs) < MeldPreferences.DeviceHistoryChurnGuardWindowMs)
+                    {
+                        continue;
+                    }
+                }
+
+                MeldPreferences.Instance.UpsertDeviceHistory(ser, mdl, transport, nowMs);
+                currentHistory = null;
+            }
+        }
+
+        // Mark any ADB-backed (non-P2P) session whose device vanished or went offline/unauthorized in `adb devices` as inactive
+        bool anyMarkedInactive = false;
+        foreach (var kv in _connectedDevices)
+        {
+            var dev = kv.Value;
+            if (dev.IsSessionActive && !dev.IsDirectTcpP2p && !onlineAdbSerials.Contains(dev.Serial))
+            {
+                dev.IsSessionActive = false;
+                if (_telemetryBySerial.TryGetValue(dev.Serial, out var tel) && tel.HasData)
+                {
+                    var cleared = tel with { HasData = false };
+                    _telemetryBySerial[dev.Serial] = cleared;
+                    DeviceTelemetryUpdated?.Invoke(dev.Serial, cleared);
+                }
+                anyMarkedInactive = true;
+            }
+        }
+
+        if (anyMarkedInactive)
+        {
+            ConnectedDevicesChanged?.Invoke();
+        }
+    }
+
     public JsonNode? ListAdbDevices()
     {
         IntPtr eng = Volatile.Read(ref _engine);
@@ -796,7 +866,16 @@ public sealed class MeldClientController : IDisposable
         var parsed = JsonNode.Parse(NativeMethods.ListAdbDevicesJson(eng));
         if (parsed?["data"] is JsonArray arr)
         {
-            try { _lastKnownAdbDevices = JsonNode.Parse(arr.ToJsonString())!.AsArray(); } catch { }
+            try
+            {
+                var cloned = JsonNode.Parse(arr.ToJsonString())!.AsArray();
+                _lastKnownAdbDevices = cloned;
+                if (parsed["ok"]?.GetValue<bool>() == true)
+                {
+                    SyncAdbSnapshotAndHistory(cloned);
+                }
+            }
+            catch { }
         }
         return parsed;
     }
@@ -961,6 +1040,7 @@ public sealed class MeldClientController : IDisposable
             info.TransportType = isWirelessAdb ? "wifi" : "usb";
             info.IsDirectTcpP2p = false;
             info.IsSessionActive = true;
+            MeldPreferences.Instance.UpsertDeviceHistory(serial, info.Model, info.TransportType);
             ConnectedDevicesChanged?.Invoke();
             Log(isWirelessAdb
                 ? $"已通过无线 ADB (WADB) 连接设备: {serial}"
@@ -987,6 +1067,8 @@ public sealed class MeldClientController : IDisposable
             info.TransportType = "wifi";
             info.IsDirectTcpP2p = true;
             info.IsSessionActive = true;
+            string key = IsPlausibleDeviceSerial(label) ? label : hostPort;
+            MeldPreferences.Instance.UpsertDeviceHistory(key, label, "tcp");
             ConnectedDevicesChanged?.Invoke();
             Log($"已通过无线/P2P 加密直连: {label} ({hostPort})");
             _ = MountDeviceInExplorerAsync(label, MeldPreferences.Instance.GetDeviceDisplayName(label, info.Model));
@@ -2024,6 +2106,7 @@ public sealed class MeldClientController : IDisposable
                 {
                     var cloned = JsonNode.Parse(trackedArr.ToJsonString())!.AsArray();
                     _lastKnownAdbDevices = cloned;
+                    SyncAdbSnapshotAndHistory(cloned);
                     AdbDevicesSnapshotChanged?.Invoke(cloned);
                 }
                 return;
@@ -2035,10 +2118,11 @@ public sealed class MeldClientController : IDisposable
                 int phoneDpi = node["phone_density_dpi"]?.GetValue<int>() ?? 0;
                 if (phoneDpi <= 0) phoneDpi = physDpi > 0 ? physDpi : 420;
 
+                string model = node["model"]?.GetValue<string>() ?? serial;
                 var info = _connectedDevices.GetOrAdd(serial, s => new ConnectedDeviceInfo { Serial = s });
                 info.IsSessionActive = true;
                 info.Manufacturer = node["manufacturer"]?.GetValue<string>() ?? "";
-                info.Model = node["model"]?.GetValue<string>() ?? serial;
+                info.Model = model;
                 info.AndroidRelease = node["android_release"]?.GetValue<string>() ?? "";
                 info.SdkInt = node["sdk_int"]?.GetValue<int>() ?? 34;
                 info.RomFlavor = node["rom_flavor"]?.GetValue<string>() ?? "";
@@ -2051,6 +2135,7 @@ public sealed class MeldClientController : IDisposable
                 info.SupportsTelephony = node["supports_telephony"]?.GetValue<bool>() ?? true;
                 info.SupportsPstnCallAudio = node["supports_pstn_call_audio"]?.GetValue<bool>() ?? true;
 
+                MeldPreferences.Instance.UpsertDeviceHistory(serial, model, serial.Contains(':') ? "wifi" : "usb");
                 ProcessTelemetryControlNode(serial, node);
                 ConnectedDevicesChanged?.Invoke();
                 SendControl(serial, new { type = "set_audio_headphone_exception", enabled = MeldPreferences.Instance.AudioHeadphoneYield });

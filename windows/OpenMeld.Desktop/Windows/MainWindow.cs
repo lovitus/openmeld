@@ -124,6 +124,7 @@ public sealed class MainWindow : Window
     };
 
     private bool _isFlyoutMode;
+    private bool _isHistoryMenuOpen;
     private long _flyoutHiddenTick;
     private int _activeTabIndex;
     private bool _autoConnectedOnce;
@@ -142,11 +143,12 @@ public sealed class MainWindow : Window
     // Header & Navigation
     private readonly Border _outerFrame;
     private readonly Button _flyoutModeBtn;
+    private Button? _historyDevicesTopBtn;
     private Button? _scanDevicesTopBtn;
     private readonly ComboBox _deviceCombo = new()
     {
         Height = 32,
-        Padding = new Thickness(9, 4, 26, 4),
+        Padding = new Thickness(8, 4, 24, 4),
         VerticalContentAlignment = VerticalAlignment.Center
     };
     private readonly TextBlock _statusDotText = new() { Text = "● 未连接", FontSize = 11, Foreground = TextSecondary, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
@@ -221,7 +223,7 @@ public sealed class MainWindow : Window
         "正在连接并完成 ADB 握手（首次连接请留意手机屏幕弹出的「允许调试」授权框）...";
     private readonly StackPanel _deviceCardsPanel = new();
     private readonly Dictionary<string, (bool IsProgress, string Message)> _deviceCardStatusBySerial = new(StringComparer.Ordinal);
-    private TextBox? _wadbHostBox;
+    private TextBox? _wadbEndpointInputBox;
     private Button? _wadbConnectBtn;
     private TextBlock? _wadbStatusText;
     private bool _wadbConnectInFlight;
@@ -424,18 +426,19 @@ public sealed class MainWindow : Window
         Grid.SetRow(tabBarBorder, 1);
         mainLayout.Children.Add(tabBarBorder);
 
-        // Row 2: DeviceSwitcher + Scan + Connect + Context-Sensitive Right Accessory
+        // Row 2: DeviceSwitcher + History + Scan + Connect + Context-Sensitive Right Accessory
         var switcherBorder = new Border
         {
             Background = BgSurface,
             BorderBrush = BorderSubtle,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(9),
-            Padding = new Thickness(7, 5, 7, 5),
+            Padding = new Thickness(6, 5, 6, 5),
             Margin = new Thickness(12, 0, 12, 6)
         };
         var switcherGrid = new Grid();
         switcherGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        switcherGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         switcherGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         switcherGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         switcherGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -448,17 +451,30 @@ public sealed class MainWindow : Window
         Grid.SetColumn(_deviceCombo, 0);
         switcherGrid.Children.Add(_deviceCombo);
 
+        _historyDevicesTopBtn = new Button
+        {
+            Style = FluentTheme.TryGetStyle("FluentCapsuleButton"),
+            Height = 30,
+            Padding = new Thickness(6, 3, 7, 3),
+            Margin = new Thickness(4, 0, 0, 0),
+            Content = FluentTheme.IconLabel(FluentIconKind.History, "历史设备", 11.5, TextPrimary, 3.0, 11.2),
+            ToolTip = "历史连接设备（设备不在列表或无线离线时，可一键重连）"
+        };
+        _historyDevicesTopBtn.Click += (_, _) => OpenDeviceHistoryFlyout(_historyDevicesTopBtn);
+        Grid.SetColumn(_historyDevicesTopBtn, 1);
+        switcherGrid.Children.Add(_historyDevicesTopBtn);
+
         _scanDevicesTopBtn = new Button
         {
             Style = FluentTheme.TryGetStyle("FluentCapsuleButton"),
             Height = 30,
-            Padding = new Thickness(7, 3, 8, 3),
-            Margin = new Thickness(5, 0, 0, 0),
-            Content = FluentTheme.IconLabel(FluentIconKind.Refresh, "扫描", 12.0, TextPrimary, 3.5, 11.5),
+            Padding = new Thickness(6, 3, 7, 3),
+            Margin = new Thickness(3, 0, 0, 0),
+            Content = FluentTheme.IconLabel(FluentIconKind.Refresh, "扫描", 11.5, TextPrimary, 3.0, 11.2),
             ToolTip = "扫描已连接的 USB / 无线 ADB 设备"
         };
         _scanDevicesTopBtn.Click += (_, _) => _ = ScanAndConnectDevicesFromUiAsync();
-        Grid.SetColumn(_scanDevicesTopBtn, 1);
+        Grid.SetColumn(_scanDevicesTopBtn, 2);
         switcherGrid.Children.Add(_scanDevicesTopBtn);
 
         var reconnectBtn = MakeVectorPillButton(FluentIconKind.Bolt, "连接或刷新当前设备", () =>
@@ -469,13 +485,13 @@ public sealed class MainWindow : Window
             }
             ConnectSelectedDevice(fetchApps: true);
         });
-        reconnectBtn.Width = 30;
-        reconnectBtn.Margin = new Thickness(4, 0, 0, 0);
-        Grid.SetColumn(reconnectBtn, 2);
+        reconnectBtn.Width = 28;
+        reconnectBtn.Margin = new Thickness(3, 0, 0, 0);
+        Grid.SetColumn(reconnectBtn, 3);
         switcherGrid.Children.Add(reconnectBtn);
 
-        _deviceRightAccessory.Margin = new Thickness(4, 0, 0, 0);
-        Grid.SetColumn(_deviceRightAccessory, 3);
+        _deviceRightAccessory.Margin = new Thickness(3, 0, 0, 0);
+        Grid.SetColumn(_deviceRightAccessory, 4);
         switcherGrid.Children.Add(_deviceRightAccessory);
 
         switcherBorder.Child = switcherGrid;
@@ -795,7 +811,7 @@ public sealed class MainWindow : Window
 
     private void OnWindowDeactivated(object? sender, EventArgs e)
     {
-        if (_isFlyoutMode && IsVisible)
+        if (_isFlyoutMode && IsVisible && !_isHistoryMenuOpen)
         {
             HideFlyout();
         }
@@ -861,14 +877,14 @@ public sealed class MainWindow : Window
             {
                 Style = FluentTheme.TryGetStyle("FluentCapsuleButton"),
                 Height = 30,
-                Padding = new Thickness(9, 3, 9, 3),
+                Padding = new Thickness(7, 3, 8, 3),
                 Content = FluentTheme.IconLabel(
                     fusion ? FluentIconKind.WindowFusion : FluentIconKind.Phone,
                     fusion ? "融合窗" : "主屏开",
-                    12.5,
+                    12.0,
                     Brushes.White,
-                    4.5,
-                    11.5),
+                    3.5,
+                    11.2),
                 ToolTip = "切换点击应用图标时的默认打开方式 (独立融合窗口 vs 手机主屏)",
                 Background = fusion
                     ? new SolidColorBrush(Color.FromArgb(95, 59, 130, 246))
@@ -1314,6 +1330,13 @@ public sealed class MainWindow : Window
                 var scanBtn = MakePrimaryButton("扫描设备", () => _ = ScanAndConnectDevicesFromUiAsync());
                 scanBtn.IsEnabled = !_scanDevicesInFlight;
                 actions.Children.Add(scanBtn);
+                if (MeldPreferences.Instance.GetDeviceHistory().Any(h => h.Serial.Contains(':')))
+                {
+                    Button historyReconnectBtn = null!;
+                    historyReconnectBtn = MakeSubtleButton("从历史设备重连", () => OpenDeviceHistoryFlyout(historyReconnectBtn));
+                    historyReconnectBtn.IsEnabled = !_wadbConnectInFlight;
+                    actions.Children.Add(historyReconnectBtn);
+                }
                 actions.Children.Add(MakeSubtleButton("前往「设备」页无线连接", () => SwitchTab(3)));
                 stack.Children.Add(actions);
                 _appsEmptyStateCard.Child = stack;
@@ -2611,7 +2634,7 @@ public sealed class MainWindow : Window
 
         var wadbInputHost = new Grid { Margin = new Thickness(0, 0, 0, 6) };
         var wadbHostBox = MakeStyledTextBox("");
-        _wadbHostBox = wadbHostBox;
+        _wadbEndpointInputBox = wadbHostBox;
         wadbHostBox.FontFamily = new FontFamily("Consolas, Microsoft YaHei UI");
         wadbHostBox.Padding = new Thickness(8, 5, 8, 5);
         var wadbWatermark = new TextBlock
@@ -3251,10 +3274,10 @@ public sealed class MainWindow : Window
 
         _wadbConnectInFlight = true;
         _connectingSerials.Add(normalized);
-        if (_wadbHostBox != null && string.IsNullOrWhiteSpace(_wadbHostBox.Text))
+        if (_wadbEndpointInputBox != null && string.IsNullOrWhiteSpace(_wadbEndpointInputBox.Text))
         {
-            _wadbHostBox.Text = normalized;
-            _wadbHostBox.CaretIndex = normalized.Length;
+            _wadbEndpointInputBox.Text = normalized;
+            _wadbEndpointInputBox.CaretIndex = normalized.Length;
         }
         if (_wadbConnectBtn != null)
         {
@@ -3610,7 +3633,7 @@ public sealed class MainWindow : Window
             {
                 new TextBlock
                 {
-                    Text = "OpenMeld v0.7.3",
+                    Text = "OpenMeld v0.7.4",
                     FontSize = 14,
                     FontWeight = FontWeights.Bold,
                     Foreground = TextPrimary
@@ -4085,11 +4108,402 @@ public sealed class MainWindow : Window
     {
         foreach (var obj in _deviceCombo.Items)
         {
-            if (obj is ComboBoxItem ci && ci.Tag?.ToString() == serial)
+            if (obj is ComboBoxItem ci)
             {
-                _deviceCombo.SelectedItem = ci;
-                return;
+                string tag = ci.Tag?.ToString() ?? "";
+                bool matches = (tag.Contains(':') || serial.Contains(':'))
+                    ? string.Equals(tag, serial, StringComparison.OrdinalIgnoreCase)
+                    : string.Equals(tag, serial, StringComparison.Ordinal);
+                if (matches)
+                {
+                    _deviceCombo.SelectedItem = ci;
+                    return;
+                }
             }
+        }
+    }
+
+    private void EnsureAndSelectDeviceInCombo(string serial, string displayName, bool isWireless)
+    {
+        if (string.IsNullOrWhiteSpace(serial)) return;
+        foreach (var obj in _deviceCombo.Items)
+        {
+            if (obj is ComboBoxItem ci)
+            {
+                string tag = ci.Tag?.ToString() ?? "";
+                bool matches = (tag.Contains(':') || serial.Contains(':'))
+                    ? string.Equals(tag, serial, StringComparison.OrdinalIgnoreCase)
+                    : string.Equals(tag, serial, StringComparison.Ordinal);
+                if (matches)
+                {
+                    if (!ReferenceEquals(_deviceCombo.SelectedItem, ci))
+                    {
+                        _deviceCombo.SelectedItem = ci;
+                    }
+                    else
+                    {
+                        HandleSelectedDeviceSwitched();
+                    }
+                    return;
+                }
+            }
+        }
+
+        string transportTag = isWireless ? "WIFI" : "USB";
+        var added = new ComboBoxItem
+        {
+            Tag = serial,
+            Content = $"{displayName} ({transportTag})",
+            ToolTip = $"{displayName} · {serial} ({transportTag})"
+        };
+        _deviceCombo.Items.Add(added);
+        _deviceCombo.SelectedItem = added;
+    }
+
+    public static (string Header, string GestureText) FormatDeviceHistoryMenuLabels(
+        DeviceHistoryEntry entry,
+        string? displayName,
+        bool isOnline)
+    {
+        string fallback = string.IsNullOrWhiteSpace(entry.Model) ? entry.Serial : entry.Model;
+        string effectiveName = string.IsNullOrWhiteSpace(displayName) ? fallback : displayName.Trim();
+        string header = !string.Equals(effectiveName, entry.Serial, StringComparison.OrdinalIgnoreCase)
+            ? $"{effectiveName} ({entry.Serial})"
+            : entry.Serial;
+        bool isWireless = entry.Serial.Contains(':');
+        string gesture = isOnline
+            ? "● 在线 · 切换"
+            : (isWireless ? "↻ 无线重连" : "USB 离线");
+        return (header, gesture);
+    }
+
+    private static bool IsDeviceSerialCurrentlyOnline(string serial)
+    {
+        if (string.IsNullOrWhiteSpace(serial)) return false;
+        if (MeldClientController.Instance.GetDeviceInfo(serial) is { IsSessionActive: true })
+        {
+            return true;
+        }
+        return string.Equals(
+            MeldClientController.Instance.GetCachedAdbDeviceState(serial),
+            "device",
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void OpenDeviceHistoryFlyout(FrameworkElement anchor)
+    {
+        var entries = new List<DeviceHistoryEntry>(MeldPreferences.Instance.GetDeviceHistory());
+        bool HasSerial(string s) =>
+            entries.Any(e => (e.Serial.Contains(':') || s.Contains(':'))
+                ? string.Equals(e.Serial, s, StringComparison.OrdinalIgnoreCase)
+                : string.Equals(e.Serial, s, StringComparison.Ordinal));
+
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        foreach (var live in MeldClientController.Instance.GetConnectedDevices())
+        {
+            if (!string.IsNullOrWhiteSpace(live.Serial) && !HasSerial(live.Serial))
+            {
+                string tr = live.IsDirectTcpP2p ? "tcp" : live.TransportType;
+                MeldPreferences.Instance.UpsertDeviceHistory(live.Serial, live.Model, tr, nowMs);
+                entries.Add(new DeviceHistoryEntry(live.Serial, live.Model, tr, nowMs));
+            }
+        }
+
+        foreach (var obj in _deviceCombo.Items)
+        {
+            if (obj is ComboBoxItem ci && ci.Tag?.ToString() is { Length: > 0 } ser && !HasSerial(ser))
+            {
+                if (IsDeviceSerialCurrentlyOnline(ser))
+                {
+                    string mdl = MeldClientController.Instance.GetDeviceInfo(ser)?.Model
+                        ?? MeldClientController.Instance.GetCachedAdbDeviceModel(ser).Replace('_', '-');
+                    if (string.IsNullOrWhiteSpace(mdl)) mdl = ser;
+                    string tr = ser.Contains(':') ? "wifi" : "usb";
+                    MeldPreferences.Instance.UpsertDeviceHistory(ser, mdl, tr, nowMs);
+                    entries.Add(new DeviceHistoryEntry(ser, mdl, tr, nowMs));
+                }
+            }
+        }
+
+        var menu = new ContextMenu
+        {
+            PlacementTarget = anchor,
+            Placement = PlacementMode.Bottom,
+            VerticalOffset = 3
+        };
+        menu.Opened += (_, _) => _isHistoryMenuOpen = true;
+        menu.Closed += (_, _) => _isHistoryMenuOpen = false;
+
+        var onlineSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (entries.Count == 0)
+        {
+            menu.Items.Add(new MenuItem
+            {
+                Header = "暂无历史连接记录",
+                IsEnabled = false
+            });
+        }
+        else
+        {
+            foreach (var entry in entries)
+            {
+                string fallbackModel = string.IsNullOrWhiteSpace(entry.Model) ? entry.Serial : entry.Model;
+                string displayName = MeldPreferences.Instance.GetDeviceDisplayName(entry.Serial, fallbackModel);
+                bool isOnline = IsDeviceSerialCurrentlyOnline(entry.Serial);
+                bool isWireless = entry.Serial.Contains(':');
+                if (isOnline)
+                {
+                    onlineSet.Add(entry.Serial);
+                }
+
+                var (headerText, gestureText) = FormatDeviceHistoryMenuLabels(entry, displayName, isOnline);
+                bool isSelectedActive = isOnline && !string.IsNullOrEmpty(SelectedSerial)
+                    && ((SelectedSerial.Contains(':') || entry.Serial.Contains(':'))
+                        ? string.Equals(SelectedSerial, entry.Serial, StringComparison.OrdinalIgnoreCase)
+                        : string.Equals(SelectedSerial, entry.Serial, StringComparison.Ordinal));
+
+                var item = new MenuItem
+                {
+                    Header = headerText,
+                    InputGestureText = gestureText,
+                    IsChecked = isSelectedActive,
+                    Icon = isSelectedActive
+                        ? null
+                        : FluentTheme.Icon(
+                            isWireless ? FluentIconKind.Globe : FluentIconKind.Phone,
+                            13.0,
+                            isOnline ? SuccessGreen : (isWireless ? AccentBlue : TextSecondary))
+                };
+                var capturedEntry = entry;
+                item.Click += (_, _) => _ = ReconnectOrSelectHistoryDeviceAsync(capturedEntry);
+                menu.Items.Add(item);
+            }
+        }
+
+        menu.Items.Add(new Separator());
+
+        var persistedHistory = MeldPreferences.Instance.GetDeviceHistory();
+        var removeSubMenu = new MenuItem
+        {
+            Header = "移除单条历史记录",
+            Icon = FluentTheme.Icon(FluentIconKind.Trash, 12.5, TextSecondary),
+            IsEnabled = persistedHistory.Count > 0
+        };
+        foreach (var histItem in persistedHistory)
+        {
+            string fb = string.IsNullOrWhiteSpace(histItem.Model) ? histItem.Serial : histItem.Model;
+            string disp = MeldPreferences.Instance.GetDeviceDisplayName(histItem.Serial, fb);
+            string subHdr = !string.Equals(disp, histItem.Serial, StringComparison.OrdinalIgnoreCase)
+                ? $"{disp} ({histItem.Serial})"
+                : histItem.Serial;
+            var subItem = new MenuItem { Header = subHdr };
+            string targetSer = histItem.Serial;
+            subItem.Click += (_, _) =>
+            {
+                if (MeldPreferences.Instance.RemoveDeviceHistory(targetSer))
+                {
+                    MeldClientController.Instance.Log($"已移除历史设备记录: {subHdr}");
+                }
+            };
+            removeSubMenu.Items.Add(subItem);
+        }
+        menu.Items.Add(removeSubMenu);
+
+        bool hasOfflinePersisted = persistedHistory.Any(h => !onlineSet.Contains(h.Serial));
+        var clearOfflineItem = new MenuItem
+        {
+            Header = "清空离线设备记录",
+            Icon = FluentTheme.Icon(FluentIconKind.Refresh, 12.5, TextSecondary),
+            IsEnabled = hasOfflinePersisted
+        };
+        clearOfflineItem.Click += (_, _) =>
+        {
+            var liveOnlineSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var h in MeldPreferences.Instance.GetDeviceHistory())
+            {
+                if (IsDeviceSerialCurrentlyOnline(h.Serial))
+                {
+                    liveOnlineSet.Add(h.Serial);
+                }
+            }
+            int cleared = MeldPreferences.Instance.ClearOfflineDeviceHistory(liveOnlineSet);
+            MeldClientController.Instance.Log($"已清空 {cleared} 条离线设备历史记录");
+        };
+        menu.Items.Add(clearOfflineItem);
+
+        var manualWadbItem = new MenuItem
+        {
+            Header = "手动输入新无线 IP:端口...",
+            Icon = FluentTheme.Icon(FluentIconKind.Bolt, 12.5, AccentBlue)
+        };
+        manualWadbItem.Click += (_, _) =>
+        {
+            SwitchTab(3);
+            Dispatcher.BeginInvoke(() => _wadbEndpointInputBox?.Focus(), DispatcherPriority.Input);
+        };
+        menu.Items.Add(manualWadbItem);
+
+        anchor.ContextMenu = menu;
+        menu.IsOpen = true;
+    }
+
+    private async Task ReconnectOrSelectHistoryDeviceAsync(DeviceHistoryEntry entry)
+    {
+        if (string.IsNullOrWhiteSpace(entry.Serial)) return;
+        string fallbackModel = string.IsNullOrWhiteSpace(entry.Model) ? entry.Serial : entry.Model;
+        string displayName = MeldPreferences.Instance.GetDeviceDisplayName(entry.Serial, fallbackModel);
+        bool isOnline = IsDeviceSerialCurrentlyOnline(entry.Serial);
+        bool isWireless = entry.Serial.Contains(':');
+
+        if (isOnline)
+        {
+            _deviceCardStatusBySerial.Remove(entry.Serial);
+            EnsureAndSelectDeviceInCombo(entry.Serial, displayName, isWireless);
+            if (MeldClientController.Instance.GetDeviceInfo(entry.Serial) is not { IsSessionActive: true })
+            {
+                ConnectSelectedDevice(fetchApps: true);
+            }
+            else if (_cachedApps.Count == 0)
+            {
+                RequestInstalledAppsFor(entry.Serial, bypassDedupe: true);
+            }
+            return;
+        }
+
+        if (isWireless)
+        {
+            if (_wadbConnectInFlight) return;
+            string endpoint = MeldClientController.NormalizeWirelessAdbEndpoint(entry.Serial);
+            if (string.IsNullOrEmpty(endpoint)) return;
+
+            string progressMsg = $"正在重连历史无线设备 {displayName} ({endpoint})...";
+            MeldClientController.Instance.Log(progressMsg);
+            if (_wadbEndpointInputBox != null)
+            {
+                _wadbEndpointInputBox.Text = endpoint;
+                _wadbEndpointInputBox.CaretIndex = endpoint.Length;
+            }
+            if (_wadbStatusText != null)
+            {
+                _wadbStatusText.Foreground = AccentBlue;
+                _wadbStatusText.Text = progressMsg;
+                _wadbStatusText.Visibility = Visibility.Visible;
+            }
+            if (_wadbConnectBtn != null)
+            {
+                _wadbConnectBtn.IsEnabled = false;
+                _wadbConnectBtn.Content = "正在连接无线 ADB...";
+            }
+
+            _wadbConnectInFlight = true;
+            _connectingSerials.Add(endpoint);
+            _deviceCardStatusBySerial[endpoint] = (true, progressMsg);
+            _statusDotText.Foreground = AccentBlue;
+            _statusDotText.Text = $"● 正在重连 {displayName}...";
+            _statusDotText.ToolTip = progressMsg;
+            RenderDeviceCardsFromCache();
+            RenderAppsGrid();
+
+            try
+            {
+                bool ok;
+                string resolvedSerial;
+                string message;
+
+                if (string.Equals(entry.TransportType, "tcp", StringComparison.OrdinalIgnoreCase))
+                {
+                    var tcpRes = await MeldClientController.Instance.ConnectWirelessOrP2pAsync(endpoint, endpoint);
+                    if (tcpRes?["ok"]?.GetValue<bool>() == true)
+                    {
+                        ok = true;
+                        resolvedSerial = endpoint;
+                        message = $"已直连无线设备 {displayName} ({endpoint})";
+                    }
+                    else
+                    {
+                        (ok, resolvedSerial, message) = await MeldClientController.Instance.ConnectWirelessAdbAndBootstrapAsync(endpoint);
+                    }
+                }
+                else
+                {
+                    (ok, resolvedSerial, message) = await MeldClientController.Instance.ConnectWirelessAdbAndBootstrapAsync(endpoint);
+                }
+
+                string targetSerial = !string.IsNullOrEmpty(resolvedSerial) ? resolvedSerial : endpoint;
+                _connectingSerials.Remove(endpoint);
+                _connectingSerials.Remove(targetSerial);
+
+                if (ok)
+                {
+                    _hasCompletedScanWithZeroDevices = false;
+                    _autoReconnectingSerials.Remove(targetSerial);
+                    _deviceCardStatusBySerial.Remove(endpoint);
+                    _deviceCardStatusBySerial.Remove(targetSerial);
+
+                    await RefreshDevicesAsync(autoConnectFirstOnline: false);
+                    string latestModel = MeldClientController.Instance.GetDeviceInfo(targetSerial)?.Model ?? fallbackModel;
+                    string latestName = MeldPreferences.Instance.GetDeviceDisplayName(targetSerial, latestModel);
+                    EnsureAndSelectDeviceInCombo(targetSerial, latestName, isWireless: true);
+
+                    if (_wadbStatusText != null)
+                    {
+                        _wadbStatusText.Foreground = SuccessGreen;
+                        _wadbStatusText.Text = message;
+                        _wadbStatusText.Visibility = Visibility.Visible;
+                    }
+
+                    RequestInstalledAppsFor(targetSerial, bypassDedupe: true);
+                    SyncHeaderStatusDotForSelectedDevice();
+                    SyncDeviceTelemetryBarForSelectedDevice();
+                    RenderDeviceCardsFromCache();
+                }
+                else
+                {
+                    _deviceCardStatusBySerial[targetSerial] = (false, message);
+                    if (_wadbStatusText != null)
+                    {
+                        _wadbStatusText.Foreground = Brushes.Salmon;
+                        _wadbStatusText.Text = message;
+                        _wadbStatusText.Visibility = Visibility.Visible;
+                    }
+                    await RefreshDevicesAsync(autoConnectFirstOnline: false);
+                    RenderDeviceCardsFromCache();
+                    _statusDotText.Foreground = Brushes.Salmon;
+                    _statusDotText.Text = "● 无线重连失败";
+                    _statusDotText.ToolTip = message;
+                    RenderAppsGrid();
+                }
+            }
+            finally
+            {
+                _connectingSerials.Remove(endpoint);
+                _wadbConnectInFlight = false;
+                if (_wadbConnectBtn != null)
+                {
+                    _wadbConnectBtn.IsEnabled = true;
+                    _wadbConnectBtn.Content = "连接无线 ADB";
+                }
+            }
+            return;
+        }
+
+        await ScanAndConnectDevicesFromUiAsync();
+        if (IsDeviceSerialCurrentlyOnline(entry.Serial))
+        {
+            EnsureAndSelectDeviceInCombo(entry.Serial, displayName, isWireless: false);
+            if (MeldClientController.Instance.GetDeviceInfo(entry.Serial) is not { IsSessionActive: true })
+            {
+                ConnectSelectedDevice(fetchApps: true);
+            }
+        }
+        else
+        {
+            string usbHint = $"未检测到 USB 设备 {displayName}，请检查数据线或使用无线 IP 连接";
+            MeldClientController.Instance.Log(usbHint);
+            _statusDotText.Foreground = Brushes.Salmon;
+            _statusDotText.Text = $"● 未检测到 {displayName}";
+            _statusDotText.ToolTip = usbHint;
         }
     }
 

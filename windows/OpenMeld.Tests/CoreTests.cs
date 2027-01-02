@@ -1017,7 +1017,7 @@ public class CoreTests
     }
 
     [Fact]
-    public void ResolveEffectivePcKeyboardMode_DetachesPhoneScreenLockscreenWhilePreservingFusionIme_AndVersionIs073()
+    public void ResolveEffectivePcKeyboardMode_DetachesPhoneScreenLockscreenWhilePreservingFusionIme_AndVersionIs074()
     {
         // 1. PhoneScreen (!isVirtualApp) while deviceKeyguardLocked == true ALWAYS forces raw hardware key mode (false)
         //    so 0-9, Numpad 0-9, Backspace, and Enter unlock scrcpy-style even when PC is in Chinese Pinyin IME!
@@ -1042,13 +1042,13 @@ public class CoreTests
         Assert.False(AndroidStreamWindow.ResolveEffectivePcKeyboardMode(
             userImeBridgeEnabled: false, isVirtualApp: true, deviceKeyguardLocked: false));
 
-        // 4. Desktop assembly version is 0.7.3
-        Assert.Equal(new Version(0, 7, 3, 0), typeof(AndroidStreamWindow).Assembly.GetName().Version);
+        // 4. Desktop assembly version is 0.7.4
+        Assert.Equal(new Version(0, 7, 4, 0), typeof(AndroidStreamWindow).Assembly.GetName().Version);
         string? infoVer = System.Reflection.CustomAttributeExtensions
             .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(AndroidStreamWindow).Assembly)
             ?.InformationalVersion;
         Assert.NotNull(infoVer);
-        Assert.StartsWith("0.7.3", infoVer, StringComparison.Ordinal);
+        Assert.StartsWith("0.7.4", infoVer, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1502,5 +1502,170 @@ public class CoreTests
         // Session dropped during 260ms delay -> does NOT open disconnected stream window
         Assert.False(MainWindow.ShouldOpenMainScreenAfterUnlockAttempt(
             "192.168.234.135:5555", "192.168.234.135:5555", isSessionActive: false, m21State));
+    }
+
+    [Fact]
+    public void MeldPreferences_DeviceHistory_PreservesModelsEnforces5MinZeroChurnGuardAndClearsOfflineEntries()
+    {
+        string tempPref = Path.Combine(Path.GetTempPath(), $"openmeld_devhist_{Guid.NewGuid():N}.json");
+        try
+        {
+            using var prefs = new MeldPreferences(tempPref, debounceMs: 5000);
+            const long t0 = 1_700_000_000_000L;
+
+            // 1. Rejects blank or implausible serials with ZERO disk writes
+            prefs.UpsertDeviceHistory("", "Bad", "usb", t0);
+            prefs.UpsertDeviceHistory("   ", "Bad", "usb", t0);
+            prefs.UpsertDeviceHistory("bad serial with spaces", "Bad", "usb", t0);
+            Assert.Empty(prefs.GetDeviceHistory());
+            Assert.False(prefs.HasPendingChanges);
+            Assert.Equal(0, prefs.DiskWriteCount);
+
+            // 2. Upsert wireless Mi MIX 2S: persists cleanly in 1 flush
+            prefs.UpsertDeviceHistory("192.168.234.226:5555", "Mi MIX 2S", null, t0);
+            Assert.True(prefs.FlushIfDirty());
+            Assert.Equal(1, prefs.DiskWriteCount);
+
+            var h1 = prefs.GetDeviceHistory();
+            Assert.Single(h1);
+            Assert.Equal("192.168.234.226:5555", h1[0].Serial);
+            Assert.Equal("Mi MIX 2S", h1[0].Model);
+            Assert.Equal("wifi", h1[0].TransportType);
+            Assert.Equal(t0, h1[0].LastSeenUnixMs);
+
+            // 3. 5-Minute Zero-Disk-Write Churn Guard + Model-Name Preservation:
+            //    Bare IP, blank model, underscored adb model, or case-varied IPv4/IPv6 within < 300_000ms perform ZERO disk writes!
+            prefs.UpsertDeviceHistory("192.168.234.226:5555", null, null, t0 + 45_000L);
+            prefs.UpsertDeviceHistory("192.168.234.226:5555", "192.168.234.226:5555", "wifi", t0 + 120_000L);
+            prefs.UpsertDeviceHistory("192.168.234.226:5555", "Mi_MIX_2S", "WIFI", t0 + 299_999L);
+            Assert.False(prefs.HasPendingChanges);
+            Assert.False(prefs.FlushIfDirty());
+            Assert.Equal(1, prefs.DiskWriteCount);
+            Assert.Equal("Mi MIX 2S", prefs.GetDeviceHistory()[0].Model);
+            Assert.Equal(t0, prefs.GetDeviceHistory()[0].LastSeenUnixMs);
+
+            // 4. After >= 5 minutes (300_000ms), LastSeenUnixMs refreshes while still preserving real model over bare IP
+            prefs.UpsertDeviceHistory("192.168.234.226:5555", "192.168.234.226:5555", null, t0 + 300_000L);
+            Assert.True(prefs.HasPendingChanges);
+            Assert.True(prefs.FlushIfDirty());
+            Assert.Equal(2, prefs.DiskWriteCount);
+            Assert.Equal("Mi MIX 2S", prefs.GetDeviceHistory()[0].Model);
+            Assert.Equal(t0 + 300_000L, prefs.GetDeviceHistory()[0].LastSeenUnixMs);
+
+            // 5. Adding USB SM_X210 & wireless M2101K9G sorts descending by LastSeenUnixMs, and reconnecting Mi MIX 2S moves it back to index 0
+            prefs.UpsertDeviceHistory("R9TX405TZDP", "SM_X210", null, t0 + 310_000L);
+            prefs.UpsertDeviceHistory("192.168.111.102:5555", "M2101K9G", "wifi", t0 + 320_000L);
+            var h3 = prefs.GetDeviceHistory();
+            Assert.Equal(3, h3.Count);
+            Assert.Equal("192.168.111.102:5555", h3[0].Serial);
+            Assert.Equal("R9TX405TZDP", h3[1].Serial);
+            Assert.Equal("SM-X210", h3[1].Model);
+            Assert.Equal("usb", h3[1].TransportType);
+            Assert.Equal("192.168.234.226:5555", h3[2].Serial);
+
+            // Re-upserting non-top entry within 5 minutes promotes it to index 0 immediately
+            prefs.UpsertDeviceHistory("192.168.234.226:5555", null, null, t0 + 330_000L);
+            Assert.Equal("192.168.234.226:5555", prefs.GetDeviceHistory()[0].Serial);
+            Assert.Equal("Mi MIX 2S", prefs.GetDeviceHistory()[0].Model);
+            Assert.True(prefs.FlushIfDirty());
+            Assert.Equal(3, prefs.DiskWriteCount);
+
+            // 6. Reload round-trip preserves exact order and metadata
+            using (var reloaded = new MeldPreferences(tempPref, debounceMs: 5000))
+            {
+                var rh = reloaded.GetDeviceHistory();
+                Assert.Equal(3, rh.Count);
+                Assert.Equal("192.168.234.226:5555", rh[0].Serial);
+                Assert.Equal("Mi MIX 2S", rh[0].Model);
+                Assert.Equal("192.168.111.102:5555", rh[1].Serial);
+                Assert.Equal("R9TX405TZDP", rh[2].Serial);
+            }
+
+            // 7. Single removal & ClearOfflineDeviceHistory
+            Assert.False(prefs.RemoveDeviceHistory("NON_EXISTENT_SER"));
+            Assert.False(prefs.HasPendingChanges);
+
+            Assert.True(prefs.RemoveDeviceHistory("192.168.111.102:5555"));
+            Assert.Equal(2, prefs.GetDeviceHistory().Count);
+
+            // Keep R9TX405TZDP online, clear offline 192.168.234.226:5555
+            int cleared = prefs.ClearOfflineDeviceHistory(new HashSet<string> { "R9TX405TZDP" });
+            Assert.Equal(1, cleared);
+            Assert.Single(prefs.GetDeviceHistory());
+            Assert.Equal("R9TX405TZDP", prefs.GetDeviceHistory()[0].Serial);
+
+            // Calling ClearOfflineDeviceHistory again when no offline entries remain performs 0 mutations
+            prefs.FlushIfDirty();
+            long writesBeforeNoopClear = prefs.DiskWriteCount;
+            Assert.Equal(0, prefs.ClearOfflineDeviceHistory(new HashSet<string> { "R9TX405TZDP" }));
+            Assert.False(prefs.FlushIfDirty());
+            Assert.Equal(writesBeforeNoopClear, prefs.DiskWriteCount);
+
+            // 8. Cap at 32 entries sorted descending by LastSeenUnixMs
+            for (int i = 0; i < 40; i++)
+            {
+                prefs.UpsertDeviceHistory($"10.0.0.{i + 1}:5555", $"Phone-{i + 1}", "wifi", t0 + 400_000L + i * 1000L);
+            }
+            var capped = prefs.GetDeviceHistory();
+            Assert.Equal(32, capped.Count);
+            Assert.Equal("10.0.0.40:5555", capped[0].Serial);
+            Assert.Equal("10.0.0.9:5555", capped[^1].Serial);
+        }
+        finally
+        {
+            if (File.Exists(tempPref)) File.Delete(tempPref);
+        }
+    }
+
+    [Fact]
+    public void FluentIconHistory_And_DeviceHistoryMenuLabels_RenderCleanly()
+    {
+        // 1. FluentIconKind.History pure-vector geometry parses cleanly with non-empty 16x16 bounds
+        string historyData = FluentTheme.GetIconGeometryData(FluentIconKind.History);
+        Assert.False(string.IsNullOrWhiteSpace(historyData));
+        var historyGeo = Geometry.Parse(historyData);
+        Assert.NotNull(historyGeo);
+        Assert.False(historyGeo.Bounds.IsEmpty);
+
+        // Render FluentTheme.Icon(FluentIconKind.History) on STA thread
+        Exception? staEx = null;
+        var staThread = new Thread(() =>
+        {
+            try
+            {
+                var iconElem = FluentTheme.Icon(FluentIconKind.History, 11.5);
+                Assert.NotNull(iconElem);
+                var labelElem = FluentTheme.IconLabel(FluentIconKind.History, "历史设备", 11.5, gap: 3.0, fontSize: 11.2);
+                Assert.Equal(2, labelElem.Children.Count);
+            }
+            catch (Exception ex)
+            {
+                staEx = ex;
+            }
+        });
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+        staThread.Join();
+        Assert.Null(staEx);
+
+        // 2. Menu item labels & gesture texts for online, offline wireless, and offline USB entries
+        var mixEntry = new DeviceHistoryEntry("192.168.234.226:5555", "Mi MIX 2S", "wifi", 1_700_000_000_000L);
+        var offlineWifiLabels = MainWindow.FormatDeviceHistoryMenuLabels(mixEntry, "Mi MIX 2S", isOnline: false);
+        Assert.Equal("Mi MIX 2S (192.168.234.226:5555)", offlineWifiLabels.Header);
+        Assert.Equal("↻ 无线重连", offlineWifiLabels.GestureText);
+
+        var onlineWifiLabels = MainWindow.FormatDeviceHistoryMenuLabels(mixEntry, "Mi MIX 2S", isOnline: true);
+        Assert.Equal("Mi MIX 2S (192.168.234.226:5555)", onlineWifiLabels.Header);
+        Assert.Equal("● 在线 · 切换", onlineWifiLabels.GestureText);
+
+        var bareIpEntry = new DeviceHistoryEntry("192.168.111.102:5555", "192.168.111.102:5555", "wifi", 1_700_000_000_000L);
+        var bareIpLabels = MainWindow.FormatDeviceHistoryMenuLabels(bareIpEntry, "192.168.111.102:5555", isOnline: false);
+        Assert.Equal("192.168.111.102:5555", bareIpLabels.Header);
+        Assert.Equal("↻ 无线重连", bareIpLabels.GestureText);
+
+        var usbEntry = new DeviceHistoryEntry("R9TX405TZDP", "SM-X210", "usb", 1_700_000_000_000L);
+        var offlineUsbLabels = MainWindow.FormatDeviceHistoryMenuLabels(usbEntry, "SM-X210", isOnline: false);
+        Assert.Equal("SM-X210 (R9TX405TZDP)", offlineUsbLabels.Header);
+        Assert.Equal("USB 离线", offlineUsbLabels.GestureText);
     }
 }

@@ -205,6 +205,7 @@ public final class FileAndPackageEngine {
     }
 
     public FileAndPackageEngine(Context systemContext) {
+        OpenMeldServer.ensureSystemTypefaceInitialized();
         this.systemContext = systemContext;
         cleanupLegacyDiskIconCache();
         ensureLauncherAppsCallbackRegistered();
@@ -700,6 +701,7 @@ public final class FileAndPackageEngine {
      * with Media/Download directory categorization and top largest files.
      */
     public void handleStorageAnalyze(long reqId, String rawRoot, WireProtocol.Writer writer) throws Exception {
+        OpenMeldServer.ensureSystemTypefaceInitialized();
         String rootPath = normalizePath(rawRoot);
         File root = new File(rootPath);
         StatFs stat = new StatFs(root.exists() ? root.getAbsolutePath() : DEFAULT_ROOT);
@@ -943,6 +945,7 @@ public final class FileAndPackageEngine {
     }
 
     private JSONArray collectAndCacheLaunchableApps(boolean includeIcons) throws Exception {
+        OpenMeldServer.ensureSystemTypefaceInitialized();
         ensureLauncherAppsCallbackRegistered();
         Map<String, DiscoveredApp> byCompositeKey = new LinkedHashMap<>();
         PackageManager pm = null;
@@ -959,6 +962,8 @@ public final class FileAndPackageEngine {
                 if (launcherApps != null) {
                     for (UserProfileInfo prof : profiles) {
                         Map<String, PackageInfo> pkgInfoMap = queryInstalledPackagesForUser(pm, prof.userId);
+                        PackageManager profilePm = resolvePackageManagerForUser(
+                                systemContext, pm, prof.userId, prof.userHandle);
                         List<LauncherActivityInfo> activities = null;
                         try {
                             activities = launcherApps.getActivityList(null, prof.userHandle);
@@ -979,14 +984,8 @@ public final class FileAndPackageEngine {
                             if (byCompositeKey.containsKey(compositeKey)) {
                                 continue;
                             }
-                            CharSequence lblCs = null;
-                            try { lblCs = lai.getLabel(); } catch (Throwable ignored) {}
-                            if ((lblCs == null || lblCs.length() == 0) && pm != null) {
-                                try { lblCs = ai.loadLabel(pm); } catch (Throwable ignored) {}
-                            }
-                            String label = (lblCs != null && lblCs.length() > 0)
-                                    ? lblCs.toString().trim()
-                                    : ai.packageName;
+                            String label = resolveSafeLauncherLabel(
+                                    lai, ai, cn, profilePm != null ? profilePm : pm);
                             boolean isSys = ((ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0)
                                     || ((ai.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0);
                             boolean isGame = isGameApplication(ai);
@@ -1031,7 +1030,17 @@ public final class FileAndPackageEngine {
                         String pkg = actInfo.packageName;
                         String compositeKey = appCacheKey(pkg, prof.userId);
                         if (byCompositeKey.containsKey(compositeKey)) continue;
-                        CharSequence lblCs = ri.loadLabel(pm);
+                        CharSequence lblCs = null;
+                        try {
+                            lblCs = ri.loadLabel(pm);
+                        } catch (Throwable ignored) {
+                        }
+                        if ((lblCs == null || lblCs.length() == 0)) {
+                            try {
+                                lblCs = ai.loadLabel(pm);
+                            } catch (Throwable ignored) {
+                            }
+                        }
                         String label = (lblCs != null && lblCs.length() > 0) ? lblCs.toString().trim() : pkg;
                         boolean isSys = ((ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0)
                                 || ((ai.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0);
@@ -1125,6 +1134,116 @@ public final class FileAndPackageEngine {
             appsArr.put(app);
         }
         return appsArr;
+    }
+
+    private static PackageManager resolvePackageManagerForUser(
+            Context baseCtx,
+            PackageManager defaultPm,
+            int userId,
+            UserHandle userHandle) {
+        if (userId <= 0 || baseCtx == null || userHandle == null) {
+            return defaultPm;
+        }
+        try {
+            Context userCtx = (Context) Context.class
+                    .getMethod("createContextAsUser", UserHandle.class, int.class)
+                    .invoke(baseCtx, userHandle, 0);
+            if (userCtx != null) {
+                PackageManager upm = userCtx.getPackageManager();
+                if (upm != null) {
+                    return upm;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return defaultPm;
+    }
+
+    /**
+     * Resolves an app's display label directly via {@link ActivityInfo#loadLabel(PackageManager)}
+     * and {@link ApplicationInfo#loadLabel(PackageManager)} without invoking
+     * {@link LauncherActivityInfo#getLabel()} -> {@code LauncherActivityInfo.isVisible()} ->
+     * {@code new Paint().hasGlyph(...)} first. Only falls back to {@code lai.getLabel()} if direct
+     * label loading produced an empty result.
+     */
+    private static String resolveSafeLauncherLabel(
+            LauncherActivityInfo lai,
+            ApplicationInfo ai,
+            ComponentName cn,
+            PackageManager pm) {
+        String pkgName = (ai != null && ai.packageName != null)
+                ? ai.packageName
+                : (cn != null ? cn.getPackageName() : "");
+        String className = cn != null ? cn.getClassName() : null;
+        String shortClassName = cn != null ? cn.getShortClassName() : null;
+
+        String actLabel = null;
+        if (lai != null && pm != null) {
+            try {
+                ActivityInfo laiActInfo = lai.getActivityInfo();
+                if (laiActInfo != null) {
+                    CharSequence cs = (laiActInfo.labelRes != 0 || laiActInfo.nonLocalizedLabel != null)
+                            ? laiActInfo.loadLabel(pm)
+                            : (ai != null ? ai.loadLabel(pm) : laiActInfo.loadLabel(pm));
+                    if (cs != null) {
+                        String trimmed = cs.toString().trim();
+                        if (!trimmed.isEmpty()) {
+                            boolean isRawClass = (className != null && trimmed.equals(className))
+                                    || (shortClassName != null && trimmed.equals(shortClassName))
+                                    || (laiActInfo.name != null && trimmed.equals(laiActInfo.name));
+                            if (!isRawClass) {
+                                actLabel = trimmed;
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        if (actLabel != null && !actLabel.isEmpty() && !actLabel.equals(pkgName)) {
+            return actLabel;
+        }
+
+        String appLabel = null;
+        if (ai != null && pm != null) {
+            try {
+                CharSequence cs = ai.loadLabel(pm);
+                if (cs != null) {
+                    String trimmed = cs.toString().trim();
+                    if (!trimmed.isEmpty()) {
+                        appLabel = trimmed;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        if (appLabel != null && !appLabel.isEmpty() && !appLabel.equals(pkgName)) {
+            return appLabel;
+        }
+        if (actLabel != null && !actLabel.isEmpty()) {
+            return actLabel;
+        }
+        if (appLabel != null && !appLabel.isEmpty()) {
+            return appLabel;
+        }
+
+        if (lai != null) {
+            OpenMeldServer.ensureSystemTypefaceInitialized();
+            try {
+                CharSequence cs = lai.getLabel();
+                if (cs != null) {
+                    String trimmed = cs.toString().trim();
+                    if (!trimmed.isEmpty()) {
+                        return trimmed;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        return pkgName;
     }
 
     @SuppressWarnings("unchecked")
@@ -1258,6 +1377,7 @@ public final class FileAndPackageEngine {
      */
     public static Bitmap renderNormalizedIconBitmap(Drawable drawable, int targetSizePx) {
         if (drawable == null) return null;
+        OpenMeldServer.ensureSystemTypefaceInitialized();
         int outSize = Math.max(48, targetSizePx);
         if (drawable instanceof AdaptiveIconDrawable) {
             AdaptiveIconDrawable aid = (AdaptiveIconDrawable) drawable;

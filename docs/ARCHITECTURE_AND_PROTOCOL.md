@@ -1,6 +1,6 @@
-# OpenMeld v0.7.3 Cross-Platform Architecture, Wire Protocol & Reference Guide
+# OpenMeld v0.7.4 Cross-Platform Architecture, Wire Protocol & Reference Guide
 
-This document is the canonical technical reference for **OpenMeld (`v0.7.3`, Android Helper `versionCode=17` / `versionName=0.7.3`)** across all platforms (**Android**, **Rust Shared Core**, **Windows 10/11 Reference Desktop**, **macOS 15+ Native Target**, and **Web/MCP**).
+This document is the canonical technical reference for **OpenMeld (`v0.7.4`, Android Helper `versionCode=18` / `versionName=0.7.4`)** across all platforms (**Android**, **Rust Shared Core**, **Windows 10/11 Reference Desktop**, **macOS 15+ Native Target**, and **Web/MCP**).
 
 When building or maintaining the **macOS 15+ client**, **90% of the stack (`crates/*` + `android/*` + `web/*`) is shared verbatim without modification**. Only the OS UI/shell presentation layer (`windows/` on Windows vs `macos/` on macOS) is platform-specific.
 
@@ -11,7 +11,7 @@ When building or maintaining the **macOS 15+ client**, **90% of the stack (`crat
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────────┐
 │                         Platform Presentation & OS Shell                         │
-│  Windows 10/11 (Reference Complete v0.7.3)   │  macOS 15+ (Swift 6 Port Target)  │
+│  Windows 10/11 (Reference Complete v0.7.4)   │  macOS 15+ (Swift 6 Port Target)  │
 │  • windows/OpenMeld.Desktop (.NET 9 WPF)     │  • AppKit / SwiftUI UI Shell      │
 │  • windows/OpenMeld.Native.Shell (C++20):    │  • VTDecompressionSession + Metal │
 │    - d3d11_mf_renderer.cpp (D3D11VA 0-lag)   │  • AVAudioEngine / VoiceProcIO    │
@@ -24,6 +24,7 @@ When building or maintaining the **macOS 15+ client**, **90% of the stack (`crat
 │                       100% Shared Rust Core (`crates/*`)                         │
 │  • meld-protocol   : 0x4F4D wire framing, ControlMessage JSON, ConnectCode       │
 │  • meld-transport  : Bundled ADB discovery, zero-poll host:track-devices-l,      │
+│                      smart_shell_v1 0-subprocess shell: fallback (QtScrcpy safe),│
 │                      WADB zombie purge & 6s/22s handshake, Work Profile APK      │
 │                      self-healing, 2-lane RT writer, 1024-slot lossless ctrl bus │
 │  • meld-storage    : Streaming VFS cache + OS junk filter (.DS_Store/Thumbs.db)  │
@@ -34,9 +35,10 @@ When building or maintaining the **macOS 15+ client**, **90% of the stack (`crat
 └────────────────────────────────────────────────┬─────────────────────────────────┘
                                                  │  USB ADB Forward / WADB / LAN TCP
 ┌────────────────────────────────────────────────▼─────────────────────────────────┐
-│                  100% Shared Android Runtime (`android/*`, v0.7.3)               │
+│                  100% Shared Android Runtime (`android/*`, v0.7.4)               │
 │  • android/server (`openmeld-server.dex`, UID 2000 `app_process`, 0-root):       │
-│    - OpenMeldServer.java               : MAX_PRIORITY fast-input reader + 6      │
+│    - OpenMeldServer.java               : ensureSystemTypefaceInitialized()       │
+│      (`libhwui.so` `gDefaultTypeface` guard), MAX_PRIORITY fast-input reader + 6 │
 │      isolated non-blocking executors, multi-user Helper loopback (127.0.0.1:     │
 │      27186), & <0.1ms zero-polling device telemetry reconciliation               │
 │    - DisplaySessionManager.java        : Main mirror + Fusion VirtualDisplay &   │
@@ -53,13 +55,14 @@ When building or maintaining the **macOS 15+ client**, **90% of the stack (`crat
 │    - AudioCaptureEngine.java           : AudioPlaybackCapture + headphone yield  │
 │    - PstnCallEngine.java               : Telecom state + 16kHz call uplink/down  │
 │    - FileAndPackageEngine.java         : Multi-user/Work Profile LauncherApps,   │
-│      100% in-RAM prewarmed icon catalog, VFS range streaming, StorageStats       │
+│      safe ActivityInfo.loadLabel(pm) catalog & 100% in-RAM prewarmed icons,      │
+│      VFS range streaming, StorageStats                                           │
 │    - McpUiObserver.java                : On-demand UiAutomation + screenshot     │
 │    - ShellAttributionContext.java      : com.android.shell UID 2000 Attribution, │
 │      per-user runtime/AppOps grant, Work Profile install-existing self-healing   │
 │    - ImeWatchdogMain.java              : @openmeld_ime_watchdog abstract socket  │
 │      + stdin pipe EOF instant IME restore (0 periodic disk writes, 0 zombies)    │
-│  • android/helper (`openmeld-helper.apk`, versionCode=17, versionName=0.7.3):    │
+│  • android/helper (`openmeld-helper.apk`, versionCode=18, versionName=0.7.4):    │
 │    - MeldInputMethodService.java       : Zero-height cursor-following IME bridge │
 │    - MeldNotificationService.java      : Notification sync, OTP extract, reply   │
 │    - MeldBridgeService.java            : Zero-polling battery/screen/unlock push,│
@@ -75,12 +78,12 @@ When building or maintaining the **macOS 15+ client**, **90% of the stack (`crat
 
 ## 2. Windows Reference Implementation → macOS 1:1 Counterpart Map
 
-Before implementing any subsystem on macOS, inspect the corresponding `v0.7.3` Windows reference file so every solved trap (multi-device `SelectedSerial` gating, Work Profile `(packageName, userId)` composite keys, invariant Fusion DPI, `500ms` post-IME `Esc` suppression, lockscreen raw PIN input, and `0.0000%` idle CPU) is preserved 1:1:
+Before implementing any subsystem on macOS, inspect the corresponding `v0.7.4` Windows reference file so every solved trap (multi-device `SelectedSerial` gating, `"历史设备"` offline wireless reconnect with 5-minute zero-disk-churn history guard, Work Profile `(packageName, userId)` composite keys, invariant Fusion DPI, `500ms` post-IME `Esc` suppression, lockscreen raw PIN input, and `0.0000%` idle CPU) is preserved 1:1:
 
-| Subsystem | Windows Reference File (`v0.7.3`) | macOS Swift / Objective-C++ Counterpart | Critical `v0.7.3` Invariants to Preserve |
+| Subsystem | Windows Reference File (`v0.7.4`) | macOS Swift / Objective-C++ Counterpart | Critical `v0.7.4` Invariants to Preserve |
 | :--- | :--- | :--- | :--- |
-| **FFI Session, Hotplug Tracker, Auto-Reconnect & In-RAM Icon Cache** | `windows/OpenMeld.Desktop/Services/MeldClientController.cs` | `MeldEngineBridge.swift` | Handle `serial_utf8 == ""` -> `adb_devices_changed` zero-polling hotplug push; check `meld_post_control_json(...) < 0` -> serialized per-serial auto-reconnect + immediate command replay; handle `session_disconnected`; keep app icons 100% in RAM (`Dictionary` keyed by `"\(serial):\(pkg)#\(userId)"`), **0 disk cache files**. |
-| **Main Panel, Multi-Device Gating, 3-Pill Telemetry & WADB Connect** | `windows/OpenMeld.Desktop/Windows/MainWindow.cs`, `Services/ContinuityHelpers.cs` | `MainWindowController.swift`, `WorkProfileIdentity.swift` | Strict `SelectedSerial` gating across all per-device caches (apps, 3-pill telemetry, handoff card, storage view); `↻ 扫描` + 3-state empty/loading card; 3-pill `☀️/🌙 Screen` · `🔓/🔒 Lock` (`+260ms` PhoneScreen PIN fallback) · `🔋/⚡ Battery` strip; manual WADB `IP:Port` card; Work Profile `(packageName, userId)` keys & filter chips. |
+| **FFI Session, Hotplug Tracker, Auto-Reconnect & In-RAM Icon Cache** | `windows/OpenMeld.Desktop/Services/MeldClientController.cs` | `MeldEngineBridge.swift` | Handle `serial_utf8 == ""` -> `adb_devices_changed` zero-polling hotplug push; auto-record connected devices into `DeviceHistory`; check `meld_post_control_json(...) < 0` -> serialized per-serial auto-reconnect + immediate command replay; handle `session_disconnected`; keep app icons 100% in RAM (`Dictionary` keyed by `"\(serial):\(pkg)#\(userId)"`), **0 disk cache files**. |
+| **Main Panel, Multi-Device Gating, `"历史设备"` History Reconnect, 3-Pill Telemetry & WADB Connect** | `windows/OpenMeld.Desktop/Windows/MainWindow.cs`, `Services/MeldPreferences.cs`, `Services/ContinuityHelpers.cs` | `MainWindowController.swift`, `MeldPreferencesStore.swift`, `WorkProfileIdentity.swift` | Strict `SelectedSerial` gating across all per-device caches (apps, 3-pill telemetry, handoff card, storage view); **`[历史设备]` button directly left of `[↻ 扫描]`** (`MeldPreferences.DeviceHistory`, max 32 entries, 5-minute `300,000 ms` zero-disk-churn guard) for 1-click reconnection of offline/unlisted Wireless ADB (`IP:Port`) endpoints + `"从历史设备重连"` on the disconnected guide card; 3-pill `☀️/🌙 Screen` · `🔓/🔒 Lock` (`+260ms` PhoneScreen PIN fallback) · `🔋/⚡ Battery` strip; manual WADB `IP:Port` card; Work Profile `(packageName, userId)` keys & filter chips. |
 | **Fusion & Phone Screen Window Lifecycle** | `windows/OpenMeld.Desktop/Windows/AndroidStreamWindow.cs`, `Windows/StreamStageOverlayWindow.cs`, `Services/MirrorViewport.cs` | `AndroidStreamWindowController.swift`, `MirrorViewport.swift` | **`2400px` max cap** (`FusionSessionMaxSize = 2400`) + `1.5x` supersampling on `< 1.5x` monitors + **invariant `lockedFusionSessionDpi`** across width/height resize; `close_mode` (`"remove_task"` default vs `"minimize"` in `⋯` menu vs `"keep_handoff"`); `☀️/🌙` physical OLED blackout (auto-restore on close) + `🔒` lock main screen; `FLAG_SECURE` physical handoff/reclaim; clean header (`WxH` pill inside `⋯` menu). |
 | **Zero-Latency Hardware H.264 Decode** | `windows/OpenMeld.Native.Shell/src/d3d11_mf_renderer.cpp` | `MetalVideoRenderer.swift` (`VTDecompressionSession` + `CAMetalLayer`) | Rewrite Annex-B SPS VUI (`max_num_reorder_frames = 0`, `max_dec_frame_buffering = 1`) before `CMVideoFormatDescriptionCreateFromH264ParameterSets`; enable `RealTime` decode & `DisplayImmediately` (`0`-frame DPB latency). |
 | **Native Cursor-Following IME & Lockscreen Raw PIN Bypass** | `windows/OpenMeld.Desktop/Windows/StreamHostControl.cs`, `Windows/AndroidStreamWindow.cs` | `MeldStreamNSView.swift` (`NSTextInputClient`) | Toolbar buttons must set `refusesFirstResponder = true`; **`500ms` post-IME `Esc` suppression**; when `displayId == 0 && deviceKeyguardLocked`, bypass IME for `0..9` / `Return` and send hardware `KEYCODE_0..9` (`7..16`) / `KEYCODE_ENTER` (`66`) directly + show non-blocking HUD on `bouncer_secure == true`. |
@@ -152,7 +155,7 @@ Every frame on the transport socket uses a **7-byte Big-Endian outer header** (`
 
 ---
 
-## 4. Complete `v0.7.3` `ControlMessage` & FFI Control JSON Specification
+## 4. Complete `v0.7.4` `ControlMessage` & FFI Control JSON Specification
 
 `crates/meld-protocol/src/lib.rs` defines the typed `ControlMessage` enum (`#[serde(tag = "type", rename_all = "snake_case")]`), and `crates/meld-ffi/src/lib.rs` (`meld_post_control_json` / `SessionEvent::RawControlJson`) additionally forwards any valid JSON object carrying `"type"` losslessly in both directions while synthesizing local FFI lifecycle notifications (`adb_devices_changed`, `session_disconnected`).
 
@@ -182,7 +185,7 @@ Every frame on the transport socket uses a **7-byte Big-Endian outer header** (`
      { "type": "session_disconnected", "serial": "R9TX405TZDP", "reason": "early eof" }
      ```
 
-### B. Handshake & Zero-Polling Device Telemetry (`v0.7.3`)
+### B. Handshake & Zero-Polling Device Telemetry (`v0.7.4`)
 
 1. **`desktop_hello`** (Host -> Android):
    `{"type":"desktop_hello","client_name":"OpenMeld","platform":"macos","protocol_version":1,"auth_token":null}`
@@ -232,7 +235,7 @@ Every frame on the transport socket uses a **7-byte Big-Endian outer header** (`
    - **`lock_main_display`**: `{"type":"lock_main_display"}` (raw control JSON routed on `displayControlExecutor`)
      - Releases only `Display 0`'s keep-awake lock, invokes `IWindowManager.lockNow(null)` + `KEYCODE_SLEEP (223)` on `Display 0`, and keeps all active Fusion VirtualDisplays (`display_id > 0`) awake and unlocked.
 
-### C. Multi-Window Display Lifecycle, `2400px` Invariant DPI & `close_mode` (`v0.6.2`–`v0.7.3`)
+### C. Multi-Window Display Lifecycle, `2400px` Invariant DPI & `close_mode` (`v0.6.2`–`v0.7.4`)
 
 1. **Main Phone Screen Mirror (`display_id == 0`)**:
    - **`open_main_display`**: `{"type":"open_main_display","max_size":1600,"bitrate_bps":10000000,"max_fps":60}`
@@ -261,7 +264,7 @@ Every frame on the transport socket uses a **7-byte Big-Endian outer header** (`
    - **`resize_virtual_display`** (latest-wins coalesced on `OpenMeldServer`):
      `{"type":"resize_virtual_display","display_id":194,"width":1080,"height":1440,"dpi":192,"pins_density":false}`
      - Keep `dpi` invariant (`lockedFusionSessionDpi`) during width/height resizes so Android never triggers `CONFIG_DENSITY (0x1000)` Activity relaunches.
-   - **`close_display` & the Three `close_mode` Semantics (`v0.7.1` / `v0.7.3`)**:
+   - **`close_display` & the Three `close_mode` Semantics (`v0.7.1`–`v0.7.4`)**:
      ```json
      { "type": "close_display", "display_id": 194, "close_mode": "remove_task" }
      ```
@@ -315,23 +318,34 @@ Every frame on the transport socket uses a **7-byte Big-Endian outer header** (`
 
 ---
 
-## 5. ADB Transport Bootstrap, Work Profile Self-Healing & WADB Handshake Rules
+## 5. ADB Transport Bootstrap, `app_process` Typeface Safety, Work Profile Self-Healing & WADB Handshake Rules
 
 All ADB operations execute natively inside `crates/meld-transport` over TCP smart-sockets (`127.0.0.1:5037`, `TCP_NODELAY`) with zero temp-file extraction:
 
-### A. Automatic On-Connect Helper APK Streaming Install & Work Profile Self-Healing (`v0.7.1`)
-1. **Single-Round-Trip 4-Flag Warm Probe (`< 50 ms`)**:
-   `AdbBridge::ensure_device_server_ready` runs one `shell,v2,raw:` probe returning `DEX_OK SOCK_OK APK_OK PROFILE_APK_OK`:
+### A. Automatic On-Connect Helper APK Streaming Install & Work Profile Self-Healing (`v0.7.1`–`v0.7.4`)
+1. **Single-Round-Trip 4-Flag Warm Probe (`< 50 ms`, `10s` High-RTT Overlay Safe)**:
+   `AdbBridge::ensure_device_server_ready` runs one `shell,v2,raw:` probe (with a `10s` timeout—and `8s` on `post_apk_cmd`—so high-RTT mesh/VPN overlay Wireless ADB links such as `Bettbox` / EasyTier / Tailscale never time out prematurely) returning `DEX_OK SOCK_OK APK_OK PROFILE_APK_OK`:
    - `DEX_OK`: `/data/local/tmp/openmeld-server.dex` exists and its `.sha256` matches the local `openmeld-server.dex`.
    - `SOCK_OK`: `@openmeld` abstract Unix domain socket is bound in `/proc/net/unix`.
-   - `APK_OK`: `/data/local/tmp/openmeld-helper.apk.sha256` matches, `dumpsys package org.openmeld.helper` reports `versionName=0.7.3`, and `pm path --user 0 org.openmeld.helper` succeeds.
+   - `APK_OK`: `/data/local/tmp/openmeld-helper.apk.sha256` matches, `dumpsys package org.openmeld.helper` reports `versionName=0.7.4`, and `pm path --user 0 org.openmeld.helper` succeeds.
    - `PROFILE_APK_OK`: every secondary Android user (`uid > 0` in `pm list users` — e.g. `壶中界`, `Island`, `Shelter`, Enterprise Work Profiles) also has `org.openmeld.helper` installed (`pm path --user <uid>`).
 2. **Zero-Temp-File Streaming APK Install & Work Profile Provisioning**:
-   - When `APK_OK == 0`, `meld-transport` streams `openmeld-helper.apk` (`versionCode=17`, `versionName=0.7.3`) directly over `exec:cmd package install -r -t -g -S <length>` (automatically handling signing-key rotation via `pm uninstall org.openmeld.helper` + retry if needed) and starts `org.openmeld.helper/.MeldBridgeService`.
+   - When `APK_OK == 0`, `meld-transport` streams `openmeld-helper.apk` (`versionCode=18`, `versionName=0.7.4`) directly over `exec:cmd package install -r -t -g -S <length>` (automatically handling signing-key rotation via `pm uninstall org.openmeld.helper` + retry if needed) and starts `org.openmeld.helper/.MeldBridgeService`.
    - When `PROFILE_APK_OK == 0` (or after updating `User 0`), `meld-transport` executes `WORK_PROFILE_HELPER_PROVISION_SHELL_CMD` (`cmd package install-existing --user <uid> org.openmeld.helper` / `pm install-existing --user <uid>`). For any ROM that blocks `install-existing` (`MISSING_UID:<uid>`), `meld-transport` automatically falls back to direct streaming APK installation (`exec:cmd package install -r -t -g --user <uid> -S <length>`).
    - Inside `OpenMeldServer`, `ShellAttributionContext.ensureHelperProvisionedAcrossProfiles()` auto-grants runtime permissions, `MANAGE_EXTERNAL_STORAGE` / `SYSTEM_ALERT_WINDOW` AppOps, and `appwidget grantbind` for each `userId >= 0`, kicks `--user <uid> .MeldBridgeService`, and enables `MeldInputMethodService` per Work Profile without mutating `User 0`'s IME lease.
 
-### B. WADB Zombie `offline` Transport Purge & `CNXN / RSA AUTH` (`6s` / `22s`) Handshake (`v0.6.4`)
+### B. LineageOS / Android 15 `userdebug` `app_process` `libhwui.so` `gDefaultTypeface` Invariant & Zero-Subprocess Smart-Socket `shell:` Fallback (`v0.7.4`)
+1. **Why Standalone `app_process` Must Explicitly Initialize `Typeface` (`OpenMeldServer.ensureSystemTypefaceInitialized()`)**:
+   - Normal Android apps fork from Zygote, where `ZygoteInit.preload()` initializes `android.graphics.Typeface` and populates `libhwui.so`'s global C++ `gDefaultTypeface`.
+   - `OpenMeldServer` runs inside standalone CLI `app_process` (`UID 2000`), where `Typeface.<clinit>` has **never** run (`gDefaultTypeface == nullptr`). On Android 14/15 (`API 34/35`), AOSP `LauncherActivityInfo.getLabel()` calls `LauncherActivityInfo.isVisible()` -> `new Paint().hasGlyph(...)` (`new Paint()` passes `src == nullptr` into JNI without loading `Typeface.class`). On LineageOS / AOSP `userdebug` builds (e.g. LineageOS 22.2 Android 15), `libhwui.so` (`MinikinUtils::doLayout`) enforces `LOG_ALWAYS_FATAL_IF(src == nullptr && gDefaultTypeface == nullptr)`, terminating `app_process` immediately with an uncatchable native `SIGABRT` (manifesting on the desktop as a repeating 2-second `I/O error: early eof` disconnect loop).
+   - **Mandatory Server Bootstrap & Label Resolution Invariant**:
+     - `OpenMeldServer.ensureSystemTypefaceInitialized()` executes idempotently at the very start of `OpenMeldServer.main(String[] args)` (immediately after `Looper.prepareMainLooper()`, **before** `ShellAttributionContext.acquire()` or `new OpenMeldServer(...)`) and at the entry of `FileAndPackageEngine` / `collectAndCacheLaunchableApps()`: it reflectively invokes `Typeface.loadPreinstalledSystemFontMap()`, touches `Typeface.DEFAULT` and `Typeface.SANS_SERIF`, and verifies `Typeface.sDefaultTypeface` (falling back to reflective `loadSystemFonts()` / `initSystemDefaultTypefaces()` / `Typeface.createFromFile("/system/fonts/Roboto-Regular.ttf")` + `Typeface.setDefault(...)`), guaranteeing `libhwui.so` `gDefaultTypeface != nullptr` across all server threads.
+     - `FileAndPackageEngine` resolves app labels via `lai.getActivityInfo().loadLabel(pm)` -> `ai.loadLabel(pm)` first (falling back to `lai.getLabel()` only if empty), bypassing per-package `Paint.hasGlyph()` JNI text-layout work during catalog prewarm.
+2. **Pure Smart-Socket `shell:` Fallback (`AdbBridge::smart_shell_v1`) for Third-Party ADB (`QtScrcpy`) Coexistence**:
+   - Whenever `smart_shell_v2` (`shell,v2,raw:`) fails on an older `adbd` or custom transport in `enforce_minimum_safe_volume` or `ensure_device_server_ready`, `AdbBridge` attempts **`AdbBridge::smart_shell_v1`** (`smart_open_transport(serial, "shell:<command>")` directly over TCP `127.0.0.1:5037`) **before** ever falling back to a CLI `adb` subprocess (`self.run_adb(...)`).
+   - Keeping shell fallbacks 100% on the `127.0.0.1:5037` smart-socket ensures OpenMeld never spawns a mismatched CLI `adb` binary that would trigger `adb server version doesn't match this client; killing...` while coexisting with `QtScrcpy` or other third-party ADB tools.
+
+### C. WADB Zombie `offline` Transport Purge & `CNXN / RSA AUTH` (`6s` / `22s`) Handshake (`v0.6.4`)
 Wireless ADB (`IP:Port`) connections frequently leave half-closed `"offline"` or `"unauthorized"` entries inside `adb server`, causing naive `adb connect` calls to return `"already connected to ..."` while subsequent transport opens fail immediately. `AdbBridge::connect_wireless` enforces a 3-stage state machine:
 1. **Pre-Connect Stale Purge**: Queries `host:devices-l`; if `host:port` is present in any non-`"device"` state (`offline`, `unauthorized`, etc.), issues `host:disconnect:<host:port>` + `100 ms` settle **before** `host:connect:<host:port>`.
 2. **False `"already connected"` Recovery**: If `adb server` replies `"already connected"` while `host:devices-l` still does not show `"device"`, forces `host:disconnect:<host:port>` + `120 ms` settle + fresh `host:connect:<host:port>`.
@@ -339,11 +353,11 @@ Wireless ADB (`IP:Port`) connections frequently leave half-closed `"offline"` or
    - Waits up to **`6 seconds`** for `offline -> device` handshake completion (performing one automatic `+2.2 s` disconnect/reconnect retry if stuck in `offline`).
    - Automatically extends the deadline to **`22 seconds`** as soon as `"unauthorized"` is observed, giving the user time to check *"Always allow from this computer"* and tap *"Allow"* on the phone screen during a single click.
 
-### C. Mandatory Zero-Disk-Write, Zero-Idle-CPU & Silent Audio Safety Budget (`v0.6.0`–`v0.7.3`)
+### D. Mandatory Zero-Disk-Write, Zero-Idle-CPU & Silent Audio Safety Budget (`v0.6.0`–`v0.7.4`)
 1. **`0.0000%` Steady-State Idle CPU**: Zero periodic polling timers for ADB device discovery (`host:track-devices-l`), Android telemetry (`device_telemetry_changed`), video flow control (demand-only `frame_ack`), or launch watchdogs; stop animations when hidden; release audio output after `2.0 s` of silence.
 2. **`0` Unnecessary Disk Writes**:
    - `OpenMeldServer` launches with `>/dev/null 2>&1` (deleting legacy `/data/local/tmp/openmeld-server.log` and `app_icons_96_v1.dat`).
    - Desktop clients decode `icon_png_b64` strictly into RAM bitmaps (never writing per-app PNG caches to disk) and hold clipboard images in RAM until an explicit file drag-out occurs.
-   - Preferences flush only after content dirty-check + `600 ms` debounce; FileProvider / Cloud Files skip metadata updates when `(size, modified_ms)` match.
+   - Preferences flush only after content dirty-check + `600 ms` debounce, and `MeldPreferences.DeviceHistory` enforces a **5-minute (`300,000 ms`) top-entry churn guard** (skipping dirty-mark/disk writes when `(Serial, Model, TransportType)` is already at index `0` within 5 minutes); FileProvider / Cloud Files skip metadata updates when `(size, modified_ms)` match.
 3. **Silent Mandatory Audio Safety (`meld_enforce_safe_min_volume`)**:
    - Before enabling media audio or 16 kHz call voice, clamp Android `STREAM_MUSIC (3)` and `STREAM_VOICE_CALL (0)` to `1/15` via `meld_enforce_safe_min_volume` (which executes `cmd audio set-stream-volume <stream> 1 0` with `flags = 0` so **zero** `FLAG_SHOW_UI` volume popup appears on `Display 0`) and initialize host audio gain to `0.02` (`2%`).

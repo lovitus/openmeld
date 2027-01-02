@@ -1,9 +1,9 @@
-# OpenMeld macOS 15+ Native Porting Master Playbook (`v0.7.3` Specification)
+# OpenMeld macOS 15+ Native Porting Master Playbook (`v0.7.4` Specification)
 
-This directory—together with [`../ARCHITECTURE_AND_PROTOCOL.md`](../ARCHITECTURE_AND_PROTOCOL.md)—contains the complete, module-by-module engineering specification for building the native **macOS 15+ (Sequoia & later)** OpenMeld client using **Swift 6 + AppKit/SwiftUI + Metal + VideoToolbox + FileProvider + CoreMediaIO**, reusing **100% of the existing Rust core (`libmeld_ffi.dylib` + `openmeld-mcp-server`) and Android payloads (`openmeld-server.dex` + `openmeld-helper.apk`, `v0.7.3` / `versionCode=17`)**.
+This directory—together with [`../ARCHITECTURE_AND_PROTOCOL.md`](../ARCHITECTURE_AND_PROTOCOL.md)—contains the complete, module-by-module engineering specification for building the native **macOS 15+ (Sequoia & later)** OpenMeld client using **Swift 6 + AppKit/SwiftUI + Metal + VideoToolbox + FileProvider + CoreMediaIO**, reusing **100% of the existing Rust core (`libmeld_ffi.dylib` + `openmeld-mcp-server`) and Android payloads (`openmeld-server.dex` + `openmeld-helper.apk`, `v0.7.4` / `versionCode=18`)**.
 
 > **Read First for AI & Human Engineers Starting macOS**:
-> 1. Read [`../ARCHITECTURE_AND_PROTOCOL.md`](../ARCHITECTURE_AND_PROTOCOL.md) for the **Windows (`windows/`) → macOS 1:1 Reference File Map**, `0x4F4D` binary wire protocol, `v0.7.3` `ControlMessage` contracts, Work Profile `(package_name, user_id)` rules, and mandatory **`0.0000%` idle CPU / `0` unnecessary disk write** invariants.
+> 1. Read [`../ARCHITECTURE_AND_PROTOCOL.md`](../ARCHITECTURE_AND_PROTOCOL.md) for the **Windows (`windows/`) → macOS 1:1 Reference File Map**, `0x4F4D` binary wire protocol, `v0.7.4` `ControlMessage` contracts, Work Profile `(package_name, user_id)` rules, and mandatory **`0.0000%` idle CPU / `0` unnecessary disk write** invariants.
 > 2. Do **not** rewrite protocol framing, ADB smart-socket bootstrap, hotplug tracking, WADB handshakes, Work Profile APK self-healing, VFS caching, APK/XAPK parsing, or MCP tools in Swift—link directly against `libmeld_ffi.dylib` using the canonical header [`../../crates/meld-ffi/include/openmeld_ffi.h`](../../crates/meld-ffi/include/openmeld_ffi.h).
 
 ---
@@ -19,7 +19,7 @@ Create `macos/OpenMeld.xcodeproj` with **4 targets** sharing Apple Developer App
 | `OpenMeldCameraExt` | `org.openmeld.macos.cameraextension` | CoreMediaIO System Extension (`com.apple.system-extension.cmio`) | `CoreMediaIO`, `CoreVideo`, `VideoToolbox` |
 | `OpenMeldQuickLook` | `org.openmeld.macos.quicklook` | Quick Look Preview Extension (`QLPreviewProvider`) for `.apk/.apks/.apkm/.xapk` | `QuickLookUI` |
 
-### Self-Contained Bundled macOS `adb` & Android Payloads (`v0.7.0` + `v0.7.3`)
+### Self-Contained Bundled macOS `adb` & Android Payloads (`v0.7.0` + `v0.7.4`)
 
 End users on clean Macs must **never** be asked to install Xcode Command Line Tools, Homebrew, or Android Studio `platform-tools`. Bundle the official Google macOS universal/arm64 `adb` binary directly alongside `openmeld-server.dex` and `openmeld-helper.apk` inside `Contents/Resources/Payload/`:
 
@@ -33,8 +33,8 @@ OpenMeld.app/
     │   └── libmeld_ffi.dylib                # Universal Rust FFI library
     └── Resources/
         ├── Payload/
-        │   ├── openmeld-server.dex          # v0.7.3 UID 2000 Android server
-        │   ├── openmeld-helper.apk          # v0.7.3 (versionCode=17) companion APK
+        │   ├── openmeld-server.dex          # v0.7.4 UID 2000 Android server
+        │   ├── openmeld-helper.apk          # v0.7.4 (versionCode=18) companion APK
         │   └── platform-tools/
         │       └── adb                      # Official macOS adb (chmod +x, codesigned)
         └── web/                             # Static assets for meld_start_web_host
@@ -45,7 +45,7 @@ OpenMeld.app/
 
 ---
 
-## 2. Canonical C Bridging Header & `MeldEngineBridge.swift` (`v0.7.3`)
+## 2. Canonical C Bridging Header & `MeldEngineBridge.swift` (`v0.7.4`)
 
 Include the repository's canonical header directly in `macos/OpenMeld/OpenMeld-Bridging-Header.h`:
 
@@ -54,9 +54,9 @@ Include the repository's canonical header directly in `macos/OpenMeld/OpenMeld-B
 #include "../../crates/meld-ffi/include/openmeld_ffi.h"
 ```
 
-### Critical `v0.7.3` FFI, Hotplug & Session Recovery Contracts
+### Critical `v0.7.4` FFI, Hotplug & Session Recovery Contracts
 
-1. **Handling `serial_utf8 == ""` -> `"adb_devices_changed"` Zero-Polling Hotplug Callback (`v0.7.0` + `v0.7.3`)**:
+1. **Handling `serial_utf8 == ""` -> `"adb_devices_changed"` Zero-Polling Hotplug Callback (`v0.7.0` + `v0.7.4`)**:
    - On `meld_engine_create(27183)`, `meld-ffi` spawns an event-driven ADB smart-socket watcher (`host:track-devices-l` on `127.0.0.1:5037`, `0.00%` idle CPU).
    - Whenever a USB cable is plugged/unplugged, a WADB endpoint connects, or a phone transitions from `"unauthorized"` to `"device"`, `meld-ffi` invokes `OnControlJsonCallback` with **`serial_utf8 == ""` (empty string!)** and `control_json_utf8 == "{\"type\":\"adb_devices_changed\",\"devices\":[...]}"`.
    - **`MeldEngineBridge.swift` MUST check `type == "adb_devices_changed"` BEFORE filtering on `!serial.isEmpty`**:
@@ -100,9 +100,9 @@ Include the repository's canonical header directly in `macos/OpenMeld/OpenMeld-B
 
 ---
 
-## 3. Main Utility Panel UX: Multi-Device Gating, First-Page Scan/WADB & 3-Pill Telemetry (`v0.7.2`–`v0.7.3`)
+## 3. Main Utility Panel UX: Multi-Device Gating, `"历史设备"` Persisted History Reconnect, First-Page Scan/WADB & 3-Pill Telemetry (`v0.7.2`–`v0.7.4`)
 
-Mirror `windows/OpenMeld.Desktop/Windows/MainWindow.cs` (`352 × 664 pt` popover anchored to the Menu Bar `NSStatusItem` OR detachable standalone window):
+Mirror `windows/OpenMeld.Desktop/Windows/MainWindow.cs` and `Services/MeldPreferences.cs` (`352 × 664 pt` popover anchored to the Menu Bar `NSStatusItem` OR detachable standalone window):
 
 ### A. Strict Multi-Device `SelectedSerial` Gating (`Zero Cross-Device Bleed`)
 Maintain all live state in per-serial dictionaries inside `MeldEngineBridge`:
@@ -120,18 +120,34 @@ Maintain all live state in per-serial dictionaries inside `MeldEngineBridge`:
   3. Swap the foreground handoff banner (`"手机正在使用：<App>"`) and storage donut/drill-down view strictly to `newSerial`'s cached state (hiding transfer/cache banners from the previous device).
   4. If `newSerial` is already session-active, refresh `list_apps_request`; if `newSerial` is in ADB `"device"` state (or a WADB `ip:port` without an active failure), auto-connect it.
 
-### B. Device Switcher Bar, First-Page `↻ 扫描`, 3-State Guidance Card & Manual WADB Card
-1. **Device Switcher Row**: `[Device NSPopUpButton]` + **`[↻ 扫描]`** (`scanAndConnectDevicesFromUiAsync()`) + **`[⚡]`** (connect/refresh `selectedSerial`) + tab-contextual accessory (`[融合窗 / 主屏开]` toggle on Apps tab; `[清空通知]` double-tap confirm on Notifications tab).
-2. **Apps Tab 3-State Empty/Loading Card (`AppsEmptyStateKind`)**:
+### B. Device Switcher Bar, `"历史设备"` Persisted History Flyout (Left of `"扫描"`), 3-State Guidance Card & Manual WADB Card (`v0.7.4`)
+1. **5-Column Device Switcher Row (`[Device Picker] [历史设备] [↻ 扫描] [⚡] [Accessory]`)**:
+   - **Col 0 (`*`)**: `[Device NSPopUpButton]`
+   - **Col 1 (`Auto`, directly LEFT of `↻ 扫描`)**: **`[历史设备]`** capsule button (SF Symbol `clock.arrow.circlepath` + `"历史设备"`, tooltip `"历史连接设备（设备不在列表或无线离线时，可一键重连）"`), opening the **Persisted ADB Device History** menu (`openDeviceHistoryMenu`).
+   - **Col 2 (`Auto`)**: **`[↻ 扫描]`** (`scanAndConnectDevicesFromUiAsync()`).
+   - **Col 3 (`Auto`)**: **`[⚡]`** (connect/refresh `selectedSerial`).
+   - **Col 4 (`Auto`)**: Tab-contextual accessory (`[融合窗 / 主屏开]` toggle on Apps tab; `[清空通知]` double-tap confirm on Notifications tab).
+2. **`MeldPreferencesStore.deviceHistory` Persistence, 5-Minute Zero-Disk-Churn Guard & 1-Click Wireless Reconnect (`v0.7.4` Parity with `MeldPreferences.DeviceHistory`)**:
+   - **Schema & Cap**: Persist `deviceHistory: [DeviceHistoryEntry]` (`serial: String`, `model: String`, `transportType: String`, `lastSeenUnixMs: Int64`), capped at **`32` entries** sorted descending by `lastSeenUnixMs`.
+   - **Automatic Recording**: Call `upsertDeviceHistory(serial:model:transportType:)` whenever `meld_connect_usb_device` / `meld_connect_wireless_adb` / `meld_connect_tcp_endpoint` succeeds, whenever `device_hello` arrives, and for every `"device"`-state entry in `adb_devices_changed` / `meld_list_adb_devices_json`. Normalize `model` (`_` -> `-`), and **preserve existing non-empty `model` names** if a subsequent call passes an empty model or bare `IP:Port` equal to `serial`.
+   - **5-Minute (`300,000 ms`) Zero-Disk-Churn Guard**: If `deviceHistory.first` already matches `serial` (case-insensitive), `model`, and `transportType`, and `(nowUnixMs - first.lastSeenUnixMs) < 300_000`, **return immediately without marking preferences dirty or writing to disk** (`0` redundant disk writes during hotplug or repeated scans!). Otherwise move/upsert to index `0`, trim to `32`, and schedule the `600 ms` debounced preference save.
+   - **Flyout Menu Items & 1-Click Offline Wireless Reconnect**:
+     - If empty: show disabled `"暂无历史连接记录"`.
+     - For each entry (merging any currently online picker devices not yet saved), display `"<DisplayName> (<serial>)"` (using user nickname if set, else `model`) with right-aligned status hint:
+       - `isOnline` (session-active or ADB state == `"device"`): **`"● 在线 · 切换"`** -> selects `entry.serial` in the picker and calls `handleSelectedDeviceSwitched()` / `connectSelectedDevice(fetchApps: true)`.
+       - `!isOnline && entry.serial.contains(":")` (offline/unlisted Wireless ADB `IP:Port`): **`"↻ 无线重连"`** -> updates header status (`"正在重连历史无线设备 \(displayName) (\(entry.serial))..."`), pre-fills the WADB `IP:Port` field with `entry.serial`, runs `meld_connect_wireless_adb` + `meld_connect_usb_device`, refreshes and selects `entry.serial` in the device picker, updates the emerald status dot + 3-pill telemetry strip, and requests `list_apps_request` (`bypassDedupe: true`)!
+       - `!isOnline && !entry.serial.contains(":")` (unplugged USB device): **`"USB 离线"`** -> runs `scanAndConnectDevicesFromUiAsync()`, surfacing `"未检测到 USB 设备 \(displayName)，请检查数据线或使用无线 IP 连接"` if still unplugged.
+     - Below a separator: **`"移除单条历史记录"`** submenu (`removeDeviceHistory(serial)`), **`"清空离线设备记录"`** (`clearOfflineDeviceHistory(onlineSerials)`), and **`"手动输入新无线 IP:端口..."`** (switches to Devices tab and focuses the WADB `IP:Port` input field).
+3. **Apps Tab 3-State Empty/Loading Card (`AppsEmptyStateKind`)**:
    - `.hidden`: rendered app tile count `> 0`.
    - `.loadingApps`: `selectedSerial` is connecting or awaiting `list_apps_response` -> show calm `"正在同步应用列表与高清图标..."` card.
-   - `.disconnectedGuide`: no active session -> show onboarding card explaining USB debugging (including Xiaomi `"USB 调试(安全设置)"`) with **`[扫描设备]`** and **`[前往「设备」页无线连接]`** buttons.
+   - `.disconnectedGuide`: no active session -> show onboarding card explaining USB debugging (including Xiaomi `"USB 调试(安全设置)"`) with **`[扫描设备]`**, **`[从历史设备重连]`** (shown whenever `deviceHistory` contains any wireless `IP:Port` entry, opening the same `openDeviceHistoryMenu`), and **`[前往「设备」页无线连接]`** buttons.
    - `.noSearchMatch`: active session with non-empty search query matching `0` apps -> show `"未找到匹配的应用（可使用下方快捷指令直接发送到手机）"` above smart URL / phone-dial / send-to-clipboard action rows.
-3. **Devices Tab Manual WADB `IP:Port` Connect Card**:
+4. **Devices Tab Manual WADB `IP:Port` Connect Card**:
    - Provide a direct input field (`"例如 192.168.234.135:5555 或 192.168.234.135"`, auto-appending `:5555` when no port is typed, supporting `Return` to submit) above the scannable Wi-Fi ADB QR / 6-digit pairing card and 12-char `ConnectCode` P2P card.
    - While `meld_connect_wireless_adb` + `meld_connect_usb_device` runs (which purges zombie `offline` transports and waits `6s` / `22s` for `CNXN` + RSA `AUTH`), show `"正在连接并完成 ADB 握手（首次连接请留意手机屏幕弹出的「允许调试」授权框）..."`, and format `unauthorized` / `offline` errors into actionable guidance with a `[重连设备]` button on the device card.
 
-### C. Homepage 3-Pill Live Device Telemetry & Quick Control Strip (`v0.7.3`)
+### C. Homepage 3-Pill Live Device Telemetry & Quick Control Strip (`v0.7.4`)
 Render a compact 3-column strip directly beneath the Device Switcher whenever `!selectedSerial.isEmpty && isSessionActive`, driven with **zero polling** by `device_hello`, `device_telemetry_changed`, `display_power_changed` (`display_id == 0`), and `keyguard_state_changed` (`display_id == 0`):
 
 | Pill | States & Visual Tone | Click Action |
@@ -149,7 +165,7 @@ Render a compact 3-column strip directly beneath the Device Switcher whenever `!
 2. **Zero Unnecessary Disk Writes & `0.0000%` Steady-State Idle CPU (`v0.6.0+` Mandatory Gate)**:
    - **App Icons**: Decode `icon_png_b64` from `list_apps_response` directly into in-memory `NSImage` instances keyed by `"\(serial):\(packageName)#\(userId)"`. **Never** write per-app `.png` files into `~/Library/Caches` (and delete any legacy disk icon/clipboard temp folders once on startup).
    - **Clipboard**: Keep incoming PNG clipboard payloads in memory (`Data`); materialize a temp file **only** on explicit `NSFilePromiseProvider` drag-out to Finder.
-   - **Preferences**: Dirty-check serialized JSON/plist state and debounce writes (`600 ms`).
+   - **Preferences & Device History**: Dirty-check serialized JSON/plist state, enforce the 5-minute (`300,000 ms`) top-entry churn guard on `deviceHistory` updates, and debounce writes (`600 ms`).
    - **Timers & Animations**: Zero periodic timers when idle or viewing a static Android frame; pause media waveform / loading animations whenever hidden or paused.
 
 ---
@@ -181,7 +197,7 @@ Render a compact 3-column strip directly beneath the Device Switcher whenever `!
      target/x86_64-apple-darwin/release/openmeld-mcp-server \
      -output macos/Libraries/openmeld-mcp-server
 
-   # 2. Fetch & stage official Google macOS platform-tools/adb + v0.7.3 Android payloads
+   # 2. Fetch & stage official Google macOS platform-tools/adb + v0.7.4 Android payloads
    curl -fsSL https://dl.google.com/android/repository/platform-tools-latest-darwin.zip -o /tmp/pt-darwin.zip
    unzip -q -o /tmp/pt-darwin.zip "platform-tools/adb" -d /tmp/pt-extract
    cp /tmp/pt-extract/platform-tools/adb macos/Payload/platform-tools/adb

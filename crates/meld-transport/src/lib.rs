@@ -31,7 +31,7 @@ pub const REMOTE_APK_SHA256_PATH: &str = "/data/local/tmp/openmeld-helper.apk.sh
 pub const LEGACY_REMOTE_LOG_PATH: &str = "/data/local/tmp/openmeld-server.log";
 pub const LEGACY_REMOTE_ICON_CACHE_PATH: &str = "/data/local/tmp/OpenMeldLock/app_icons_96_v1.dat";
 pub const SERVER_MAIN_CLASS: &str = "org.openmeld.server.OpenMeldServer";
-pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.7.3";
+pub const HELPER_EXPECTED_VERSION_NAME: &str = "0.7.4";
 /// Bulk `FileChunk` slice cap (`32 KiB`) so an in-flight chunk yields to `InputFast` in `< 0.5 ms`.
 pub const FILE_CHUNK_SLICE_BYTES: usize = 32 * 1024;
 
@@ -867,6 +867,26 @@ impl AdbBridge {
         adb_smart_read_status(&mut stream).await
     }
 
+    /// Executes a command over legacy ADB Shell v1 (`shell:<cmd>`) directly over `127.0.0.1:5037`
+    /// and reads stdout to EOF under `timeout` without spawning an `adb` CLI subprocess.
+    pub async fn smart_shell_v1(
+        &self,
+        serial: &str,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<String> {
+        tokio::time::timeout(timeout, async {
+            let mut stream = self
+                .smart_open_transport(serial, &format!("shell:{command}"))
+                .await?;
+            let mut out_buf = Vec::new();
+            stream.read_to_end(&mut out_buf).await?;
+            Ok::<String, anyhow::Error>(String::from_utf8_lossy(&out_buf).into_owned())
+        })
+        .await
+        .context("ADB shell v1 timed out")?
+    }
+
     /// Executes a command over ADB Shell v2 (`shell,v2,raw:<cmd>`, 5-byte LE framing) directly over `127.0.0.1:5037`.
     pub async fn smart_shell_v2(
         &self,
@@ -1175,6 +1195,10 @@ impl AdbBridge {
             .smart_shell_v2(serial, SAFE_VOLUME_CLAMP_SHELL_CMD, &[], Duration::from_secs(4))
             .await
             .is_err()
+            && self
+                .smart_shell_v1(serial, SAFE_VOLUME_CLAMP_SHELL_CMD, Duration::from_secs(4))
+                .await
+                .is_err()
         {
             let _ = self
                 .run_adb(Some(serial), &["shell", SAFE_VOLUME_CLAMP_SHELL_CMD])
@@ -1183,18 +1207,19 @@ impl AdbBridge {
         Ok(())
     }
 
-    /// Ensures `openmeld-server.dex` and `openmeld-helper.apk` (`versionName == 0.7.3`) are up to date
+    /// Ensures `openmeld-server.dex` and `openmeld-helper.apk` (`versionName == 0.7.4`) are up to date
     /// across both primary `User 0` and any secondary Work Profiles (`uid > 0`), and that `@openmeld`
     /// abstract Unix socket is listening.
     ///
     /// Fast warm path (`< 50 ms`): performs a single combined 4-flag readiness probe
-    /// (`DEX_OK SOCK_OK APK_OK PROFILE_APK_OK`) over `shell,v2,raw:`. When DEX SHA-256, User 0 APK
-    /// SHA-256 + `versionName=0.7.3` + `pm path --user 0`, all secondary user `pm path --user <uid>`, and
+    /// (`DEX_OK SOCK_OK APK_OK PROFILE_APK_OK`) over `shell,v2,raw:` (with legacy `shell:` smart-socket
+    /// fallback over `127.0.0.1:5037` before any CLI subprocess). When DEX SHA-256, User 0 APK
+    /// SHA-256 + `versionName=0.7.4` + `pm path --user 0`, all secondary user `pm path --user <uid>`, and
     /// `@openmeld` all match and `!force_restart`, returns immediately without re-pushing DEX or restarting
     /// `OpenMeldServer`. Whenever `openmeld-server.dex` changed (or `force_restart` is true), cleanly
     /// terminates the older server (`pkill -f` + `pkill -9 -f`) + any legacy `openmeld_ime_watchdog`
     /// processes, waits for the old `@openmeld` socket to vanish, pushes the updated DEX + `.sha256`,
-    /// installs/repairs the `0.7.3` helper APK on User 0 and all Work Profiles (`install-existing` with
+    /// installs/repairs the `0.7.4` helper APK on User 0 and all Work Profiles (`install-existing` with
     /// `--user <uid>` streaming fallback), and launches the updated DEX with `>/dev/null 2>&1` (`0` Android flash disk writes).
     pub async fn ensure_device_server_ready(
         &self,
@@ -1240,10 +1265,16 @@ impl AdbBridge {
             apk_bundle.as_ref().map(|(_, _, sha)| sha.as_str()),
         );
 
-        let (probe_out, _, _) = self
-            .smart_shell_v2(serial, &probe_cmd, &[], Duration::from_secs(8))
+        let probe_out = match self
+            .smart_shell_v2(serial, &probe_cmd, &[], Duration::from_secs(10))
             .await
-            .unwrap_or_default();
+        {
+            Ok((stdout, _, _)) => stdout,
+            Err(_) => self
+                .smart_shell_v1(serial, &probe_cmd, Duration::from_secs(10))
+                .await
+                .unwrap_or_default(),
+        };
         let (dex_ok, sock_ok, apk_ok, profile_apk_ok) = parse_device_readiness_probe(&probe_out);
 
         if !force_restart && dex_ok && sock_ok && apk_ok && profile_apk_ok {
@@ -1286,6 +1317,10 @@ impl AdbBridge {
                 .smart_shell_v2(serial, &cleanup_cmd, &[], Duration::from_secs(6))
                 .await
                 .is_err()
+                && self
+                    .smart_shell_v1(serial, &cleanup_cmd, Duration::from_secs(6))
+                    .await
+                    .is_err()
             {
                 let _ = self.run_adb(Some(serial), &["shell", &cleanup_cmd]).await;
             }
@@ -1317,9 +1352,13 @@ impl AdbBridge {
             let write_dex_sha_cmd =
                 format!("printf '%s' '{dex_sha256}' > {REMOTE_DEX_SHA256_PATH}");
             if self
-                .smart_shell_v2(serial, &write_dex_sha_cmd, &[], Duration::from_secs(3))
+                .smart_shell_v2(serial, &write_dex_sha_cmd, &[], Duration::from_secs(6))
                 .await
                 .is_err()
+                && self
+                    .smart_shell_v1(serial, &write_dex_sha_cmd, Duration::from_secs(6))
+                    .await
+                    .is_err()
             {
                 let _ = self
                     .run_adb(Some(serial), &["shell", &write_dex_sha_cmd])
@@ -1338,14 +1377,16 @@ impl AdbBridge {
                     .is_ok();
                 if !installed_ok {
                     // Handle keystore rotation from older CI builds cleanly
-                    let _ = self
-                        .smart_shell_v2(
-                            serial,
-                            "pm uninstall org.openmeld.helper >/dev/null 2>&1 || true",
-                            &[],
-                            Duration::from_secs(8),
-                        )
-                        .await;
+                    let uninstall_cmd = "pm uninstall org.openmeld.helper >/dev/null 2>&1 || true";
+                    if self
+                        .smart_shell_v2(serial, uninstall_cmd, &[], Duration::from_secs(8))
+                        .await
+                        .is_err()
+                    {
+                        let _ = self
+                            .smart_shell_v1(serial, uninstall_cmd, Duration::from_secs(8))
+                            .await;
+                    }
                     let mut retry_cursor = std::io::Cursor::new(apk_bytes.as_slice());
                     installed_ok = self
                         .smart_install_apk_stream(serial, &mut retry_cursor, apk_len, "-g")
@@ -1366,9 +1407,13 @@ impl AdbBridge {
                          am startservice -n org.openmeld.helper/.MeldBridgeService >/dev/null 2>&1 || true"
                     );
                     if self
-                        .smart_shell_v2(serial, &post_apk_cmd, &[], Duration::from_secs(4))
+                        .smart_shell_v2(serial, &post_apk_cmd, &[], Duration::from_secs(8))
                         .await
                         .is_err()
+                        && self
+                            .smart_shell_v1(serial, &post_apk_cmd, Duration::from_secs(8))
+                            .await
+                            .is_err()
                     {
                         let _ = self.run_adb(Some(serial), &["shell", &post_apk_cmd]).await;
                     }
@@ -1387,13 +1432,23 @@ impl AdbBridge {
                 .await
             {
                 Ok((stdout, _, _)) => stdout,
-                Err(_) => self
-                    .run_adb(
-                        Some(serial),
-                        &["shell", WORK_PROFILE_HELPER_PROVISION_SHELL_CMD],
+                Err(_) => match self
+                    .smart_shell_v1(
+                        serial,
+                        WORK_PROFILE_HELPER_PROVISION_SHELL_CMD,
+                        Duration::from_secs(12),
                     )
                     .await
-                    .unwrap_or_default(),
+                {
+                    Ok(stdout) => stdout,
+                    Err(_) => self
+                        .run_adb(
+                            Some(serial),
+                            &["shell", WORK_PROFILE_HELPER_PROVISION_SHELL_CMD],
+                        )
+                        .await
+                        .unwrap_or_default(),
+                },
             };
 
             let missing_uids = parse_missing_profile_uids(&prov_out);
@@ -1442,9 +1497,28 @@ impl AdbBridge {
                  done; \
                  exit 1"
             );
-            let (launch_out, launch_err, launch_rc) = self
+            let (launch_out, launch_err, launch_rc) = match self
                 .smart_shell_v2(serial, &launch_script, &[], Duration::from_secs(12))
-                .await?;
+                .await
+            {
+                Ok(res) => res,
+                Err(_) => match self
+                    .smart_shell_v1(serial, &launch_script, Duration::from_secs(12))
+                    .await
+                {
+                    Ok(v1_out) => {
+                        let rc: u8 = if v1_out.contains("OPENMELD_READY") { 0 } else { 1 };
+                        (v1_out, String::new(), rc)
+                    }
+                    Err(_) => {
+                        let cli_out = self
+                            .run_adb(Some(serial), &["shell", &launch_script])
+                            .await?;
+                        let rc: u8 = if cli_out.contains("OPENMELD_READY") { 0 } else { 1 };
+                        (cli_out, String::new(), rc)
+                    }
+                },
+            };
             if launch_rc != 0 || !launch_out.contains("OPENMELD_READY") {
                 return Err(anyhow!(
                     "OpenMeldServer failed to bind @openmeld socket (rc={launch_rc}): {} {}",
@@ -1457,7 +1531,7 @@ impl AdbBridge {
         Ok(())
     }
 
-    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.7.3`)
+    /// Deploys `openmeld-server.dex` and verifies/installs `openmeld-helper.apk` (`versionName=0.7.4`)
     /// across User 0 and secondary Work Profiles entirely over native ADB TCP smart-sockets, starts the
     /// UID 2000 server if needed, and forwards a local TCP port to `localabstract:openmeld`.
     pub async fn bootstrap_device_server(
@@ -5165,7 +5239,7 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
 
     #[test]
     fn mandatory_volume_safety_and_helper_version_constants() {
-        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.7.3");
+        assert_eq!(HELPER_EXPECTED_VERSION_NAME, "0.7.4");
         assert_eq!(FILE_CHUNK_SLICE_BYTES, 32 * 1024);
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("cmd audio set-stream-volume 3 1 0"));
         assert!(SAFE_VOLUME_CLAMP_SHELL_CMD.contains("cmd audio set-stream-volume 0 1 0"));
@@ -5189,7 +5263,7 @@ R58N123456A            device usb:1-2 product:e1qxxx model:SM_S921B device:e1q t
     fn work_profile_readiness_probe_and_missing_uid_parser() {
         // 1) Readiness probe builder with local APK SHA-256 checks User 0 (`--user 0`) + secondary users (`uid > 0`)
         let probe_with_apk = build_device_readiness_probe_cmd("dex_sha_abc", Some("apk_sha_def"));
-        assert!(probe_with_apk.contains("versionName=0.7.3"));
+        assert!(probe_with_apk.contains("versionName=0.7.4"));
         assert!(probe_with_apk.contains("pm path --user 0 org.openmeld.helper"));
         assert!(
             probe_with_apk

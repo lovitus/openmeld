@@ -1,4 +1,4 @@
-# macOS Module 2: Finder Sidebar Mounting (`FileProvider`), Quick Look APK Preview & Work-Profile-Aware Drag-and-Drop (`v0.7.3`)
+# macOS Module 2: Finder Sidebar Mounting (`FileProvider`), Quick Look APK Preview & Work-Profile-Aware Drag-and-Drop (`v0.7.4`)
 
 Reference Windows counterparts:
 - [`windows/OpenMeld.Native.Shell/src/explorer_cloud_mount.cpp`](../../windows/OpenMeld.Native.Shell/src/explorer_cloud_mount.cpp)
@@ -30,7 +30,7 @@ On macOS 15+, `FileProvider.framework` mounts each connected Android phone/table
    - Map `NSFileProviderItemIdentifier`:
      - `.rootContainer` -> `"/storage/emulated/0"`
      - All other items -> relative POSIX path under `"/storage/emulated/0/..."`
-3. **Extension Callbacks, Exact `v0.7.3` FFI Signatures & Zero-Redundant-Disk-Write Rule (`v0.6.0+`)**:
+3. **Extension Callbacks, Exact `v0.7.4` FFI Signatures & Zero-Redundant-Disk-Write Rule (`v0.6.0+`)**:
    - `enumerateItems(for observer, startingAt page)` -> calls `meld_fs_list_dir_json(engine, serial, remotePath)` and frees the returned C string with `defer { meld_string_free(ptr) }`.
    - **Metadata Stability (`0` Unnecessary Disk Churn on Reconnect)**: Compute `NSFileProviderItemVersion(contentVersion: Data("\(size):\(modifiedMs)".utf8), metadataVersion: Data("\(name):\(modifiedMs)".utf8))` deterministically from `(size, modified_ms)` and only signal `signalEnumerator` when remote metadata actually changes—matching `explorer_cloud_mount.cpp`'s placeholder dirty-check!
    - `fetchContents(for itemIdentifier, version, request, completionHandler)` -> streams `1 MiB` chunks via:

@@ -6,6 +6,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Typeface;
 import android.hardware.display.DisplayManager;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
@@ -25,6 +26,7 @@ import org.json.JSONObject;
 
 import java.io.Closeable;
 import java.io.DataInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -62,7 +64,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * - `asyncQueryExecutor` -> parallel background pool for `list_apps_request`, `fs_*`, `storage_analyze_request`, `mcp_observe_request`.
  */
 public final class OpenMeldServer {
-    public static final String SERVER_VERSION = "0.7.3";
+    public static final String SERVER_VERSION = "0.7.4";
+    private static final Object TYPEFACE_INIT_LOCK = new Object();
+    private static volatile boolean systemTypefaceInitialized = false;
     private static final String MELD_IME_ID = ImeWatchdogMain.MELD_IME_ID;
     private static final int SOCKET_RECV_BUF_BYTES = 256 * 1024;
     private static final int SOCKET_SEND_BUF_BYTES = 512 * 1024;
@@ -205,6 +209,186 @@ public final class OpenMeldServer {
         try { sock.setSendBufferSize(SOCKET_SEND_BUF_BYTES); } catch (Throwable ignored) {}
     }
 
+    private static boolean isUsableTypeface(Typeface tf) {
+        if (tf == null) {
+            return false;
+        }
+        try {
+            Field nativeField = Typeface.class.getDeclaredField("native_instance");
+            nativeField.setAccessible(true);
+            return nativeField.getLong(tf) != 0L;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    /**
+     * Thread-safe, idempotent bootstrap for {@link Typeface} and {@code libhwui.so}'s native
+     * {@code gDefaultTypeface} in standalone {@code app_process} (where {@code ZygoteInit.preload()}
+     * never ran). Prevents {@code Assertion failed: src == nullptr && gDefaultTypeface == nullptr}
+     * ({@code SIGABRT}) on LineageOS / AOSP {@code userdebug} builds whenever {@code Paint} /
+     * {@code MinikinUtils::doLayout} runs without an explicit typeface.
+     */
+    public static void ensureSystemTypefaceInitialized() {
+        if (systemTypefaceInitialized) {
+            return;
+        }
+        synchronized (TYPEFACE_INIT_LOCK) {
+            if (systemTypefaceInitialized) {
+                return;
+            }
+            try {
+                // 1. Replicate ZygoteInit.preloadTextResources() on Android 12-16
+                try {
+                    Method m = Typeface.class.getDeclaredMethod("loadPreinstalledSystemFontMap");
+                    m.setAccessible(true);
+                    m.invoke(null);
+                } catch (Throwable ignored) {
+                }
+
+                // 2. Force Typeface.<clinit> and touch standard default Typeface singletons
+                try {
+                    Class.forName("android.graphics.Typeface", true, Typeface.class.getClassLoader());
+                } catch (Throwable ignored) {
+                }
+                Typeface def = null;
+                Typeface sans = null;
+                try {
+                    def = Typeface.DEFAULT;
+                    sans = Typeface.SANS_SERIF;
+                } catch (Throwable ignored) {
+                }
+
+                // 3. Verify sDefaultTypeface and fall back to loadSystemFonts / initSystemDefaultTypefaces / setDefault
+                Field sDef = null;
+                Typeface currentSDef = null;
+                boolean hasSDefField = false;
+                try {
+                    sDef = Typeface.class.getDeclaredField("sDefaultTypeface");
+                    sDef.setAccessible(true);
+                    hasSDefField = true;
+                    Object val = sDef.get(null);
+                    if (val instanceof Typeface) {
+                        currentSDef = (Typeface) val;
+                    }
+                } catch (Throwable ignored) {
+                }
+
+                if (!hasSDefField || !isUsableTypeface(currentSDef) || !isUsableTypeface(def)) {
+                    try {
+                        Method loadSys = Typeface.class.getDeclaredMethod("loadSystemFonts");
+                        loadSys.setAccessible(true);
+                        loadSys.invoke(null);
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        Method initDefs = Typeface.class.getDeclaredMethod("initSystemDefaultTypefaces");
+                        initDefs.setAccessible(true);
+                        initDefs.invoke(null);
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        def = Typeface.DEFAULT;
+                        sans = Typeface.SANS_SERIF;
+                    } catch (Throwable ignored) {
+                    }
+                    if (sDef != null) {
+                        try {
+                            Object val = sDef.get(null);
+                            if (val instanceof Typeface) {
+                                currentSDef = (Typeface) val;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+
+                    if (!hasSDefField || !isUsableTypeface(currentSDef)) {
+                        Typeface emptyTf = null;
+                        try {
+                            Field emptyField = Typeface.class.getDeclaredField("EMPTY");
+                            emptyField.setAccessible(true);
+                            Object rawEmpty = emptyField.get(null);
+                            if (rawEmpty instanceof Typeface) {
+                                emptyTf = (Typeface) rawEmpty;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+
+                        Typeface candidate = null;
+                        try {
+                            Field mapField = Typeface.class.getDeclaredField("sSystemFontMap");
+                            mapField.setAccessible(true);
+                            Object rawMap = mapField.get(null);
+                            if (rawMap instanceof Map) {
+                                Object mapped = ((Map<?, ?>) rawMap).get("sans-serif");
+                                if (mapped instanceof Typeface && isUsableTypeface((Typeface) mapped)) {
+                                    candidate = (Typeface) mapped;
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        if (!isUsableTypeface(candidate) && isUsableTypeface(def) && def != emptyTf) {
+                            candidate = def;
+                        }
+                        if (!isUsableTypeface(candidate) && isUsableTypeface(sans) && sans != emptyTf) {
+                            candidate = sans;
+                        }
+                        if (!isUsableTypeface(candidate)) {
+                            String[] fontPaths = new String[] {
+                                    "/system/fonts/Roboto-Regular.ttf",
+                                    "/system/fonts/RobotoStatic-Regular.ttf",
+                                    "/system/fonts/DroidSans.ttf"
+                            };
+                            for (String path : fontPaths) {
+                                try {
+                                    File fontFile = new File(path);
+                                    if (fontFile.isFile()) {
+                                        Typeface fromFile = Typeface.createFromFile(fontFile);
+                                        if (isUsableTypeface(fromFile)) {
+                                            candidate = fromFile;
+                                            break;
+                                        }
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+                        if (!isUsableTypeface(candidate) && isUsableTypeface(def)) {
+                            candidate = def;
+                        }
+                        if (isUsableTypeface(candidate)) {
+                            boolean setOk = false;
+                            try {
+                                Method setDef = Typeface.class.getDeclaredMethod("setDefault", Typeface.class);
+                                setDef.setAccessible(true);
+                                setDef.invoke(null, candidate);
+                                setOk = true;
+                            } catch (Throwable ignored) {
+                            }
+                            if (!setOk) {
+                                try {
+                                    Field nativeField = Typeface.class.getDeclaredField("native_instance");
+                                    nativeField.setAccessible(true);
+                                    long ptr = nativeField.getLong(candidate);
+                                    if (ptr != 0L) {
+                                        Method nativeSetDef = Typeface.class.getDeclaredMethod("nativeSetDefault", long.class);
+                                        nativeSetDef.setAccessible(true);
+                                        nativeSetDef.invoke(null, ptr);
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                System.err.println("[OpenMeld] Typeface bootstrap warning: " + t);
+            } finally {
+                systemTypefaceInitialized = true;
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         int tcpPort = 27185;
         for (int i = 0; i < args.length - 1; i++) {
@@ -215,6 +399,7 @@ public final class OpenMeldServer {
         if (Looper.getMainLooper() == null) {
             Looper.prepareMainLooper();
         }
+        ensureSystemTypefaceInitialized();
         // Crash recovery BEFORE mutating any settings!
         String recoveredIme = ImeWatchdogMain.recoverStaleLeaseOnStartup();
         DisplayPowerController.recoverStalePowerOffIfNeeded();
@@ -226,6 +411,7 @@ public final class OpenMeldServer {
     }
 
     public OpenMeldServer(Context systemContext, String preRecoveredUserIme) {
+        ensureSystemTypefaceInitialized();
         this.systemContext = systemContext;
         PowerManager pm = null;
         BatteryManager bm = null;

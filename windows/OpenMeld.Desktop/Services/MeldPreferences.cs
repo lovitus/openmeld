@@ -13,6 +13,8 @@ public enum CompatibilityScope
 
 public sealed record SavedSizeDip(double Width, double Height);
 
+public sealed record DeviceHistoryEntry(string Serial, string Model, string TransportType, long LastSeenUnixMs);
+
 public sealed class MeldPreferencesData
 {
     public Dictionary<string, double> PhoneHeights { get; set; } = new(StringComparer.Ordinal);
@@ -22,6 +24,7 @@ public sealed class MeldPreferencesData
     public Dictionary<string, bool> CompatibilityAppOverrides { get; set; } = new(StringComparer.Ordinal);
     public List<string> PinnedApps { get; set; } = new();
     public Dictionary<string, string> DeviceNicknames { get; set; } = new(StringComparer.Ordinal);
+    public List<DeviceHistoryEntry> DeviceHistory { get; set; } = new();
     public bool FusionModeEnabled { get; set; } = true;
     public int RightClickMode { get; set; } = 0; // 0 = 600ms Long-Press, 1 = Back
     public bool IgnoreSystemFiles { get; set; } = true;
@@ -43,6 +46,8 @@ public sealed class MeldPreferencesData
 public sealed class MeldPreferences : IDisposable
 {
     public const int DefaultSaveDebounceMs = 600;
+    public const int MaxDeviceHistoryEntries = 32;
+    public const long DeviceHistoryChurnGuardWindowMs = 300_000L;
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -113,6 +118,7 @@ public sealed class MeldPreferences : IDisposable
                     var parsed = JsonSerializer.Deserialize<MeldPreferencesData>(json, JsonOpts);
                     if (parsed != null)
                     {
+                        parsed.DeviceHistory ??= new();
                         _data = parsed;
                         _lastSavedJson = JsonSerializer.Serialize(_data, JsonOpts);
                         return;
@@ -422,6 +428,133 @@ public sealed class MeldPreferences : IDisposable
             }
         }
         Save();
+    }
+
+    private static bool DeviceSerialMatches(string a, string b) =>
+        (a.Contains(':') || b.Contains(':'))
+            ? string.Equals(a, b, StringComparison.OrdinalIgnoreCase)
+            : string.Equals(a, b, StringComparison.Ordinal);
+
+    internal static string ResolvePreferredDeviceModel(string serial, string? candidateModel, string? existingModel)
+    {
+        string normalized = (candidateModel ?? "").Trim().Replace('_', '-');
+        string prev = (existingModel ?? "").Trim();
+
+        if (string.IsNullOrWhiteSpace(normalized) || string.Equals(normalized, serial, StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(prev) ? prev : serial;
+        }
+
+        // Keep space-separated Build.MODEL (e.g. "Mi MIX 2S") when adb devices -l later reports underscored/hyphenated "Mi-MIX-2S"
+        if (!string.IsNullOrWhiteSpace(prev)
+            && prev.Contains(' ')
+            && string.Equals(prev.Replace(' ', '-'), normalized, StringComparison.OrdinalIgnoreCase))
+        {
+            return prev;
+        }
+
+        return normalized;
+    }
+
+    internal static string ResolvePreferredTransportType(string serial, string? candidateTransport, string? existingTransport)
+    {
+        string normalized = (candidateTransport ?? "").Trim().ToLowerInvariant();
+        if (!string.IsNullOrWhiteSpace(normalized))
+        {
+            return normalized;
+        }
+        if (!string.IsNullOrWhiteSpace(existingTransport))
+        {
+            return existingTransport.Trim().ToLowerInvariant();
+        }
+        return serial.Contains(':') ? "wifi" : "usb";
+    }
+
+    public IReadOnlyList<DeviceHistoryEntry> GetDeviceHistory()
+    {
+        lock (_gate)
+        {
+            if (_data.DeviceHistory.Count == 0) return Array.Empty<DeviceHistoryEntry>();
+            return _data.DeviceHistory
+                .OrderByDescending(e => e.LastSeenUnixMs)
+                .ToArray();
+        }
+    }
+
+    public void UpsertDeviceHistory(string serial, string? model = null, string? transportType = null, long? nowUnixMs = null)
+    {
+        if (string.IsNullOrWhiteSpace(serial)) return;
+        serial = serial.Trim();
+        if (!MeldClientController.IsPlausibleDeviceSerial(serial)) return;
+
+        long now = nowUnixMs ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+        lock (_gate)
+        {
+            int existingIdx = _data.DeviceHistory.FindIndex(e => DeviceSerialMatches(e.Serial, serial));
+            DeviceHistoryEntry? existing = existingIdx >= 0 ? _data.DeviceHistory[existingIdx] : null;
+
+            string resolvedModel = ResolvePreferredDeviceModel(serial, model, existing?.Model);
+            string resolvedTransport = ResolvePreferredTransportType(serial, transportType, existing?.TransportType);
+
+            // Zero-Disk-Write Churn Guard: if already at index 0 with identical Model & TransportType within 5 minutes, do NOT dirty or write!
+            if (existingIdx == 0
+                && existing != null
+                && string.Equals(existing.Model, resolvedModel, StringComparison.Ordinal)
+                && string.Equals(existing.TransportType, resolvedTransport, StringComparison.Ordinal)
+                && now >= existing.LastSeenUnixMs
+                && (now - existing.LastSeenUnixMs) < DeviceHistoryChurnGuardWindowMs)
+            {
+                return;
+            }
+
+            if (existingIdx >= 0)
+            {
+                _data.DeviceHistory.RemoveAt(existingIdx);
+            }
+
+            _data.DeviceHistory.Insert(0, new DeviceHistoryEntry(serial, resolvedModel, resolvedTransport, now));
+            _data.DeviceHistory = _data.DeviceHistory
+                .OrderByDescending(e => e.LastSeenUnixMs)
+                .Take(MaxDeviceHistoryEntries)
+                .ToList();
+        }
+
+        Save();
+    }
+
+    public bool RemoveDeviceHistory(string serial)
+    {
+        if (string.IsNullOrWhiteSpace(serial)) return false;
+        string target = serial.Trim();
+        int removed;
+        lock (_gate)
+        {
+            removed = _data.DeviceHistory.RemoveAll(e => DeviceSerialMatches(e.Serial, target));
+        }
+        if (removed > 0)
+        {
+            Save();
+            return true;
+        }
+        return false;
+    }
+
+    public int ClearOfflineDeviceHistory(IReadOnlySet<string> onlineSerials)
+    {
+        int removed;
+        lock (_gate)
+        {
+            removed = _data.DeviceHistory.RemoveAll(entry =>
+                onlineSerials == null
+                || (!onlineSerials.Contains(entry.Serial)
+                    && !onlineSerials.Any(online => !string.IsNullOrWhiteSpace(online) && DeviceSerialMatches(online.Trim(), entry.Serial))));
+        }
+        if (removed > 0)
+        {
+            Save();
+        }
+        return removed;
     }
 
     public bool FusionModeEnabled

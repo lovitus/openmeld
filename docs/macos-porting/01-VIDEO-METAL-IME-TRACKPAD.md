@@ -1,4 +1,4 @@
-# macOS Module 1: Sub-Frame VideoToolbox/Metal Decode, `2400px` Invariant-DPI Sizing, CJK IME, Lockscreen PIN & Window Lifecycle (`v0.7.3`)
+# macOS Module 1: Sub-Frame VideoToolbox/Metal Decode, `2400px` Invariant-DPI Sizing, CJK IME, Lockscreen PIN & Window Lifecycle (`v0.7.4`)
 
 Reference Windows counterparts before coding:
 - [`windows/OpenMeld.Native.Shell/src/d3d11_mf_renderer.cpp`](../../windows/OpenMeld.Native.Shell/src/d3d11_mf_renderer.cpp) (SPS VUI `max_num_reorder_frames=0` rewriter, zero-copy hardware decode & raw keycode mapper)
@@ -27,7 +27,7 @@ Without an explicit SPS VUI bitstream restriction, hardware H.264 decoders buffe
 
 ---
 
-## 2. `2400px` Fusion Cap, `1.5x` HiDPI Supersampling & Invariant Session DPI (`v0.6.2`–`v0.7.3`)
+## 2. `2400px` Fusion Cap, `1.5x` HiDPI Supersampling & Invariant Session DPI (`v0.6.2`–`v0.7.4`)
 
 ### A. Phone Screen (`displayId == 0`)
 - Open with `{"type":"open_main_display","max_size":1600,"bitrate_bps":10000000,"max_fps":60}`.
@@ -54,7 +54,7 @@ Port `MirrorViewport.cs` and `AndroidStreamWindow.ComputeCurrentFusionViewport` 
    - Throttle live `resize_virtual_display` (`85 ms` programmatic / `160 ms` interactive drag) and fire an `exactSettle` trailing check on `windowDidEndLiveResize` so `VirtualDisplay` dimensions converge 1:1 to `CAMetalLayer.drawableSize` (`0px` black bars).
    - Send `{"type":"set_forwarded_insets","display_id":displayId,"top_px":0}` (or scaled immersive overlay height) + `{"type":"set_display_night_mode","display_id":displayId,"dark_mode":darkModeSyncEnabled}` upon `display_opened`.
 
-### C. Clean Header Chrome, Corner Resize Hit Zones & Multi-Window Claiming (`v0.6.0`–`v0.7.3`)
+### C. Clean Header Chrome, Corner Resize Hit Zones & Multi-Window Claiming (`v0.6.0`–`v0.7.4`)
 1. **Clean `36pt` Fusion Header Chrome (`v0.6.4`)**:
    - Left: macOS traffic lights + `[← 返回]` capsule (right-click opens Back / Home / Recents + custom shortcuts menu) + `18×18` rounded app icon + `"AppName (ProfileName) — DeviceNickname"` title (with `0.45 / 0.55` luma hysteresis tinting).
    - Right: `[⌨️ PC IME toggle]` + `[⋯ More Options]`.
@@ -67,9 +67,9 @@ Port `MirrorViewport.cs` and `AndroidStreamWindow.ComputeCurrentFusionViewport` 
 
 ---
 
-## 3. Window Close Modes (`remove_task` vs `minimize` vs `keep_handoff`), `☀️/🌙` OLED Blackout, `🔒` Lock & `FLAG_SECURE` Handoff (`v0.6.3`–`v0.7.3`)
+## 3. Window Close Modes (`remove_task` vs `minimize` vs `keep_handoff`), `☀️/🌙` OLED Blackout, `🔒` Lock & `FLAG_SECURE` Handoff (`v0.6.3`–`v0.7.4`)
 
-### A. Fusion Window Close Modes (`v0.7.1` / `v0.7.3`)
+### A. Fusion Window Close Modes (`v0.7.1`–`v0.7.4`)
 Implement `resolveCloseDisplayMode` (`AndroidStreamWindow.cs`) when a Fusion window (`isMeldVirtualApp && displayId > 0`) closes:
 1. **Default Close (Red Traffic-Light Close Button / `Cmd+W`) -> `close_mode: "remove_task"`**:
    - Posts `{"type":"close_display","display_id":displayId,"close_mode":"remove_task"}`.
